@@ -40,7 +40,9 @@ from colab_pilot_keyring import (  # noqa: E402
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "0.2.0"
+PILOT_VERSION = "0.3.0"
+AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
+AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 # Hard anti-ban rate limit & backoff constants
 MIN_WATCH_INTERVAL_SEC = 180
@@ -146,12 +148,25 @@ _GPU_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def _configure_utf8_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
             try:
                 reconf(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+def _redirect_quiet_stdio(log_file: Path) -> Any | None:
+    """Redirect stdout/stderr to ``log_file`` (required for windowless ``pythonw.exe``)."""
+    if is_c_drive_path(log_file):
+        raise RuntimeError(f"Zero-C-drive policy violation: log_file={log_file}")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(log_file, "a", encoding="utf-8", errors="replace")
+    sys.stdout = fh
+    sys.stderr = fh
+    return fh
 
 
 def is_c_drive_path(path_value: str | Path) -> bool:
@@ -222,17 +237,21 @@ def runtime_paths(root_dir: Path | None = None) -> dict[str, Path]:
         "runtime": rt,
         "venv": venv,
         "venv_python": scripts_dir / f"python{exe_suffix}",
+        "venv_pythonw": scripts_dir / ("pythonw.exe" if os.name == "nt" else "python"),
         "colab_exe": scripts_dir / f"colab{exe_suffix}",
         "monitor_exe": scripts_dir / f"colab-monitor{exe_suffix}",
         "auth": rt / "auth",
         "logs": rt / "logs",
         "tmp": rt / "tmp",
+        "jobs_dir": rt / "jobs",
+        "queue_dir": rt / "queue",
         "home": home,
         "colab_runs": home / "colab-runs",
         "colab_sessions": colab_cfg_dir / "sessions.json",
         "colab_history": colab_cfg_dir / "history",
         "monitor_usage_log": monitor_cfg_dir / "usage.jsonl",
         "watch_status": rt / "logs" / "watch_status.json",
+        "guard_config": rt / "logs" / "guard_config.json",
         "monitor_daemon": rt / "logs" / "monitor_daemon.json",
         "monitor_daemon_log": rt / "logs" / "monitor_daemon.txt",
     }
@@ -243,7 +262,7 @@ def ensure_runtime_dirs(root_dir: Path | None = None) -> dict[str, Path]:
     rt = paths["runtime"]
     for rel in set(ISOLATED_DIR_MAP.values()):
         (rt / rel).mkdir(parents=True, exist_ok=True)
-    for key in ("logs", "colab_runs"):
+    for key in ("logs", "colab_runs", "jobs_dir", "queue_dir"):
         paths[key].mkdir(parents=True, exist_ok=True)
     paths["colab_sessions"].parent.mkdir(parents=True, exist_ok=True)
     paths["colab_history"].mkdir(parents=True, exist_ok=True)
@@ -960,6 +979,287 @@ class WatchRunner:
 
 
 # ---------------------------------------------------------------------------
+# Windowless pythonw.exe HKCU Run Autostart Manager (zero UAC, zero C:\ writes)
+# ---------------------------------------------------------------------------
+
+
+def build_autostart_command(root_dir: Path | None = None, *, port: int = DEFAULT_MONITOR_PORT) -> str:
+    """Build the exact windowless ``pythonw.exe`` command line registered under HKCU Run."""
+    paths = runtime_paths(root_dir)
+    pyw = paths["venv_pythonw"]
+    pilot_py = paths["src"] / "colab_pilot.py"
+    if is_c_drive_path(pyw) or is_c_drive_path(pilot_py):
+        raise RuntimeError(f"Zero-C-drive policy violation in autostart paths: {pyw}, {pilot_py}")
+    return f'"{pyw}" "{pilot_py}" monitor --foreground-quiet --port {int(port)}'
+
+
+class _WinRegRunBackend:
+    """Thin wrapper over Windows ``HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run``."""
+
+    def get_value(self, name: str) -> str | None:
+        if os.name != "nt":
+            return None
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_SUBKEY, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, name)
+                return str(val)
+        except FileNotFoundError:
+            return None
+
+    def set_value(self, name: str, value: str) -> None:
+        if os.name != "nt":
+            raise RuntimeError("Windows HKCU Run autostart is only supported on Windows.")
+        import winreg
+
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_REG_SUBKEY, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+
+    def delete_value(self, name: str) -> bool:
+        if os.name != "nt":
+            return False
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, AUTOSTART_REG_SUBKEY, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.DeleteValue(key, name)
+                return True
+        except FileNotFoundError:
+            return False
+
+
+class AutostartManager:
+    """Manage zero-UAC, zero-black-window, zero-C:-file Windows HKCU Run autostart."""
+
+    def __init__(
+        self,
+        *,
+        root_dir: Path | None = None,
+        backend: Any | None = None,
+        value_name: str = AUTOSTART_VALUE_NAME,
+    ) -> None:
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        self.backend = backend or _WinRegRunBackend()
+        self.value_name = value_name
+
+    def status(self, *, port: int = DEFAULT_MONITOR_PORT) -> dict[str, Any]:
+        expected = build_autostart_command(self.root_dir, port=port)
+        current = self.backend.get_value(self.value_name)
+        paths = runtime_paths(self.root_dir)
+        pyw_exists = paths["venv_pythonw"].exists()
+        enabled = bool(current)
+        windowless = bool(current and "pythonw.exe" in current.lower())
+        return {
+            "enabled": enabled,
+            "windowless": windowless,
+            "mechanism": "HKCU_Run",
+            "registry_path": f"HKCU\\{AUTOSTART_REG_SUBKEY}\\{self.value_name}",
+            "value_name": self.value_name,
+            "command": current,
+            "expected_command": expected,
+            "matches_expected": current == expected,
+            "pythonw_path": str(paths["venv_pythonw"]),
+            "pythonw_exists": pyw_exists,
+            "zero_c_drive_files": True,
+        }
+
+    def enable(self, *, port: int = DEFAULT_MONITOR_PORT) -> dict[str, Any]:
+        cmd = build_autostart_command(self.root_dir, port=port)
+        self.backend.set_value(self.value_name, cmd)
+        st = self.status(port=port)
+        st["action"] = "enabled"
+        return st
+
+    def disable(self, *, port: int = DEFAULT_MONITOR_PORT) -> dict[str, Any]:
+        removed = self.backend.delete_value(self.value_name)
+        st = self.status(port=port)
+        st["action"] = "disabled"
+        st["removed"] = removed
+        return st
+
+
+def cmd_autostart(args: argparse.Namespace) -> int:
+    mgr = AutostartManager()
+    if args.enable:
+        info = mgr.enable(port=args.port)
+    elif args.disable:
+        info = mgr.disable(port=args.port)
+    else:
+        info = mgr.status(port=args.port)
+
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    print("=" * 66)
+    print("  Colab Local Pilot — 无黑框开机静默自启管理 (pythonw.exe)")
+    print("=" * 66)
+    print(f"  自启状态     : {'已开启（开机零黑框静默启动）' if info['enabled'] else '未开启'}")
+    print(f"  注册表位置   : {info['registry_path']}（免管理员 UAC / 零 C 盘文件）")
+    print(f"  无窗口解释器 : {info['pythonw_path']} ({'就绪' if info['pythonw_exists'] else '缺失'})")
+    if info.get("command"):
+        print(f"  当前启动命令 : {info['command']}")
+    else:
+        print(f"  启用后命令   : {info['expected_command']}")
+    print("=" * 66)
+    return EXIT_OK
+
+
+def cmd_job(args: argparse.Namespace) -> int:
+    from colab_pilot_jobs import JobManager
+
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    mgr = JobManager(root_dir=paths["root"])
+
+    if args.job_cmd == "submit":
+        if not args.dry_run:
+            _silent_refresh_in_isolated_env(paths, env)
+        try:
+            rec = mgr.submit(
+                code_dir=args.code_dir,
+                entry=args.entry,
+                gpu=args.gpu,
+                fallback=args.fallback,
+                session=args.session,
+                drive_dir=args.drive_dir,
+                gh_repo=args.gh_repo,
+                gh_token_env=args.gh_token_env,
+                auto_stop=args.auto_stop,
+                dry_run=args.dry_run,
+                env=env,
+            )
+        except Exception as exc:
+            msg = redact_secrets(str(exc))
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": msg}, indent=2, ensure_ascii=False))
+            else:
+                print(f"[colab-pilot] 作业投递失败：{msg}", file=sys.stderr)
+            return EXIT_ERROR
+
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "job": rec}, indent=2, ensure_ascii=False))
+        else:
+            print("=" * 66)
+            print(f"  Colab 脱机作业{'干跑预检通过' if rec['dry_run'] else '已投递云端运行'}")
+            print("=" * 66)
+            print(f"  作业 ID      : {rec['job_id']}")
+            print(f"  目标会话     : {rec['session']} ({rec['gpu']})")
+            print(f"  入口脚本     : {rec['entry']}")
+            print(f"  打包代码量   : {rec['bundle']['file_count']} 个文件 ({rec['bundle']['bundle_size_bytes'] / 1024:.1f} KB，已自动过滤 {rec['bundle']['skipped_count']} 项缓存/密钥/大文件)")
+            print(f"  重权重云盘   : MyDrive/{rec['drive_dir']}（子号共享目录，本机 0 占用）")
+            print(f"  轻结果GitHub : {rec['gh_repo'] or '未配置（仅走共享 Google Drive）'}")
+            print(f"  跑完自动退卡 : {'已开启' if rec['auto_stop'] else '未开启'}")
+            print(f"  状态说明     : {rec.get('last_message') or rec['state']}")
+            print("=" * 66)
+        return EXIT_OK
+
+    if args.job_cmd == "status":
+        if args.job_id:
+            try:
+                _silent_refresh_in_isolated_env(paths, env)
+                rec = mgr.fetch_remote_status(args.job_id, env=env)
+            except KeyError as exc:
+                print(f"[colab-pilot] {exc}", file=sys.stderr)
+                return EXIT_ERROR
+            if args.json:
+                print(json.dumps(redact_obj(rec), indent=2, ensure_ascii=False))
+            else:
+                print(f"[{rec['job_id']}] state={rec['state']} | session={rec['session']} | drive=MyDrive/{rec['drive_dir']}")
+                if rec.get("last_message"):
+                    print(f"  {rec['last_message']}")
+            return EXIT_OK
+        jobs = mgr.list_jobs()
+        if args.json:
+            print(json.dumps(redact_obj(jobs), indent=2, ensure_ascii=False))
+        else:
+            if not jobs:
+                print("[colab-pilot] 暂无云端脱机作业记录。")
+            for j in jobs[:20]:
+                print(f"  {j['job_id']} | {j['state']:12s} | {j['gpu']:4s} | {j['session']} | MyDrive/{j['drive_dir']}")
+        return EXIT_OK
+
+    if args.job_cmd == "logs":
+        job_id = args.job_id
+        if not job_id:
+            jobs = mgr.list_jobs()
+            if not jobs:
+                print("[colab-pilot] 暂无云端脱机作业记录。", file=sys.stderr)
+                return EXIT_ERROR
+            job_id = jobs[0]["job_id"]
+        _silent_refresh_in_isolated_env(paths, env)
+        try:
+            res = mgr.fetch_remote_logs(job_id, tail=args.tail, env=env)
+        except KeyError as exc:
+            print(f"[colab-pilot] {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        for line in res.get("lines") or []:
+            print(line)
+        return EXIT_OK
+
+    return EXIT_ERROR
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    from colab_pilot_jobs import QueueManager
+
+    paths = ensure_runtime_dirs()
+    qm = QueueManager(root_dir=paths["root"])
+
+    if args.queue_cmd == "add":
+        try:
+            item = qm.add(
+                agent=args.agent,
+                gpu=args.gpu,
+                project=args.project,
+                code_dir=args.code_dir,
+                entry=args.entry,
+                priority=args.priority,
+                note=args.note,
+            )
+        except Exception as exc:
+            print(f"[colab-pilot] 入队失败：{exc}", file=sys.stderr)
+            return EXIT_ERROR
+        if args.json:
+            print(json.dumps(item, indent=2, ensure_ascii=False))
+        else:
+            print(f"[colab-pilot] 已加入多 Agent 借卡队列：{item['id']} | agent={item['agent']} | GPU={item['gpu']} | 优先级={item['priority']}")
+        return EXIT_OK
+
+    if args.queue_cmd == "list":
+        items = qm.list_items(include_done=args.all_items)
+        if args.json:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+        else:
+            if not items:
+                print("[colab-pilot] 当前多 Agent 借卡队列为空。")
+            for it in items:
+                print(
+                    f"  {it['id']} | {it['status']:9s} | P{it['priority']} | {it['gpu']:4s} | "
+                    f"agent={it['agent']} | project={it.get('project') or '-'}"
+                )
+        return EXIT_OK
+
+    if args.queue_cmd == "cancel":
+        res = qm.cancel(args.id)
+        if res is None:
+            print(f"[colab-pilot] 未找到队列项：{args.id}", file=sys.stderr)
+            return EXIT_ERROR
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"[colab-pilot] 已取消队列项：{res['id']} (agent={res['agent']})")
+        return EXIT_OK
+
+    return EXIT_ERROR
+
+
+# ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
@@ -1022,6 +1322,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # Check OAuth token state (strictly masked!)
     auth_info = inspect_auth_state(paths["auth"])
+    autostart_info = AutostartManager(root_dir=paths["root"]).status()
 
     report = {
         "pilot_version": PILOT_VERSION,
@@ -1049,6 +1350,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "ready": monitor_exists and bool(monitor_version),
             "version": monitor_version,
         },
+        "autostart": autostart_info,
         "auth": auth_info,
     }
 
@@ -1092,6 +1394,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         status_str = "尚未绑定主号（请运行 colab-pilot login 跨设备复制链接授权）"
     print(f"  [7] 主号授权状态 : {status_str}")
+    print(
+        f"  [8] 无黑框自启动 : {'已开启 (pythonw.exe 零黑框)' if autostart_info['enabled'] else '未开启（可运行 colab-pilot autostart --enable 开启）'}"
+    )
     print("=" * 66)
     return EXIT_OK if healthy else EXIT_ERROR
 
@@ -1427,17 +1732,15 @@ def cmd_monitor(args: argparse.Namespace) -> int:
     auth_info = inspect_auth_state(paths["auth"])
     no_api = bool(args.no_api)
     if not no_api and not auth_info["bound"]:
-        print(
-            "[colab-pilot] 提示：检测到尚未绑定主号 Token，已自动以 --no-api 本地只读模式启动中文监控面板；"
-            "如需实时同步云端算力点与会话，请先运行 `colab-pilot login`。"
-        )
+        if not getattr(args, "foreground_quiet", False):
+            print(
+                "[colab-pilot] 提示：检测到尚未绑定主号 Token，已自动以 --no-api 本地只读模式启动中文监控面板；"
+                "如需实时同步云端算力点与会话，请先运行 `colab-pilot login`。"
+            )
         no_api = True
 
     subcmd = "status" if args.status_only else "serve"
-    cmd = [
-        str(paths["venv_python"]),
-        "-m",
-        "colab_pilot_monitor",
+    monitor_argv = [
         subcmd,
         "--host",
         args.host,
@@ -1461,11 +1764,52 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         str(paths["runtime"]),
     ]
     if subcmd == "serve":
-        cmd += ["--interval", str(max(60, int(args.interval)))]
+        monitor_argv += ["--interval", str(max(60, int(args.interval)))]
     if no_api:
-        cmd.append("--no-api")
+        monitor_argv.append("--no-api")
 
     url = f"http://{args.host}:{args.port}/"
+
+    # Windowless foreground mode used by HKCU Run autostart (pythonw.exe)
+    if getattr(args, "foreground_quiet", False) and subcmd == "serve":
+        os.environ.update(env)
+        log_fh = _redirect_quiet_stdio(paths["monitor_daemon_log"])
+        try:
+            if _probe_monitor_http(args.host, args.port, timeout=1.0):
+                return EXIT_OK
+            write_json_atomic(
+                paths["monitor_daemon"],
+                {
+                    "pid": os.getpid(),
+                    "host": args.host,
+                    "port": args.port,
+                    "url": url,
+                    "no_api": no_api,
+                    "windowless": "pythonw" in Path(sys.executable).name.lower(),
+                    "executable": sys.executable,
+                    "started_at": now_iso(),
+                    "log_file": str(paths["monitor_daemon_log"]),
+                },
+            )
+            import colab_pilot_monitor
+
+            if args.open_browser:
+                monitor_argv.append("--open")
+            return int(colab_pilot_monitor.main(monitor_argv))
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+
+    daemon_py = paths["venv_pythonw"] if (os.name == "nt" and paths["venv_pythonw"].exists()) else paths["venv_python"]
+    cmd = [
+        str(daemon_py if (args.daemon and subcmd == "serve") else paths["venv_python"]),
+        "-m",
+        "colab_pilot_monitor",
+        *monitor_argv,
+    ]
 
     if args.daemon and subcmd == "serve":
         if _probe_monitor_http(args.host, args.port, timeout=1.2):
@@ -1519,11 +1863,14 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 "port": args.port,
                 "url": url,
                 "no_api": no_api,
+                "windowless": "pythonw" in daemon_py.name.lower(),
+                "executable": str(daemon_py),
                 "started_at": now_iso(),
                 "log_file": str(log_file),
             },
         )
-        print(f"[colab-pilot] 全中文监控面板已在后台常驻启动：{url}（PID={proc.pid}）")
+        mode_txt = "无窗口 pythonw.exe" if "pythonw" in daemon_py.name.lower() else daemon_py.name
+        print(f"[colab-pilot] 全中文监控面板已在后台常驻启动：{url}（PID={proc.pid}，模式={mode_txt}）")
         print(f"[colab-pilot] 历史曲线持久化目录：{paths['monitor_usage_log']}")
         print(f"[colab-pilot] 如需停止后台面板，请运行：colab-pilot monitor --stop --port {args.port}")
         if args.open_browser:
@@ -1679,9 +2026,73 @@ def build_parser() -> argparse.ArgumentParser:
     p_mon.add_argument("--no-api", action="store_true", help="纯离线只读模式（仅读取本地会话与日志）")
     p_mon.add_argument("--open", dest="open_browser", action="store_true", help="启动后自动打开本机浏览器访问面板")
     p_mon.add_argument("--status", dest="status_only", action="store_true", help="仅在终端打印一次中文监控摘要并退出")
-    p_mon.add_argument("--daemon", action="store_true", help="在后台常驻启动中文监控面板并立即返回终端")
+    p_mon.add_argument("--daemon", action="store_true", help="在后台以无黑框 pythonw.exe 常驻启动中文监控面板并立即返回")
+    p_mon.add_argument("--foreground-quiet", action="store_true", help="静默前台模式（供 pythonw.exe 开机自启使用，日志写往 _runtime\\logs）")
     p_mon.add_argument("--stop", dest="stop_daemon", action="store_true", help="停止在指定端口运行的后台中文监控面板")
     p_mon.set_defaults(func=cmd_monitor)
+
+    # autostart
+    p_auto = sub.add_parser("autostart", help="管理 Windows 开机无黑框静默自启（HKCU Run + pythonw.exe，免 UAC 零 C 盘写入）")
+    auto_grp = p_auto.add_mutually_exclusive_group()
+    auto_grp.add_argument("--enable", action="store_true", help="启用开机无黑框静默自启")
+    auto_grp.add_argument("--disable", action="store_true", help="关闭开机自启")
+    auto_grp.add_argument("--status", action="store_true", help="查看当前开机自启状态（默认）")
+    p_auto.add_argument("--port", type=int, default=DEFAULT_MONITOR_PORT, help=f"监控端口（默认 {DEFAULT_MONITOR_PORT}）")
+    p_auto.add_argument("--json", action="store_true", help="以 JSON 格式输出状态")
+    p_auto.set_defaults(func=cmd_autostart)
+
+    # job (cloud offline training + dual storage split)
+    p_job = sub.add_parser("job", help="本机代码打包直传 + 云端脱机守护训练 + 共享云盘/GitHub 双分流（本地 0 占用）")
+    job_sub = p_job.add_subparsers(dest="job_cmd", required=True)
+
+    p_jsub = job_sub.add_parser("submit", help="投递本机代码目录至云端脱机运行（本机关机/断网照跑）")
+    p_jsub.add_argument("--gpu", default="A100", choices=SUPPORTED_GPUS, type=str.upper, help="目标显卡型号（默认 A100）")
+    p_jsub.add_argument("--fallback", default=None, choices=SUPPORTED_GPUS, type=str.upper, help="可选备选卡型（如 L4）")
+    p_jsub.add_argument("--session", "-s", default=None, help="可选：复用已有云端会话名")
+    p_jsub.add_argument("--code-dir", required=True, help="本地项目代码目录路径")
+    p_jsub.add_argument("--entry", required=True, help="入口脚本相对路径（如 train.py）")
+    p_jsub.add_argument("--drive-dir", default=None, help="重权重/结果包存放的共享 Google Drive 目录（默认 Colab_Shared/<项目名>）")
+    p_jsub.add_argument("--gh-repo", default=None, help="可选：轻指标/日志同步的 GitHub 仓库（owner/repo）")
+    p_jsub.add_argument("--gh-token-env", default=None, help="可选：保存 GitHub PAT 的环境变量名（绝不落盘 .git/config）")
+    p_jsub.add_argument("--auto-stop", action="store_true", help="训练结束后双刷盘并自动云端退卡")
+    p_jsub.add_argument("--dry-run", action="store_true", help="干跑预检：仅本地打包并校验过滤/脚本生成，不连云端")
+    p_jsub.add_argument("--json", action="store_true", help="输出 JSON")
+    p_jsub.set_defaults(func=cmd_job)
+
+    p_jst = job_sub.add_parser("status", help="查看脱机作业列表或单个作业云端状态")
+    p_jst.add_argument("--job-id", default=None, help="可选：指定作业 ID 拉取远端实时状态")
+    p_jst.add_argument("--json", action="store_true", help="输出 JSON")
+    p_jst.set_defaults(func=cmd_job)
+
+    p_jlog = job_sub.add_parser("logs", help="拉取云端脱机作业最新训练日志")
+    p_jlog.add_argument("--job-id", default=None, help="作业 ID（省略时取最近一个）")
+    p_jlog.add_argument("--tail", type=int, default=200, help="查看末尾多少行（默认 200）")
+    p_jlog.set_defaults(func=cmd_job)
+
+    # queue (multi-agent GPU borrowing queue)
+    p_q = sub.add_parser("queue", help="本地多 Agent 排队借卡队列（基于 _runtime\\queue\\ 文件锁，防止多工作区抢卡冲突）")
+    q_sub = p_q.add_subparsers(dest="queue_cmd", required=True)
+
+    p_qa = q_sub.add_parser("add", help="向多 Agent 借卡队列登记一条申请")
+    p_qa.add_argument("--agent", required=True, help="发起方 Agent 名称或会话标识")
+    p_qa.add_argument("--gpu", default="A100", choices=SUPPORTED_GPUS, type=str.upper, help="申请显卡型号（默认 A100）")
+    p_qa.add_argument("--project", default=None, help="所属项目名")
+    p_qa.add_argument("--code-dir", default=None, help="可选：关联代码目录")
+    p_qa.add_argument("--entry", default=None, help="可选：关联入口脚本")
+    p_qa.add_argument("--priority", type=int, default=5, help="优先级 1~10（越大越先排，默认 5）")
+    p_qa.add_argument("--note", default=None, help="备注说明")
+    p_qa.add_argument("--json", action="store_true", help="输出 JSON")
+    p_qa.set_defaults(func=cmd_queue)
+
+    p_ql = q_sub.add_parser("list", help="列出当前多 Agent 借卡队列")
+    p_ql.add_argument("--all", dest="all_items", action="store_true", help="包含已取消/已完成项")
+    p_ql.add_argument("--json", action="store_true", help="输出 JSON")
+    p_ql.set_defaults(func=cmd_queue)
+
+    p_qc = q_sub.add_parser("cancel", help="取消指定 ID 的借卡排队请求")
+    p_qc.add_argument("--id", required=True, help="队列项 ID（如 q-xxxxxxxx）")
+    p_qc.add_argument("--json", action="store_true", help="输出 JSON")
+    p_qc.set_defaults(func=cmd_queue)
 
     # stop
     p_stop = sub.add_parser("stop", help="一键退卡止损，释放指定或全部活跃 Colab 实例")

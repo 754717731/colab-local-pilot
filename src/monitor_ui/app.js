@@ -419,8 +419,18 @@
       pill.hidden = true;
     }
 
+    const sleepPill = $("sleep-pill");
+    if (sleepPill) {
+      const ls = pilot.lazy_sleep ?? {};
+      const thr = ls.idle_threshold_sec ?? 180;
+      sleepPill.textContent = ls.stay_awake_active
+        ? "⚡ 智能休眠已启用（当前有活跃巡逻保持在线）"
+        : "⚡ 智能休眠省流已启用（关页零流量）";
+      sleepPill.title = `关闭页面超过 ${thr} 秒且无蹲卡/自动断电巡逻/脱机任务时自动零流量休眠；已毫秒唤醒 ${ls.wake_count ?? 0} 次`;
+    }
+
     for (const v of document.querySelectorAll(".app-version-only")) {
-      v.textContent = `内核版本 v${state.version} · 全中文隔离版`;
+      v.textContent = `Colab Local Pilot v${pilot.version ?? "0.3.0"} · 内核 v${state.version} · 全中文隔离版`;
     }
   }
 
@@ -483,7 +493,8 @@
   }
 
   function syncBodyModalLock() {
-    const anyOpen = !$("watch-modal").hidden || !$("acquired-modal").hidden;
+    const anyOpen = !$("watch-modal").hidden || !$("acquired-modal").hidden
+      || !$("job-modal").hidden || !$("stop-modal").hidden;
     document.body.classList.toggle("modal-open", anyOpen);
   }
 
@@ -812,8 +823,419 @@
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (!$("stop-modal").hidden) { e.preventDefault(); closeStopModal(); return; }
     if (!$("acquired-modal").hidden) { e.preventDefault(); closeAcquiredModal(); return; }
+    if (!$("job-modal").hidden) { e.preventDefault(); closeJobModal(); return; }
+    if (!$("files-drawer").hidden) { e.preventDefault(); closeFilesDrawer(); return; }
     if (!$("watch-modal").hidden) { e.preventDefault(); closeWatchModal(); return; }
+  });
+
+  /* ---------- V3：防空烧概览、显存探测、二次确认退卡、云端文件转存、脱机训练投递 ---------- */
+  let probingSessions = new Set();
+  let pendingStopTarget = null;
+  let stopActionBusy = false;
+  let jobActionBusy = false;
+  let filesDrawerSession = null;
+  let filesDrawerPath = "/content";
+  let guardFilled = false;
+
+  function renderV3Overview(pilot) {
+    const grid = $("v3-overview-grid");
+    if (!grid) return;
+    const guard = pilot.guard ?? {};
+    const auto = pilot.autostart ?? {};
+    const jobs = pilot.jobs ?? [];
+    const queue = pilot.queue ?? [];
+    const activeJobs = jobs.filter((j) => ["running", "submitting", "unpacking"].includes(j.state)).length;
+    const modeTxt = guard.idle_guard_enabled
+      ? (guard.idle_action === "auto_stop"
+        ? `自动断电（${guard.idle_minutes_threshold ?? 20} 分钟 · ${guard.protect_orphan_sessions !== false ? "孤儿机受保护" : "全实例生效"}）`
+        : `仅弹窗警告（${guard.idle_minutes_threshold ?? 20} 分钟 · 安全档）`)
+      : "已关闭";
+    const autoTxt = auto.enabled
+      ? (auto.windowless ? "已开启 · pythonw 零黑框" : "已开启")
+      : "未开启（可运行 autostart）";
+    const cells = [
+      ["防空烧闲置保护", modeTxt],
+      ["低余额桌面提醒", guard.low_balance_alert_enabled !== false ? `开启（低于 ${guard.low_balance_threshold ?? 200} 点提醒）` : "已关闭"],
+      ["开机静默自启", autoTxt],
+      ["脱机作业 / 多 Agent 排队", `${activeJobs} 个运行中 / ${queue.length} 条排队`],
+    ];
+    grid.replaceChildren(
+      ...cells.map(([k, v]) => el("div", { className: "watch-cell" },
+        el("div", { className: "watch-k", textContent: k }),
+        el("div", { className: "watch-v", textContent: v, title: v })))
+    );
+  }
+
+  function renderProbeCell(targetKey, probe) {
+    if (probingSessions.has(targetKey)) {
+      return el("div", { className: "probe-box" },
+        el("div", { className: "probe-top" }, icon(ICON.spinner), "正在探测显存与利用率…"));
+    }
+    if (!probe) {
+      return el("div", { className: "probe-box" },
+        el("span", { className: "faint small", textContent: "未探测（点击右侧按钮按需查看）" }));
+    }
+    const used = probe.memory_used_mib;
+    const total = probe.memory_total_mib;
+    const pct = probe.memory_pct ?? (used != null && total ? Math.round((used / total) * 100) : 0);
+    const util = probe.utilization_gpu;
+    const temp = probe.temperature_c;
+    const memStr = (used != null && total != null) ? `${used} / ${total} MB` : (probe.gpu_name || "已探测");
+    const extraStr = [util != null ? `GPU ${util}%` : null, temp != null ? `${temp}°C` : null].filter(Boolean).join(" · ");
+    return el("div", { className: "probe-box", title: `显存占用 ${memStr}（${pct}%），${probe.verdict_zh || ""}` },
+      el("div", { className: "probe-top" },
+        el("span", { textContent: memStr }),
+        el("span", { textContent: extraStr || `${pct}%` })),
+      el("div", { className: `probe-bar${pct >= 85 ? " high" : ""}` },
+        el("span", { style: `width:${Math.min(100, Math.max(2, pct))}%` })),
+      el("div", { className: `probe-verdict ${probe.tone || ""}`, textContent: probe.verdict_zh || "已探测" }));
+  }
+
+  async function handleProbeSession(targetKey) {
+    if (!targetKey || probingSessions.has(targetKey)) return;
+    probingSessions.add(targetKey);
+    if (route === "sessions") renderSessions();
+    try {
+      const res = await postJSON("/api/sessions/probe", { session: targetKey });
+      if (state?.pilot) {
+        state.pilot.probes = state.pilot.probes || {};
+        state.pilot.probes[targetKey] = res.probe;
+      }
+      toast("显存与利用率探测完成", {
+        tone: "success",
+        description: `${res.probe?.memory_used_mib ?? "?"}/${res.probe?.memory_total_mib ?? "?"} MB · ${res.probe?.verdict_zh ?? ""}`,
+      });
+    } catch (err) {
+      toast("探测显存/利用率未成功", { tone: "warning", description: err.message, duration: 6000 });
+    } finally {
+      probingSessions.delete(targetKey);
+      if (route === "sessions") renderSessions();
+    }
+  }
+
+  /* 二次确认安全退卡模态框 */
+  function openStopModal(sessionObj) {
+    const target = sessionObj.name || sessionObj.endpoint;
+    if (!target) return;
+    pendingStopTarget = { target, sessionObj };
+    $("stop-target-id").textContent = sessionObj.name ? `${sessionObj.name} (${sessionObj.endpoint})` : sessionObj.endpoint;
+    $("stop-target-gpu").textContent = hardware(sessionObj) || sessionObj.accelerator || "GPU";
+    $("stop-target-status").replaceChildren(statusPill(sessionObj.status));
+    $("stop-form-error").hidden = true;
+    $("stop-form-error").textContent = "";
+    $("stop-confirm-btn").disabled = false;
+    $("stop-confirm-btn").textContent = "🛑 确认退卡释放";
+    $("stop-modal-scrim").hidden = false;
+    $("stop-modal").hidden = false;
+    syncBodyModalLock();
+    $("stop-cancel-btn").focus();
+  }
+
+  function closeStopModal() {
+    if ($("stop-modal").hidden) return;
+    $("stop-modal").hidden = true;
+    $("stop-modal-scrim").hidden = true;
+    pendingStopTarget = null;
+    syncBodyModalLock();
+  }
+
+  async function handleConfirmStop() {
+    if (!pendingStopTarget || stopActionBusy) return;
+    const { target } = pendingStopTarget;
+    stopActionBusy = true;
+    $("stop-confirm-btn").disabled = true;
+    $("stop-confirm-btn").textContent = "正在释放显卡…";
+    $("stop-form-error").hidden = true;
+    try {
+      const res = await postJSON("/api/sessions/stop", {
+        session: target,
+        confirm: true,
+        confirm_target: target,
+      });
+      closeStopModal();
+      toast(`已安全退卡：${target}`, { tone: "success", description: res.detail || "实例已释放停止计费。", duration: 6000 });
+      await refreshState();
+    } catch (err) {
+      $("stop-form-error").textContent = err.message || "退卡失败，请重试。";
+      $("stop-form-error").hidden = false;
+      $("stop-confirm-btn").disabled = false;
+      $("stop-confirm-btn").textContent = "🛑 确认退卡释放";
+    } finally {
+      stopActionBusy = false;
+    }
+  }
+
+  $("stop-modal-close").addEventListener("click", closeStopModal);
+  $("stop-cancel-btn").addEventListener("click", closeStopModal);
+  $("stop-modal-scrim").addEventListener("click", closeStopModal);
+  $("stop-confirm-btn").addEventListener("click", handleConfirmStop);
+
+  /* 云端文件浏览 & 转存共享 Google Drive 抽屉 */
+  function openFilesDrawer(targetKey) {
+    filesDrawerSession = targetKey;
+    filesDrawerPath = "/content";
+    $("files-drawer-ep").textContent = `会话：${targetKey}`;
+    $("files-drive-dir").value = `Colab_Shared/${targetKey.replace(/[^A-Za-z0-9_.-]/g, "_")}`;
+    $("files-error").hidden = true;
+    $("files-drawer-scrim").hidden = false;
+    $("files-drawer").hidden = false;
+    document.body.classList.add("drawer-open");
+    loadRemoteFiles("/content");
+    $("files-drawer").focus();
+  }
+
+  function closeFilesDrawer() {
+    if ($("files-drawer").hidden) return;
+    $("files-drawer").hidden = true;
+    $("files-drawer-scrim").hidden = true;
+    filesDrawerSession = null;
+    if (!selectedSession) document.body.classList.remove("drawer-open");
+  }
+
+  async function loadRemoteFiles(path) {
+    if (!filesDrawerSession) return;
+    filesDrawerPath = path || "/content";
+    $("files-path-bar").textContent = filesDrawerPath;
+    $("files-error").hidden = true;
+    $("files-list").replaceChildren(
+      el("li", { className: "empty" }, el("div", { className: "empty-desc" }, icon(ICON.spinner), " 正在列出云端目录…"))
+    );
+    try {
+      const data = await getJSON(`/api/sessions/files?session=${encodeURIComponent(filesDrawerSession)}&path=${encodeURIComponent(filesDrawerPath)}`);
+      if (!data.ok && data.error) {
+        $("files-error").textContent = data.error;
+        $("files-error").hidden = false;
+      }
+      const items = data.items ?? [];
+      if (!items.length) {
+        $("files-list").replaceChildren(emptyState("li", ICON.file, "该目录下暂无文件", "可尝试切换上级目录或运行训练后再查看。"));
+        return;
+      }
+      $("files-list").replaceChildren(...items.map((it) => {
+        const transferBtn = el("button", {
+          className: "btn sm",
+          type: "button",
+          textContent: "☁️ 转存到子号共享 Google Drive（推荐 · 本地0占用）",
+        });
+        transferBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          handleTransferToDrive(it.path, transferBtn);
+        });
+        const nameNode = it.is_dir
+          ? el("button", { className: "link file-name", type: "button", textContent: `📁 ${it.name}/`, onclick: () => loadRemoteFiles(it.path) })
+          : el("div", { className: "file-name", textContent: `📄 ${it.name}` });
+        return el("li", {},
+          el("div", { className: "grow" },
+            nameNode,
+            el("div", { className: "file-meta", textContent: it.is_dir ? "目录（转存时自动打包 .zip）" : bytes(it.size_bytes ?? 0) })),
+          transferBtn);
+      }));
+    } catch (err) {
+      $("files-error").textContent = err.message || "无法读取云端目录。";
+      $("files-error").hidden = false;
+      $("files-list").replaceChildren(emptyState("li", ICON.err, "暂时无法读取云端目录", err.message));
+    }
+  }
+
+  async function handleTransferToDrive(remotePath, btn) {
+    if (!filesDrawerSession) return;
+    const driveDir = $("files-drive-dir").value.trim() || `Colab_Shared/${filesDrawerSession}`;
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "正在云端直传云盘…";
+    try {
+      const res = await postJSON("/api/sessions/transfer-drive", {
+        session: filesDrawerSession,
+        remote_path: remotePath,
+        drive_dir: driveDir,
+      });
+      toast("已直接转存至共享 Google Drive（本地 0 占用）", {
+        tone: "success",
+        description: res.saved_to || `MyDrive/${res.drive_dir}`,
+        duration: 6000,
+      });
+    } catch (err) {
+      toast("云盘转存失败", { tone: "error", description: err.message, duration: 6000 });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+
+  $("files-drawer-close").addEventListener("click", closeFilesDrawer);
+  $("files-drawer-scrim").addEventListener("click", closeFilesDrawer);
+  $("files-refresh-btn").addEventListener("click", () => loadRemoteFiles(filesDrawerPath));
+  $("files-up-btn").addEventListener("click", () => {
+    const parts = filesDrawerPath.split("/").filter(Boolean);
+    if (parts.length > 1) parts.pop();
+    loadRemoteFiles("/" + parts.join("/"));
+  });
+
+  /* 投递云端脱机训练模态框 */
+  function openJobModal() {
+    hideTip();
+    $("job-form-error").hidden = true;
+    $("job-dry-result").hidden = true;
+    const sel = $("job-session-mode");
+    const live = (state?.sessions ?? []).filter((s) => LIVE.has(s.status) && s.name);
+    sel.replaceChildren(
+      el("option", { value: "", textContent: "新开一张云端显卡（按下方卡型）" }),
+      ...live.map((s) => el("option", { value: s.name, textContent: `复用在线会话：${s.name} (${hardware(s)})` }))
+    );
+    $("job-modal-scrim").hidden = false;
+    $("job-modal").hidden = false;
+    syncBodyModalLock();
+    $("job-code-dir").focus();
+  }
+
+  function closeJobModal() {
+    if ($("job-modal").hidden) return;
+    $("job-modal").hidden = true;
+    $("job-modal-scrim").hidden = true;
+    syncBodyModalLock();
+  }
+
+  async function handleSubmitJob(dryRun) {
+    if (jobActionBusy) return;
+    const errBox = $("job-form-error");
+    const dryBox = $("job-dry-result");
+    errBox.hidden = true;
+    dryBox.hidden = true;
+    const codeDir = $("job-code-dir").value.trim();
+    const entry = $("job-entry").value.trim();
+    if (!codeDir || !entry) {
+      errBox.textContent = "请先填写「本机项目代码目录」与「入口 Python 脚本」。";
+      errBox.hidden = false;
+      return;
+    }
+    jobActionBusy = true;
+    $("job-dry-btn").disabled = true;
+    $("job-submit-btn").disabled = true;
+    try {
+      const payload = {
+        code_dir: codeDir,
+        entry,
+        gpu: $("job-gpu").value,
+        fallback: $("job-fallback").value || null,
+        session: $("job-session-mode").value || null,
+        drive_dir: $("job-drive-dir").value.trim() || null,
+        gh_repo: $("job-gh-repo").value.trim() || null,
+        gh_token_env: $("job-gh-token-env").value.trim() || null,
+        auto_stop: $("job-auto-stop").checked,
+        dry_run: Boolean(dryRun),
+      };
+      const res = await postJSON("/api/jobs/submit", payload);
+      const job = res.job ?? {};
+      if (dryRun) {
+        dryBox.hidden = false;
+        dryBox.replaceChildren(
+          el("div", { textContent: `✅ 干跑预检通过：${job.last_message || ""}` }),
+          el("div", { className: "mono", textContent: `作业 ID: ${job.job_id} | 打包文件: ${job.bundle?.file_count ?? 0} 个 | 已排除缓存/密钥: ${job.bundle?.skipped_count ?? 0} 项 | 共享云盘: MyDrive/${job.drive_dir}` })
+        );
+        toast("干跑预检通过（未连云端）", { tone: "success", description: `已打包 ${job.bundle?.file_count ?? 0} 个文件，零密钥泄漏。` });
+      } else {
+        closeJobModal();
+        toast(`已投递脱机作业：${job.job_id}`, {
+          tone: "success",
+          description: job.last_message || "云端已脱离会话运行，本机关机也不中断。",
+          duration: 7000,
+        });
+      }
+      await refreshState();
+    } catch (err) {
+      errBox.textContent = err.message || "投递失败，请检查本地路径。";
+      errBox.hidden = false;
+    } finally {
+      jobActionBusy = false;
+      $("job-dry-btn").disabled = false;
+      $("job-submit-btn").disabled = false;
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("[data-job-trigger]")) openJobModal();
+  });
+  $("job-modal-close").addEventListener("click", closeJobModal);
+  $("job-cancel-btn").addEventListener("click", closeJobModal);
+  $("job-modal-scrim").addEventListener("click", closeJobModal);
+  $("job-dry-btn").addEventListener("click", () => handleSubmitJob(true));
+  $("job-submit-btn").addEventListener("click", () => handleSubmitJob(false));
+
+  function renderOfflineJobs(jobs) {
+    const list = $("offline-jobs-list");
+    if (!list) return;
+    if (!jobs.length) {
+      list.replaceChildren(emptyState("li", ICON.terminal, "暂无云端脱机作业", "点击右上角「+ 新建脱机训练」或运行 colab-pilot job submit 即可一键打包代码直传云端、本机关机照跑。"));
+      return;
+    }
+    list.replaceChildren(...jobs.slice(0, 8).map((j) => {
+      const tone = j.state === "running" ? "run" : j.state === "finished" || j.state === "dry_run_ok" ? "ok" : j.state === "failed" || j.state === "submit_failed" ? "bad" : "";
+      const logBtn = el("button", { className: "btn sm", type: "button", textContent: "📄 拉取远端日志" });
+      logBtn.addEventListener("click", async () => {
+        try {
+          const res = await getJSON(`/api/jobs/logs?job_id=${encodeURIComponent(j.job_id)}&tail=200`);
+          if (res.mirror_log) {
+            openLog(res.mirror_log);
+            location.hash = "#/logs";
+          } else {
+            toast(`作业 ${j.job_id} 日志`, { tone: "info", description: (res.lines || []).slice(-3).join(" | ") || "暂无日志" });
+          }
+        } catch (err) {
+          toast("拉取远端日志失败", { tone: "error", description: err.message });
+        }
+      });
+      return el("li", {},
+        el("span", { className: `ev-icon ${tone}` }, icon(ICON.terminal)),
+        el("div", { className: "grow" },
+          el("div", { className: "title", textContent: `${j.job_id} · ${j.entry} (${j.gpu})` }),
+          el("div", { className: "meta", textContent: `会话 ${j.session} · 共享云盘 MyDrive/${j.drive_dir}${j.gh_repo ? ` · GitHub ${j.gh_repo}` : ""} · ${j.last_message || j.state}` })),
+        el("span", { className: `badge ${tone || "muted"}`, textContent: j.dry_run ? "干跑预检" : j.state }),
+        logBtn);
+    }));
+  }
+
+  /* 防空烧断电保护设置表单 */
+  function fillGuardForm(guard) {
+    if (!guard) return;
+    $("guard-low-bal-on").checked = guard.low_balance_alert_enabled !== false;
+    $("guard-low-bal-val").value = String(guard.low_balance_threshold ?? 200);
+    $("guard-idle-on").checked = guard.idle_guard_enabled !== false;
+    $("guard-idle-mins").value = String(guard.idle_minutes_threshold ?? 20);
+    $("guard-idle-action").value = guard.idle_action === "auto_stop" ? "auto_stop" : "alert_only";
+    $("guard-protect-orphan").checked = guard.protect_orphan_sessions !== false;
+    const pill = $("guard-status-pill");
+    if (pill) {
+      const autoStop = guard.idle_guard_enabled && guard.idle_action === "auto_stop";
+      pill.className = `status ${autoStop ? "warn" : "ok"}`;
+      pill.replaceChildren(el("span", { className: "d" }), autoStop ? "自动退卡巡逻中" : "安全仅告警档");
+    }
+    guardFilled = true;
+  }
+
+  $("guard-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("guard-error").textContent = "";
+    try {
+      const payload = {
+        low_balance_alert_enabled: $("guard-low-bal-on").checked,
+        low_balance_threshold: Number($("guard-low-bal-val").value),
+        idle_guard_enabled: $("guard-idle-on").checked,
+        idle_minutes_threshold: Number($("guard-idle-mins").value),
+        idle_action: $("guard-idle-action").value,
+        protect_orphan_sessions: $("guard-protect-orphan").checked,
+      };
+      const res = await postJSON("/api/guard/config", payload);
+      fillGuardForm(res.guard);
+      toast("防空烧断电保护配置已保存", {
+        tone: "success",
+        description: res.guard?.protect_orphan_sessions ? "已保存至 guard_config.json（孤儿机保护已启用）。" : "已保存至 guard_config.json。",
+      });
+      await refreshState();
+    } catch (err) {
+      $("guard-error").textContent = err.message || "保存防空烧配置失败。";
+    }
   });
 
   function renderWatchCard(watch, watcher) {
@@ -874,6 +1296,7 @@
 
     renderAttention(state.insights);
     renderWatchCard(pilot.watch, currentWatcher());
+    renderV3Overview(pilot);
 
     const waiting = api.enabled && !u && !api.error;
     const none = () => (waiting ? skel("value") : "–");
@@ -1403,6 +1826,8 @@
 
   /* ---------- 云端显卡页 ---------- */
   function renderSessions() {
+    const pilot = state.pilot ?? {};
+    const probes = pilot.probes ?? {};
     const counts = { all: state.sessions.length, busy: 0, idle: 0, orphan: 0, gone: 0 };
     for (const s of state.sessions) if (s.status in counts) counts[s.status]++;
     for (const n of document.querySelectorAll("#status-seg [data-n]")) n.textContent = String(counts[n.dataset.n] ?? 0);
@@ -1411,24 +1836,36 @@
       (statusFilter === "all" || s.status === statusFilter) &&
       (!q || [s.name, s.accelerator, hardware(s), s.endpoint, s.running].some((v) => (v ?? "").toLowerCase().includes(q))));
     replaceKeepingFocus($("sessions-body"), rows.map((s) => {
-      const t = lastRun(s);
       const hint = (STATUS[s.status] ?? [])[1];
       const m = s.metrics ?? {};
+      const targetKey = s.name || s.endpoint;
+      const isLive = LIVE.has(s.status);
+      const probe = probes[targetKey] || probes[s.endpoint] || null;
+      const runIdleText = [m.uptime_s != null ? `运行 ${dur(m.uptime_s)}` : null, m.idle_s ? `空闲 ${dur(m.idle_s)}` : null].filter(Boolean).join(" / ") || "–";
+
+      const actionWrap = el("div", { className: "sess-actions" });
+      if (isLive && targetKey) {
+        const probeBtn = el("button", { className: "btn sm", type: "button", textContent: "🔍 测显存/利用率" });
+        probeBtn.addEventListener("click", (e) => { e.stopPropagation(); handleProbeSession(targetKey); });
+        const filesBtn = el("button", { className: "btn sm", type: "button", textContent: "📂 云端文件 & 转存云盘" });
+        filesBtn.addEventListener("click", (e) => { e.stopPropagation(); openFilesDrawer(targetKey); });
+        const stopBtn = el("button", { className: "btn sm danger-soft", type: "button", textContent: "🛑 安全退卡" });
+        stopBtn.addEventListener("click", (e) => { e.stopPropagation(); openStopModal(s); });
+        actionWrap.append(probeBtn, filesBtn, stopBtn);
+      } else {
+        actionWrap.append(el("span", { className: "faint small", textContent: "已释放" }));
+      }
+
       return el("tr", { className: "clickable", dataset: { endpoint: s.endpoint } },
         el("td", { className: `name${s.name ? "" : " unknown"}`, title: [s.name, s.endpoint].filter(Boolean).join("\n") },
           el("div", {}, el("a", { className: "row-link", href: sessionHref(s.endpoint), textContent: s.name ?? "未命名机器", dataset: { key: s.endpoint } })),
           el("div", { className: "ep", textContent: s.endpoint ?? "" })),
         el("td", { className: "st", title: hint ?? "" }, statusPill(s.status), hint ? el("span", { className: "status-hint", textContent: hint }) : null),
         el("td", { className: "meta-cell", dataset: { label: "显卡规格" } }, hardware(s) ? el("span", { className: "tag", textContent: hardware(s) }) : "–"),
-        el("td", { className: `num meta-cell${m.uptime_s != null ? "" : " empty-val"}`, dataset: { label: "已运行时长" }, textContent: dur(m.uptime_s),
-          title: m.idle_s ? `已空闲 ${dur(m.idle_s)}` : "" }),
-        el("td", { className: `num meta-cell${m.idle_s ? "" : " empty-val"}${s.status === "idle" && m.idle_s >= state.insights.thresholds.idle_minutes * 60 ? " warn" : ""}`, dataset: { label: "空闲时长" }, textContent: m.idle_s ? dur(m.idle_s) : "–",
-          title: m.idle_cost ? `空闲约消耗 ${fmt(m.idle_cost)} 点` : "" }),
+        el("td", { className: "meta-cell", dataset: { label: "显存/利用率" } }, renderProbeCell(targetKey, probe)),
+        el("td", { className: `num meta-cell${m.uptime_s != null || m.idle_s ? "" : " empty-val"}`, dataset: { label: "已运行/空闲" }, textContent: runIdleText }),
         el("td", { className: `num meta-cell${m.rate != null ? "" : " empty-val"}`, dataset: { label: "耗点速度" } }, ...rateParts(m)),
-        el("td", { className: `num meta-cell${m.cost != null ? "" : " empty-val"}`, dataset: { label: "累计消耗" }, title: m.cost != null ? "从开机至今累计消耗估算" : "" },
-          ...(m.cost != null ? withEstimate(`${fmt(m.cost)} 点`, m.rate_estimated) : ["–"])),
-        el("td", { className: `job meta-cell${s.running ? "" : " empty-val"}`, dataset: { label: "运行任务" }, textContent: s.running ?? "–", title: s.running ?? "" }),
-        el("td", { className: `sub meta-cell col-last${t ? "" : " empty-val"}`, dataset: { label: "最近执行" }, textContent: t ? `${baseName(s.last_execution.source) || "代码"} · ${rel(t)}` : "–", title: t ? `${s.last_execution.source ?? ""}\n${s.last_execution.time}` : "" }));
+        el("td", { className: "meta-cell", dataset: { label: "快捷操作" } }, actionWrap));
     }));
     const empty = rows.length === 0;
     $("sessions-table").hidden = empty;
@@ -1437,6 +1874,7 @@
     $("sessions-empty-title").textContent = anySessions ? "没有符合筛选条件的显卡会话" : "当前没有运行中的云端显卡";
     $("sessions-empty-desc").textContent = anySessions ? "可以尝试切换其他状态标签或清空搜索关键字。" : "此刻没有机器在扣减算力点，非常省钱。如需温和蹲一张 A100 并跑完自动退卡，可复制下方命令：";
     $("sessions-snippet").hidden = anySessions;
+    renderOfflineJobs(pilot.jobs ?? []);
   }
   $("status-seg").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
@@ -1699,8 +2137,9 @@
   }
   function renderSettings() {
     const c = state.config, api = state.api, pilot = state.pilot ?? {};
-    const auth = pilot.auth ?? {}, proxy = pilot.proxy ?? {};
+    const auth = pilot.auth ?? {}, proxy = pilot.proxy ?? {}, auto = pilot.autostart ?? {}, ls = pilot.lazy_sleep ?? {};
     if (!alertsFilled) fillAlerts();
+    if (!guardFilled && pilot.guard) fillGuardForm(pilot.guard);
     renderNotify();
 
     const st = $("set-api-status");
@@ -1713,7 +2152,8 @@
       ["已绑定主号（脱敏）", auth.masked_email ? maskEmail(auth.masked_email) : (auth.bound ? "已绑定（待同步邮箱）" : "尚未绑定")],
       ["Colab 核心权限", auth.has_colab_scope ? "完整（包含 colaboratory 权限）" : "缺失（需运行 colab-pilot login 并勾选「全选」）"],
       ["静默自动续期", auth.auto_refresh_enabled ? `已开启（refresh_token 就绪，本轮已自动续期 ${auth.auto_refresh_count ?? 0} 次）` : "未开启"],
-      ["最近静默续期", auth.last_refresh_at ? new Date(auth.last_refresh_at).toLocaleString("zh-CN") : "当前令牌有效期内"],
+      ["无黑框开机自启", auto.enabled ? `已开启（${auto.mechanism} · pythonw.exe 零黑框）` : "未开启（可运行 colab-pilot autostart --enable）"],
+      ["智能休眠省流", `已启用（关页 ${ls.idle_threshold_sec ?? 180} 秒无任务自动休眠，已唤醒 ${ls.wake_count ?? 0} 次）`],
       ["本机代理通道", proxy.active_https_proxy ? `${proxy.active_https_proxy}（${proxy.reachable ? "在线" : "未连通"}）` : "直连模式"],
       ["轮询间隔", c.api_enabled ? `每 ${Math.round(c.interval)} 秒同步一次` : "已关闭（--no-api）"],
       ["最近成功同步", api.updated_at ? new Date(api.updated_at).toLocaleString("zh-CN") : "尚未成功同步"],
@@ -1721,6 +2161,7 @@
     ]);
     kvRows($("set-sources"), [
       ["隔离凭证文件", auth.store_path || "–"],
+      ["防空烧配置文件", pilot.guard?.config_path || "–"],
       ["历史算力采样库", `${c.usage_log || "–"}（已持久保存 ${pilot.usage_log_samples ?? 0} 条记录）`],
       ["会话状态文件", c.sessions_paths.map(tildify).join("\n")],
       ["执行历史目录", tildify(c.history_dir)],
@@ -2054,6 +2495,14 @@
       ic: ICON.chip,
       run: () => openWatchModal(),
     });
+    items.push({
+      group: "快捷操作",
+      label: "投递脱机训练（本地 0 占用）",
+      sub: "代码直传云端脱机运行 + 共享云盘/GitHub 双分流 + 自动退卡",
+      words: "job submit 脱机 训练 上传 云盘 drive github",
+      ic: ICON.terminal,
+      run: () => openJobModal(),
+    });
     if (state) {
       for (const s of state.sessions) {
         items.push({ group: "云端显卡", label: s.name ?? "未命名云端机器", sub: [hardware(s), s.running].filter(Boolean).join(" · ") || s.endpoint,
@@ -2212,7 +2661,7 @@
 
   let ticks = 0;
   async function tick(routeChanged = false) {
-    if (routeChanged) { logKey = null; historyKey = null; activityKey = null; alertsFilled = false; }
+    if (routeChanged) { logKey = null; historyKey = null; activityKey = null; alertsFilled = false; guardFilled = false; }
     await refreshState();
     if (!state) return;
     if (route === "overview") {

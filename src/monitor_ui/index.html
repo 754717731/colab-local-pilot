@@ -54,6 +54,7 @@
         <span class="conn-text"><span class="conn-title" id="conn-title">正在连接…</span><span class="conn-sub" id="conn-sub">正在等待本机监控服务响应</span></span>
       </div>
       <span class="grow"></span>
+      <span class="sleep-pill" id="sleep-pill" title="关页超过 180 秒且无蹲卡/自动断电巡逻/脱机任务时自动零流量休眠">⚡ 智能休眠省流已启用（关页零流量）</span>
       <span class="acct-pill" id="acct-pill" hidden></span>
       <button class="search-trigger" type="button" id="cmdk-open" aria-haspopup="dialog" aria-controls="cmdk" aria-label="搜索页面、显卡与日志"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg><span class="search-label">快速搜索…</span><kbd class="kbd" data-shortcut-label="K">Ctrl K</kbd></button>
     </header>
@@ -66,6 +67,9 @@
           <div class="lede" id="lede">正在同步 Google Colab 账号状态…</div>
         </div>
         <div class="page-actions">
+          <button class="btn job-cta" type="button" id="overview-job-btn" data-job-trigger>
+            <span>🚀 投递脱机训练（本地0占用）</span>
+          </button>
           <button class="btn primary watch-cta" type="button" id="overview-watch-btn" data-watch-trigger>
             <span class="watch-cta-dot" aria-hidden="true"></span>
             <span class="watch-cta-text">🎯 安全蹲卡 / 申请显卡</span>
@@ -172,6 +176,21 @@
         <div class="watch-grid" id="watch-body"></div>
       </section>
 
+      <!-- V3 防空烧保护、无黑框自启与脱机作业速览卡片 -->
+      <section class="card v3-bar-card" id="v3-overview-card">
+        <div class="card-head">
+          <div>
+            <h2>🛡️ 防空烧保护 · 无黑框自启 · 脱机作业与多 Agent 队列</h2>
+            <p class="card-desc" id="v3-guard-desc">默认采用「仅告警 + 保护孤儿机」安全档，绝不误关正在通宵运行的云端实验。</p>
+          </div>
+          <div class="watch-head-right">
+            <a class="btn sm" href="#/settings">配置防空烧规则</a>
+            <button class="btn sm primary" type="button" data-job-trigger>🚀 投递脱机训练</button>
+          </div>
+        </div>
+        <div class="watch-grid" id="v3-overview-grid"></div>
+      </section>
+
       <div class="split">
         <section class="card">
           <div class="card-head"><div><h2>当前运行中的云端显卡</h2><p class="card-desc">展示正在计费的 A100 / L4 / T4 机器、已运行时长与空闲时长</p></div><a class="btn ghost sm link-arrow" href="#/sessions">查看全部显卡<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
@@ -203,6 +222,9 @@
           <div class="lede">查看账号下所有正在运行、空闲、孤儿或已释放的云端机器，点击任意一行可查看明细与一键退卡命令。</div>
         </div>
         <div class="page-actions">
+          <button class="btn job-cta" type="button" id="sessions-job-btn" data-job-trigger>
+            <span>🚀 投递脱机训练（本地0占用）</span>
+          </button>
           <button class="btn primary watch-cta" type="button" id="sessions-watch-btn" data-watch-trigger>
             <span class="watch-cta-dot" aria-hidden="true"></span>
             <span class="watch-cta-text">🎯 安全蹲卡 / 申请显卡</span>
@@ -257,8 +279,8 @@
       <section class="card">
         <div class="table-wrap" id="sessions-table">
           <table>
-            <thead><tr><th>会话名称</th><th>当前状态</th><th>显卡规格</th><th class="num">已运行时长</th><th class="num">空闲时长</th><th class="num">耗点速度</th><th class="num">累计消耗</th><th>运行任务</th><th class="col-last">最近执行</th></tr></thead>
-            <tbody id="sessions-body"><tr class="skel-tr" aria-hidden="true"><td colspan="9"><span class="skeleton line"></span></td></tr></tbody>
+            <thead><tr><th>会话名称</th><th>当前状态</th><th>显卡规格</th><th>显存 / GPU 利用率</th><th class="num">已运行 / 空闲</th><th class="num">耗点速度</th><th>快捷操作（测显存 · 云盘转存 · 安全退卡）</th></tr></thead>
+            <tbody id="sessions-body"><tr class="skel-tr" aria-hidden="true"><td colspan="7"><span class="skeleton line"></span></td></tr></tbody>
           </table>
         </div>
         <div class="empty" id="sessions-empty" hidden>
@@ -267,6 +289,18 @@
           <div class="empty-desc" id="sessions-empty-desc">此刻没有机器在扣减算力点，非常省钱。如需安全蹲一张 A100 并自动跑完退卡，可复制下方命令：</div>
           <div class="snippet" id="sessions-snippet"><code>colab-pilot watch --gpu A100 --fallback L4 --exec train.py --auto-stop</code><button class="btn icon copy" type="button" aria-label="复制命令"></button></div>
         </div>
+      </section>
+
+      <!-- 云端脱机作业列表 -->
+      <section class="card" id="offline-jobs-card" style="margin-top:16px">
+        <div class="card-head">
+          <div>
+            <h2>🚀 云端脱机训练作业（本机断网 / 关机照跑）</h2>
+            <p class="card-desc">重权重自动存子号共享 Google Drive（本地 0 占用），轻指标可选同步 GitHub，跑完自动刷盘退卡。</p>
+          </div>
+          <button class="btn sm primary" type="button" data-job-trigger>+ 新建脱机训练</button>
+        </div>
+        <ul class="rows" id="offline-jobs-list"></ul>
       </section>
     </main>
 
@@ -328,6 +362,55 @@
         </div>
       </div>
       <div class="settings">
+        <section class="card guard-card" id="guard-settings-card">
+          <div class="card-head">
+            <div>
+              <h2>🛡️ 防空烧断电保护 & 余额预警</h2>
+              <p class="card-desc">持久保存于 _runtime\logs\guard_config.json。默认开启「孤儿机保护 + 仅弹窗警告」，100% 保护你正在通宵运行的现有显卡！</p>
+            </div>
+            <span class="status ok" id="guard-status-pill"><span class="d"></span>安全守护中</span>
+          </div>
+          <form class="alerts" id="guard-form" novalidate>
+            <div class="guard-row">
+              <div class="field-content">
+                <span class="field-label">1. 算力点低余额桌面提醒</span>
+                <span class="field-help">剩余算力点低于下方阈值时，自动弹出 Windows 桌面置顶提醒。</span>
+              </div>
+              <div class="guard-controls">
+                <label class="switch light"><input type="checkbox" id="guard-low-bal-on" checked><span class="track"></span></label>
+                <span class="field-input" style="width:130px"><input type="number" id="guard-low-bal-val" min="1" max="100000" step="10" value="200"><span class="unit">点</span></span>
+              </div>
+            </div>
+            <div class="guard-row">
+              <div class="field-content">
+                <span class="field-label">2. GPU 连续 0% 利用率闲置保护</span>
+                <span class="field-help">显卡连续空转超过设定分钟数时自动告警或止损断电（防止训练崩了白烧钱）。</span>
+              </div>
+              <div class="guard-controls">
+                <label class="switch light"><input type="checkbox" id="guard-idle-on" checked><span class="track"></span></label>
+                <span class="field-input" style="width:130px"><input type="number" id="guard-idle-mins" min="1" max="1440" step="1" value="20"><span class="unit">分钟</span></span>
+              </div>
+            </div>
+            <div class="guard-row">
+              <div class="field-content">
+                <span class="field-label">闲置触发后的保护动作</span>
+                <span class="field-help">推荐使用「仅弹窗警告」安全档；若开启自动退卡，后台将保持活跃巡逻。</span>
+              </div>
+              <select id="guard-idle-action" class="wm-select" style="width:270px">
+                <option value="alert_only" selected>仅弹 Windows 桌面置顶警告（默认安全档）</option>
+                <option value="auto_stop">自动退卡断电止损（仅对非保护机器生效）</option>
+              </select>
+            </div>
+            <label class="wm-check-row" style="margin:6px 0 12px">
+              <input type="checkbox" id="guard-protect-orphan" checked>
+              <span><strong>🛡️ 保护未托管孤儿机不自动断电（强烈推荐保持开启）</strong><small>对于在浏览器手动开启或本机未登记的孤儿实例（如正在跑通宵实验的 A100），无论何种设置都绝不自动关机！</small></span>
+            </label>
+            <div class="alerts-foot">
+              <span class="field-error" id="guard-error" role="alert"></span>
+              <button class="btn primary" type="submit" id="guard-save-btn">保存防空烧配置</button>
+            </div>
+          </form>
+        </section>
         <section class="card">
           <div class="card-head"><div><h2>界面主题</h2><p class="card-desc">选择适合当前环境的明暗外观（保存在本机浏览器）。</p></div></div>
           <div class="card-body">
@@ -560,6 +643,144 @@
     <button class="btn primary" type="button" id="acquired-ok-btn">我知道了</button>
   </div>
 </div>
+
+<!-- 投递云端脱机训练模态框（本地 0 占用） -->
+<div class="modal-scrim" id="job-modal-scrim" hidden></div>
+<div class="modal job-modal" id="job-modal" role="dialog" aria-modal="true" aria-labelledby="job-modal-title" tabindex="-1" hidden>
+  <div class="modal-head">
+    <div>
+      <h2 id="job-modal-title">🚀 投递脱机训练（本地 0 占用）</h2>
+      <p class="modal-sub">本机代码自动排除缓存与密钥后打包直传云端，脱离会话后台独立运行——即使本机断网或直接关机，云端依然跑完并自动存盘！</p>
+    </div>
+    <button class="btn ghost icon" type="button" id="job-modal-close" aria-label="关闭窗口"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="modal-body">
+    <div class="wm-sec">
+      <label class="wm-field">
+        <span class="wm-label">1. 本机项目代码目录</span>
+        <input type="text" id="job-code-dir" class="wm-input mono" placeholder="例如：D:\Projects\my_experiment">
+        <span class="wm-hint">自动排除 .git、_hf_cache、_runtime、node_modules、*.env、*token* 及 &gt;50MB 权重文件，绝不泄漏密钥。</span>
+      </label>
+    </div>
+    <div class="wm-sec wm-two-col">
+      <label class="wm-field">
+        <span class="wm-label">2. 入口 Python 脚本（相对路径）</span>
+        <input type="text" id="job-entry" class="wm-input mono" placeholder="例如：train.py 或 scripts/run.py" value="train.py">
+      </label>
+      <label class="wm-field">
+        <span class="wm-label">3. 目标显卡 / 复用已有会话</span>
+        <select id="job-session-mode" class="wm-select">
+          <option value="">新开一张云端显卡（按下方卡型）</option>
+        </select>
+      </label>
+    </div>
+    <div class="wm-sec wm-two-col">
+      <label class="wm-field">
+        <span class="wm-label">首选卡型</span>
+        <select id="job-gpu" class="wm-select">
+          <option value="A100" selected>A100（40G/80G 旗舰训练）</option>
+          <option value="H100">H100（80G 顶配算力）</option>
+          <option value="L4">L4（24G 性价比王）</option>
+          <option value="T4">T4（16G 轻量调试）</option>
+          <option value="G4">G4（官方可选规格）</option>
+        </select>
+      </label>
+      <label class="wm-field">
+        <span class="wm-label">备选降级卡（可选）</span>
+        <select id="job-fallback" class="wm-select">
+          <option value="">不降级</option>
+          <option value="L4">缺卡时切换 L4</option>
+          <option value="T4">缺卡时切换 T4</option>
+        </select>
+      </label>
+    </div>
+    <div class="wm-sec">
+      <label class="wm-field">
+        <span class="wm-label">4. 重权重/结果包保存目录（子号共享 Google Drive · 本地 0 占用）</span>
+        <input type="text" id="job-drive-dir" class="wm-input mono" placeholder="Colab_Shared/my_project" value="Colab_Shared/pilot_exp">
+        <div class="drive-tip">💡 <strong>子号零占用秘籍</strong>：只需在主号 Google Drive 里把 <code>Colab_Shared</code> 文件夹右键共享给你的家庭组子号一次，以后所有模型权重和结果压缩包都会自动存入该目录，子号直接打开自己的云盘即可下载，本机硬盘 0 占用！</div>
+      </label>
+    </div>
+    <div class="wm-sec wm-two-col">
+      <label class="wm-field">
+        <span class="wm-label">5. 轻指标同步 GitHub 仓库（可选，≤5MB）</span>
+        <input type="text" id="job-gh-repo" class="wm-input mono" placeholder="留空仅走共享云盘，如 754717731/exp-sync">
+      </label>
+      <label class="wm-field">
+        <span class="wm-label">GitHub Token 环境变量名（可选）</span>
+        <input type="text" id="job-gh-token-env" class="wm-input mono" placeholder="例如：PILOT_GH_TOKEN（绝不落盘）">
+      </label>
+    </div>
+    <label class="wm-check-row">
+      <input type="checkbox" id="job-auto-stop" checked>
+      <span><strong>跑完自动双刷盘并云端退卡（防本机关机后忘关白烧钱）</strong><small>训练结束后先执行 os.sync() + 10秒落盘确认，再在云端主动释放 GPU 运行时。</small></span>
+    </label>
+    <div class="job-dry-result" id="job-dry-result" hidden></div>
+    <div class="wm-error" id="job-form-error" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <button class="btn sm watch-sim-btn" type="button" id="job-dry-btn">🧪 干跑预检（Dry-run · 不连云端）</button>
+    <div class="modal-foot-right">
+      <button class="btn" type="button" id="job-cancel-btn">取消</button>
+      <button class="btn primary" type="button" id="job-submit-btn">🚀 一键投递云端脱机运行</button>
+    </div>
+  </div>
+</div>
+
+<!-- 二次确认安全退卡模态框 -->
+<div class="modal-scrim acquired-scrim" id="stop-modal-scrim" hidden></div>
+<div class="modal stop-modal" id="stop-modal" role="dialog" aria-modal="true" aria-labelledby="stop-modal-title" tabindex="-1" hidden>
+  <div class="modal-head stop-modal-head">
+    <div>
+      <h2 id="stop-modal-title">🛑 二次确认：安全退卡释放显卡</h2>
+      <p class="modal-sub">为防止误点关闭正在通宵训练的实例，请仔细核对下方目标会话信息后再确认退卡。</p>
+    </div>
+    <button class="btn ghost icon" type="button" id="stop-modal-close" aria-label="关闭窗口"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="modal-body">
+    <div class="stop-danger-box">
+      <div class="stop-danger-title">⚠️ 重要警告：退卡后未存入 Google Drive 的 <code>/content</code> 临时文件将被永久清空！</div>
+      <div class="stop-danger-desc">若该机器上仍有未保存的权重或实验产物，请先点击「取消」，使用「📂 云端文件 &amp; 转存云盘」功能备份后再退卡。</div>
+    </div>
+    <dl class="d-facts" style="margin-top:0">
+      <dt>目标会话 ID</dt><dd class="mono" id="stop-target-id">–</dd>
+      <dt>显卡规格</dt><dd class="mono" id="stop-target-gpu">–</dd>
+      <dt>当前状态</dt><dd id="stop-target-status">–</dd>
+    </dl>
+    <div class="wm-error" id="stop-form-error" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <div class="modal-foot-right">
+      <button class="btn" type="button" id="stop-cancel-btn">取消（保留显卡继续运行）</button>
+      <button class="btn danger" type="button" id="stop-confirm-btn">🛑 确认退卡释放</button>
+    </div>
+  </div>
+</div>
+
+<!-- 云端文件浏览 & 一键转存共享 Google Drive 侧边抽屉 -->
+<div class="drawer-scrim" id="files-drawer-scrim" hidden></div>
+<aside class="drawer" id="files-drawer" role="dialog" aria-modal="true" aria-labelledby="files-drawer-title" tabindex="-1" hidden>
+  <div class="drawer-head">
+    <div class="drawer-titles">
+      <h2 id="files-drawer-title">📂 云端文件浏览 &amp; 共享云盘转存</h2>
+      <div class="drawer-ep" id="files-drawer-ep">–</div>
+    </div>
+    <button class="btn ghost icon" type="button" id="files-drawer-close" aria-label="关闭文件抽屉"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="drawer-body">
+    <div class="files-toolbar">
+      <label class="wm-field" style="flex:1">
+        <span class="wm-label">目标共享 Google Drive 目录（本地 0 占用）</span>
+        <input type="text" id="files-drive-dir" class="wm-input mono" value="Colab_Shared/exports">
+      </label>
+      <button class="btn sm" type="button" id="files-up-btn">⬆ 上级</button>
+      <button class="btn sm" type="button" id="files-refresh-btn">🔄 刷新</button>
+    </div>
+    <div class="files-path-bar mono" id="files-path-bar">/content</div>
+    <div class="wm-error" id="files-error" role="alert" hidden></div>
+    <ul class="rows files-list" id="files-list"></ul>
+  </div>
+</aside>
 
 <section class="toaster" id="toaster" aria-label="消息通知" aria-live="polite"></section>
 <div class="tip" id="tip" role="tooltip" hidden></div>

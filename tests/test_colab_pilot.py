@@ -70,7 +70,7 @@ def test_cli_doctor_and_all_subcommand_helps() -> None:
     assert res.returncode == 0, res.stderr
     assert "Colab Local Pilot" in res.stdout
 
-    for subcmd in ("doctor", "login", "status", "watch", "monitor", "stop", "colab"):
+    for subcmd in ("doctor", "login", "status", "watch", "monitor", "stop", "colab", "autostart", "job", "queue"):
         h = _run_cmd(subcmd, "--help")
         assert h.returncode == 0, f"{subcmd} --help failed: {h.stderr}"
 
@@ -893,3 +893,406 @@ def test_watch_desktop_notify_toggle_on_gpu_acquired(tmp_path: Path) -> None:
     assert alerts_off == []
     ws_off = json.loads(runner_off.status_file.read_text(encoding="utf-8"))
     assert ws_off["acquired_event_id"] and ws_off["acquired_event_id"].startswith("acq-")
+
+
+# ---------------------------------------------------------------------------
+# 5. V3 Tests: pythonw Autostart, Lazy Sleep, Bundler, Offline Daemon, Queue & Guard
+# ---------------------------------------------------------------------------
+
+
+def test_autostart_hkcu_pythonw_command_and_lifecycle(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+    (root / "_runtime" / "venv" / "Scripts").mkdir(parents=True, exist_ok=True)
+    (root / "_runtime" / "venv" / "Scripts" / "pythonw.exe").write_bytes(b"")
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "colab_pilot.py").write_text("# stub\n", encoding="utf-8")
+
+    class FakeRegBackend:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+
+        def get_value(self, name: str) -> str | None:
+            return self.store.get(name)
+
+        def set_value(self, name: str, value: str) -> None:
+            self.store[name] = value
+
+        def delete_value(self, name: str) -> bool:
+            return self.store.pop(name, None) is not None
+
+    backend = FakeRegBackend()
+    mgr = cp.AutostartManager(root_dir=root, backend=backend)
+
+    st0 = mgr.status(port=8765)
+    assert st0["enabled"] is False
+    assert st0["zero_c_drive_files"] is True
+    assert "pythonw.exe" in st0["expected_command"].lower()
+    assert "--foreground-quiet" in st0["expected_command"]
+    assert not cp.is_c_drive_path(st0["pythonw_path"])
+
+    st_on = mgr.enable(port=8765)
+    assert st_on["enabled"] is True
+    assert st_on["windowless"] is True
+    assert st_on["matches_expected"] is True
+    assert backend.get_value(cp.AUTOSTART_VALUE_NAME) == st_on["expected_command"]
+
+    st_off = mgr.disable(port=8765)
+    assert st_off["enabled"] is False
+    assert st_off["removed"] is True
+    assert backend.get_value(cp.AUTOSTART_VALUE_NAME) is None
+
+
+def test_lazy_sleep_mode_enters_zero_traffic_and_wakes_on_client() -> None:
+    import threading
+
+    import colab_pilot_monitor as cpm
+
+    fake_now = [1000.0]
+    stay_awake = [False]
+    poll_calls = [0]
+
+    class FakeBridge:
+        def has_external_update(self) -> bool:
+            return False
+
+        def fetch_usage(self) -> dict:
+            poll_calls[0] += 1
+            return {"balance": 500.0, "rate_per_hour": 0.0, "assignments_count": 0}
+
+        def fetch_assignments(self) -> list[dict]:
+            return []
+
+    poller = cpm.HotReloadApiPoller(
+        FakeBridge(),  # type: ignore[arg-type]
+        interval=60.0,
+        idle_sleep_after_sec=180.0,
+        should_stay_awake_fn=lambda: stay_awake[0],
+        clock=lambda: fake_now[0],
+    )
+
+    # Not idle yet -> should NOT sleep
+    assert poller.should_sleep() is False
+
+    # Advance >180s with no active tasks -> MUST enter sleep
+    fake_now[0] += 185.0
+    assert poller.should_sleep() is True
+
+    # If watcher / auto-stop guard / active job is running -> MUST stay awake
+    stay_awake[0] = True
+    assert poller.should_sleep() is False
+    stay_awake[0] = False
+    assert poller.should_sleep() is True
+
+    # Run poller thread while already idle -> should sleep with ZERO fetch_usage calls
+    stop = threading.Event()
+    t = threading.Thread(target=poller.run, args=(stop,), daemon=True)
+    t.start()
+    try:
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not poller.lazy_sleep_snapshot()["sleeping"]:
+            time.sleep(0.05)
+        assert poller.lazy_sleep_snapshot()["sleeping"] is True
+        assert poll_calls[0] == 0, "Poller must make ZERO cloud calls while in Lazy Sleep Mode"
+
+        # Browser opens /api/state -> touch_client wakes poller in milliseconds
+        woke = poller.touch_client(wake_if_sleeping=True)
+        assert woke is True
+        deadline = time.time() + 3.0
+        while time.time() < deadline and poll_calls[0] < 1:
+            time.sleep(0.05)
+        assert poll_calls[0] >= 1
+        snap = poller.lazy_sleep_snapshot()
+        assert snap["sleeping"] is False
+        assert snap["wake_count"] == 1
+    finally:
+        stop.set()
+        poller._wake_event.set()
+        t.join(timeout=3.0)
+
+
+def test_code_bundler_filters_secrets_caches_weights_and_generates_offline_daemon(tmp_path: Path) -> None:
+    import tarfile
+
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "sample_proj"
+    proj.mkdir(parents=True)
+    (proj / "train.py").write_text("print('hello train')\n", encoding="utf-8")
+    (proj / "utils").mkdir()
+    (proj / "utils" / "data.py").write_text("X = 1\n", encoding="utf-8")
+
+    # Things that MUST be excluded
+    (proj / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    (proj / "github_token.txt").write_text("ghp_1234567890abcdef1234567890\n", encoding="utf-8")
+    (proj / "my_secret.json").write_text("{}\n", encoding="utf-8")
+    (proj / "weights.safetensors").write_bytes(b"0" * 128)
+    (proj / "big_blob.dat").write_bytes(b"x" * 2048)
+    for bad_dir in (".git", "_hf_cache", "_tmp_cache", "_runtime", "node_modules", "__pycache__"):
+        d = proj / bad_dir
+        d.mkdir()
+        (d / "junk.txt").write_text("ignore me\n", encoding="utf-8")
+
+    out_tar = root / "_runtime" / "tmp" / "bundle_test.tar.gz"
+    manifest = cpj.create_code_bundle(proj, "train.py", out_tar, max_file_bytes=1024)
+    assert manifest.included_files == ["train.py", "utils/data.py"]
+    assert len(manifest.skipped_files) >= 10
+
+    with tarfile.open(out_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert names == {"train.py", "utils/data.py"}
+
+    # Verify generated cloud offline daemon script contains all required V3 guarantees
+    daemon_src = cpj.render_remote_daemon_script(
+        job_id="job-unit-01",
+        entry_rel="train.py",
+        drive_dir="Colab_Shared/sample_proj",
+        gh_repo="754717731/sample-sync",
+        auto_stop=True,
+    )
+    assert "/content/pilot_cache" in daemon_src
+    assert "Colab_Shared/sample_proj" in daemon_src
+    assert "http.https://github.com/.extraheader=AUTHORIZATION: basic" in daemon_src
+    assert "***TOKEN***" in daemon_src
+    assert "os.sync()" in daemon_src
+    assert "time.sleep(10)" in daemon_src
+    assert "runtime.unassign()" in daemon_src
+
+    # Verify JobManager dry-run and mocked live submit
+    commands: list[list[str]] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        commands.append(list(cmd))
+        sub = cmd[1]
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 9876, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="OK\n", stderr="")
+
+    jm = cpj.JobManager(root_dir=root, runner_fn=fake_runner)
+    dry_rec = jm.submit(code_dir=proj, entry="train.py", gpu="A100", dry_run=True)
+    assert dry_rec["state"] == "dry_run_ok"
+    assert commands == []
+
+    live_rec = jm.submit(
+        code_dir=proj,
+        entry="train.py",
+        gpu="A100",
+        session="existing-a100",
+        drive_dir="Colab_Shared/unit_test",
+        auto_stop=True,
+        dry_run=False,
+    )
+    assert live_rec["state"] == "running"
+    assert live_rec["detached_pid"] == 9876
+    subs = [c[1] for c in commands]
+    assert "new" not in subs  # Reused existing session
+    assert subs.count("upload") == 2  # bundle + daemon
+    assert "exec" in subs
+
+
+def test_multi_agent_queue_manager_priority_and_cancel(tmp_path: Path) -> None:
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    qm = cpj.QueueManager(root_dir=root)
+    q1 = qm.add(agent="worker-codex", gpu="L4", project="proj-a", priority=3)
+    q2 = qm.add(agent="worker-neon", gpu="A100", project="proj-b", priority=9)
+    q3 = qm.add(agent="worker-claude", gpu="A100", project="proj-c", priority=5)
+
+    items = qm.list_items(include_done=False)
+    assert [i["id"] for i in items] == [q2["id"], q3["id"], q1["id"]]
+
+    claimed = qm.claim_next(gpu="A100")
+    assert claimed is not None and claimed["id"] == q2["id"]
+    assert claimed["status"] == "running"
+
+    cancelled = qm.cancel(q3["id"])
+    assert cancelled is not None and cancelled["status"] == "cancelled"
+    active = qm.list_items(include_done=False)
+    assert [i["id"] for i in active] == [q2["id"], q1["id"]]
+
+
+def test_monitor_v3_ops_apis_guard_orphan_protection_and_csrf(tmp_path: Path) -> None:
+    import threading
+
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    proj = root / "mini_code"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('ok')\n", encoding="utf-8")
+
+    runner_calls: list[list[str]] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        runner_calls.append(list(cmd))
+        sub = cmd[1]
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout="NVIDIA A100-SXM4-40GB, 18432 MiB, 40960 MiB, 92 %, 64\n",
+                stderr="",
+            )
+        if sub == "exec" and input_text and "os.scandir" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "path": "/content",
+                        "items": [
+                            {"name": "checkpoints", "path": "/content/checkpoints", "is_dir": True, "size_bytes": 4096, "mtime": 1.0},
+                            {"name": "metrics.json", "path": "/content/metrics.json", "is_dir": False, "size_bytes": 512, "mtime": 2.0},
+                        ],
+                    }
+                ),
+                stderr="",
+            )
+        if sub == "exec" and input_text and "dst_dir" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "saved_to": "/content/drive/MyDrive/Colab_Shared/demo/checkpoints.zip", "size_bytes": 4096}),
+                stderr="",
+            )
+        if sub == "stop":
+            return cp.CmdResult(returncode=0, stdout="[colab] Session terminated.\n", stderr="")
+        return cp.CmdResult(returncode=0, stdout="OK\n", stderr="")
+
+    guard = cpm.IdleGuardManager(root_dir=root)
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        guard_manager=guard,
+        runner_fn=fake_runner,
+        root_dir=root,
+    )
+
+    port = _free_local_port()
+    server = cpm.make_pilot_server(app, "127.0.0.1", port)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1"}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        # 1) CSRF must reject POST without custom header on new endpoints
+        st_csrf, _ = _http_post_json(f"{base}/api/sessions/probe", {"session": "demo-a100"}, headers={"Origin": base})
+        assert st_csrf == 403
+        st_csrf2, _ = _http_post_json(f"{base}/api/sessions/stop", {"session": "demo-a100", "confirm": True, "confirm_target": "demo-a100"})
+        assert st_csrf2 == 403
+
+        # 2) Probe VRAM / GPU utilization / temperature
+        st_p, d_p = _http_post_json(f"{base}/api/sessions/probe", {"session": "demo-a100"}, headers=hdrs)
+        assert st_p == 200, d_p
+        assert d_p["probe"]["memory_used_mib"] == 18432
+        assert d_p["probe"]["memory_total_mib"] == 40960
+        assert d_p["probe"]["utilization_gpu"] == 92
+        assert d_p["probe"]["temperature_c"] == 64
+        assert "满血训练中" in d_p["probe"]["verdict_zh"]
+
+        # 3) Remote files listing + Drive transfer
+        with opener.open(f"{base}/api/sessions/files?session=demo-a100&path=/content", timeout=5.0) as resp:
+            files_data = json.loads(resp.read().decode("utf-8"))
+        assert files_data["ok"] is True
+        assert len(files_data["items"]) == 2
+
+        st_tr, d_tr = _http_post_json(
+            f"{base}/api/sessions/transfer-drive",
+            {"session": "demo-a100", "remote_path": "/content/checkpoints", "drive_dir": "Colab_Shared/demo"},
+            headers=hdrs,
+        )
+        assert st_tr == 200 and d_tr["ok"] is True
+        assert "Colab_Shared/demo" in d_tr["saved_to"]
+
+        # 4) Stop requires explicit secondary confirmation!
+        st_unconf, _ = _http_post_json(f"{base}/api/sessions/stop", {"session": "demo-a100"}, headers=hdrs)
+        assert st_unconf == 400
+        assert not any(c[1] == "stop" for c in runner_calls)
+
+        st_conf, d_conf = _http_post_json(
+            f"{base}/api/sessions/stop",
+            {"session": "demo-a100", "confirm": True, "confirm_target": "demo-a100"},
+            headers=hdrs,
+        )
+        assert st_conf == 200 and d_conf["ok"] is True and d_conf["stopped"] == "demo-a100"
+
+        # 5) Dry-run offline job submission via API
+        st_job, d_job = _http_post_json(
+            f"{base}/api/jobs/submit",
+            {"code_dir": str(proj), "entry": "train.py", "gpu": "A100", "dry_run": True},
+            headers=hdrs,
+        )
+        assert st_job == 200 and d_job["ok"] is True and d_job["job"]["state"] == "dry_run_ok"
+
+        # 6) Guard config update & ORPHAN protection test
+        # Default must be safe alert_only + protect_orphan_sessions=True
+        assert guard.get_config()["idle_action"] == "alert_only"
+        assert guard.get_config()["protect_orphan_sessions"] is True
+
+        st_g, d_g = _http_post_json(
+            f"{base}/api/guard/config",
+            {
+                "low_balance_alert_enabled": True,
+                "low_balance_threshold": 300,
+                "idle_guard_enabled": True,
+                "idle_minutes_threshold": 10,
+                "idle_action": "auto_stop",
+                "protect_orphan_sessions": True,
+            },
+            headers=hdrs,
+        )
+        assert st_g == 200 and d_g["ok"] is True
+        assert guard.config_path.exists()
+
+        stopped_by_guard: list[str] = []
+        alerts_by_guard: list[tuple[str, str]] = []
+        events = guard.evaluate(
+            usage={"balance": 150.0, "rate_per_hour": 9.59},
+            sessions=[
+                {
+                    "name": None,
+                    "endpoint": "gpu-a100-s-ass1c0-3y4n554gi6in",
+                    "status": "orphan",
+                    "metrics": {"idle_s": 3600},
+                },
+                {
+                    "name": "managed-l4",
+                    "endpoint": "gpu-l4-managed",
+                    "status": "idle",
+                    "metrics": {"idle_s": 1800},
+                },
+            ],
+            probes={
+                "gpu-a100-s-ass1c0-3y4n554gi6in": {"utilization_gpu": 0},
+                "managed-l4": {"utilization_gpu": 0},
+            },
+            stop_session_fn=lambda k: (stopped_by_guard.append(k) or (200, {"ok": True})),
+            notify_fn=lambda title, body: alerts_by_guard.append((title, body)),
+            now_ts=10000.0,
+        )
+        # Orphan A100 MUST NEVER be auto-stopped while protect_orphan_sessions=True!
+        assert "gpu-a100-s-ass1c0-3y4n554gi6in" not in stopped_by_guard
+        assert "managed-l4" in stopped_by_guard
+        assert any(e["kind"] == "low_balance_alert" for e in events)
+        assert any(e["kind"] == "idle_alert" and e.get("session") == "gpu-a100-s-ass1c0-3y4n554gi6in" for e in events)
+        assert any(e["kind"] == "idle_auto_stopped" and e.get("session") == "managed-l4" for e in events)
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3.0)

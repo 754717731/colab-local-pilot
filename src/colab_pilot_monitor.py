@@ -340,7 +340,7 @@ class AutoRefreshColabBridge:
 
 
 class HotReloadApiPoller(ApiPoller):
-    """ApiPoller that wakes immediately when ``oauth_keyring.json`` is updated."""
+    """ApiPoller with keyring hot-reload and 180s Lazy Sleep Mode (zero idle traffic)."""
 
     def __init__(
         self,
@@ -348,39 +348,140 @@ class HotReloadApiPoller(ApiPoller):
         interval: float = 60.0,
         max_interval: float = 600.0,
         on_sample=None,
+        *,
+        idle_sleep_after_sec: float = 180.0,
+        should_stay_awake_fn: Callable[[], bool] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(
             fetch_usage=bridge.fetch_usage,
             fetch_assignments=bridge.fetch_assignments,
             interval=interval,
             max_interval=max_interval,
+            clock=clock,
             on_sample=on_sample,
         )
         self._bridge = bridge
+        self._idle_sleep_after_sec = max(1.0, float(idle_sleep_after_sec))
+        self._should_stay_awake_fn = should_stay_awake_fn
+        self._wake_event = threading.Event()
+        self._last_client_seen_mono: float = self._clock()
+        self._last_client_seen_iso: str = _now_iso()
+        self._sleeping: bool = False
+        self._sleep_since: str | None = None
+        self._wake_count: int = 0
+        self._poll_count: int = 0
+
+    def touch_client(self, *, wake_if_sleeping: bool = True) -> bool:
+        """Record active browser/client visit; returns True if this woke the poller from sleep."""
+        now_m = self._clock()
+        now_i = _now_iso()
+        woke = False
+        with self._lock:
+            self._last_client_seen_mono = now_m
+            self._last_client_seen_iso = now_i
+            if self._sleeping and wake_if_sleeping:
+                self._sleeping = False
+                self._sleep_since = None
+                self._wake_count += 1
+                self._interval = self._base_interval
+                woke = True
+        if woke:
+            self._wake_event.set()
+        return woke
+
+    def force_refresh_soon(self) -> None:
+        """Trigger an immediate background poll cycle (e.g. after stopping a session)."""
+        with self._lock:
+            self._sleeping = False
+            self._sleep_since = None
+            self._interval = self._base_interval
+        self._wake_event.set()
+
+    def should_sleep(self) -> bool:
+        """Return True iff idle > threshold AND no active watcher/guard/job requires polling."""
+        with self._lock:
+            idle_s = self._clock() - self._last_client_seen_mono
+        if idle_s <= self._idle_sleep_after_sec:
+            return False
+        if self._should_stay_awake_fn is not None:
+            try:
+                if self._should_stay_awake_fn():
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def lazy_sleep_snapshot(self) -> dict[str, Any]:
+        stay_awake = False
+        if self._should_stay_awake_fn is not None:
+            try:
+                stay_awake = bool(self._should_stay_awake_fn())
+            except Exception:
+                stay_awake = False
+        with self._lock:
+            idle_s = max(0.0, self._clock() - self._last_client_seen_mono)
+            return {
+                "enabled": True,
+                "sleeping": self._sleeping,
+                "idle_threshold_sec": int(self._idle_sleep_after_sec),
+                "idle_seconds": int(idle_s),
+                "stay_awake_active": stay_awake,
+                "wake_count": self._wake_count,
+                "poll_count": self._poll_count,
+                "sleep_since": self._sleep_since,
+                "last_client_seen_at": self._last_client_seen_iso,
+            }
 
     def poll_once(self) -> None:
         super().poll_once()
         # Ensure any stored error message is strictly scrubbed of token patterns.
         with self._lock:
+            self._poll_count += 1
             if self._error:
                 self._error = _redact(self._error)
 
     def run(self, stop: threading.Event) -> None:
-        """Poll on schedule, or immediately if the user re-authenticates via CLI."""
+        """Poll on schedule; enter zero-traffic sleep when idle >180s with no active tasks."""
         while not stop.is_set():
+            if self.should_sleep():
+                with self._lock:
+                    if not self._sleeping:
+                        self._sleeping = True
+                        self._sleep_since = _now_iso()
+                self._wake_event.clear()
+                while not stop.is_set():
+                    if self._wake_event.wait(timeout=1.0):
+                        self._wake_event.clear()
+                        break
+                    if not self.should_sleep() or self._bridge.has_external_update():
+                        with self._lock:
+                            self._sleeping = False
+                            self._sleep_since = None
+                        break
+                if stop.is_set():
+                    break
+
+            with self._lock:
+                self._sleeping = False
+                self._sleep_since = None
             self.poll_once()
+
             with self._lock:
                 wait = self._interval
-            deadline = time.monotonic() + wait
+            deadline = self._clock() + wait
             while not stop.is_set():
-                remaining = deadline - time.monotonic()
+                remaining = deadline - self._clock()
                 if remaining <= 0:
                     break
-                if self._bridge.has_external_update():
+                if self._bridge.has_external_update() or self._wake_event.is_set():
+                    self._wake_event.clear()
                     with self._lock:
                         self._interval = self._base_interval
                     break
-                stop.wait(min(3.0, remaining))
+                if self.should_sleep():
+                    break
+                stop.wait(min(2.0, remaining))
 
 
 def _is_pid_alive(pid: int | None) -> bool:
@@ -435,7 +536,281 @@ def _terminate_pid_tree(pid: int) -> None:
             pass
 
 
-_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+DEFAULT_GUARD_CONFIG: dict[str, Any] = {
+    "low_balance_alert_enabled": True,
+    "low_balance_threshold": 200.0,
+    "idle_guard_enabled": True,
+    "idle_minutes_threshold": 20,
+    "idle_action": "alert_only",  # Safe default: alert_only (NEVER auto-stop on startup)
+    "protect_orphan_sessions": True,  # Safe default: 100% protect unmanaged/overnight orphan GPUs
+}
+
+FULL_NVIDIA_SMI_PROBE_CODE = (
+    "import subprocess, sys\n"
+    "r = subprocess.run(\n"
+    "    ['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu', '--format=csv,noheader'],\n"
+    "    capture_output=True, text=True\n"
+    ")\n"
+    "if r.stdout:\n"
+    "    print(r.stdout.strip())\n"
+    "if r.returncode != 0:\n"
+    "    if r.stderr:\n"
+    "        print(r.stderr.strip(), file=sys.stderr)\n"
+    "    sys.exit(r.returncode)\n"
+)
+
+
+def parse_full_nvidia_smi_output(output_text: str) -> dict[str, Any]:
+    """Parse ``nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu``."""
+    lines = [ln.strip() for ln in (output_text or "").splitlines() if ln.strip()]
+    target = ""
+    for ln in lines:
+        if ln.count(",") >= 3:
+            target = ln
+            break
+    if not target and lines:
+        target = lines[-1]
+
+    parts = [p.strip() for p in target.split(",")]
+    gpu_name = parts[0] if parts else "UNKNOWN"
+
+    def _num(idx: int) -> int | None:
+        if idx >= len(parts):
+            return None
+        m = re.search(r"(\d+)", parts[idx])
+        return int(m.group(1)) if m else None
+
+    mem_used = _num(1)
+    mem_total = _num(2)
+    util_gpu = _num(3)
+    temp_c = _num(4)
+
+    mem_pct: float | None = None
+    if isinstance(mem_used, int) and isinstance(mem_total, int) and mem_total > 0:
+        mem_pct = round((mem_used / mem_total) * 100.0, 1)
+
+    if util_gpu is None:
+        verdict = "已读取显卡信息"
+        tone = "unknown"
+    elif util_gpu >= 50:
+        verdict = f"满血训练中（GPU 利用率 {util_gpu}%）"
+        tone = "busy"
+    elif util_gpu > 0:
+        verdict = f"轻载运行中（GPU 利用率 {util_gpu}%）"
+        tone = "busy"
+    else:
+        verdict = "0% 空转中（若未在加载数据请注意防空烧）"
+        tone = "idle"
+
+    return {
+        "raw": target,
+        "gpu_name": gpu_name,
+        "memory_used_mib": mem_used,
+        "memory_total_mib": mem_total,
+        "memory_pct": mem_pct,
+        "utilization_gpu": util_gpu,
+        "temperature_c": temp_c,
+        "verdict_zh": verdict,
+        "tone": tone,
+        "probed_at": _now_iso(),
+    }
+
+
+class IdleGuardManager:
+    """Persisted anti-idle burn & low-balance protection guard (safe alert_only default)."""
+
+    def __init__(self, config_path: Path | None = None, *, root_dir: Path | None = None) -> None:
+        from colab_pilot import is_c_drive_path, runtime_paths
+
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        paths = runtime_paths(self.root_dir)
+        self.config_path = (config_path or paths["guard_config"]).resolve()
+        if is_c_drive_path(self.config_path):
+            raise RuntimeError(f"Zero-C-drive policy violation: guard_config={self.config_path}")
+        self._lock = threading.Lock()
+        self._idle_since: dict[str, float] = {}
+        self._last_notified: dict[str, float] = {}
+        self._recent_events: list[dict[str, Any]] = []
+        self._config = self._load_or_default()
+
+    def _load_or_default(self) -> dict[str, Any]:
+        base = dict(DEFAULT_GUARD_CONFIG)
+        base["updated_at"] = None
+        if self.config_path.exists():
+            try:
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k in DEFAULT_GUARD_CONFIG:
+                        if k in raw:
+                            base[k] = raw[k]
+                    if raw.get("updated_at"):
+                        base["updated_at"] = raw["updated_at"]
+            except Exception:
+                pass
+        return base
+
+    def get_config(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._config)
+
+    def is_auto_stop_enabled(self) -> bool:
+        with self._lock:
+            return bool(
+                self._config.get("idle_guard_enabled")
+                and self._config.get("idle_action") == "auto_stop"
+            )
+
+    def update_config(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        from colab_pilot import write_json_atomic
+
+        if not isinstance(params, dict):
+            return 400, {"ok": False, "error": "配置参数必须为 JSON 对象。"}
+
+        with self._lock:
+            cfg = dict(self._config)
+            if "low_balance_alert_enabled" in params:
+                cfg["low_balance_alert_enabled"] = bool(params["low_balance_alert_enabled"])
+            if "low_balance_threshold" in params:
+                try:
+                    val = float(params["low_balance_threshold"])
+                    if val < 1 or val > 100000:
+                        return 400, {"ok": False, "error": "低余额阈值需在 1 ~ 100000 点之间。"}
+                    cfg["low_balance_threshold"] = round(val, 2)
+                except (TypeError, ValueError):
+                    return 400, {"ok": False, "error": "低余额阈值必须为有效数字。"}
+            if "idle_guard_enabled" in params:
+                cfg["idle_guard_enabled"] = bool(params["idle_guard_enabled"])
+            if "idle_minutes_threshold" in params:
+                try:
+                    mins = int(params["idle_minutes_threshold"])
+                    if mins < 1 or mins > 1440:
+                        return 400, {"ok": False, "error": "闲置保护时长需在 1 ~ 1440 分钟之间。"}
+                    cfg["idle_minutes_threshold"] = mins
+                except (TypeError, ValueError):
+                    return 400, {"ok": False, "error": "闲置保护时长必须为整数分钟。"}
+            if "idle_action" in params:
+                act = str(params["idle_action"]).strip()
+                if act not in ("alert_only", "auto_stop"):
+                    return 400, {"ok": False, "error": "闲置动作仅支持 alert_only 或 auto_stop。"}
+                cfg["idle_action"] = act
+            if "protect_orphan_sessions" in params:
+                cfg["protect_orphan_sessions"] = bool(params["protect_orphan_sessions"])
+
+            cfg["updated_at"] = _now_iso()
+            self._config = cfg
+            write_json_atomic(self.config_path, cfg)
+
+        return 200, {"ok": True, "guard": self.snapshot()}
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **self._config,
+                "auto_stop_enabled": bool(
+                    self._config.get("idle_guard_enabled")
+                    and self._config.get("idle_action") == "auto_stop"
+                ),
+                "config_path": str(self.config_path),
+                "recent_events": list(self._recent_events[-10:]),
+            }
+
+    def evaluate(
+        self,
+        *,
+        usage: dict[str, Any] | None,
+        sessions: list[dict[str, Any]],
+        probes: dict[str, dict[str, Any]],
+        stop_session_fn: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
+        notify_fn: Callable[[str, str], Any] | None = None,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate low-balance and 0%-GPU idle burn rules (strictly respecting orphan protection)."""
+        now = time.time() if now_ts is None else float(now_ts)
+        triggered: list[dict[str, Any]] = []
+        with self._lock:
+            cfg = dict(self._config)
+
+        # 1. Low balance alert
+        if cfg.get("low_balance_alert_enabled") and isinstance(usage, dict):
+            bal = usage.get("balance")
+            thresh = float(cfg.get("low_balance_threshold", 200.0))
+            if isinstance(bal, (int, float)) and bal < thresh:
+                last_t = self._last_notified.get("low_balance", 0.0)
+                if now - last_t >= 1800.0:
+                    self._last_notified["low_balance"] = now
+                    msg = f"当前 Colab 剩余算力点仅剩 {bal:.2f} 点，已低于预警阈值 {thresh:.0f} 点，请注意续费或释放闲置显卡！"
+                    ev = {"at": _now_iso(), "kind": "low_balance_alert", "message": msg}
+                    triggered.append(ev)
+                    if notify_fn:
+                        notify_fn("⚠️ Colab 算力点余额偏低提醒", msg)
+
+        # 2. Idle 0% GPU protection
+        if cfg.get("idle_guard_enabled"):
+            idle_sec_thresh = max(60.0, float(cfg.get("idle_minutes_threshold", 20)) * 60.0)
+            protect_orphan = bool(cfg.get("protect_orphan_sessions", True))
+            action = str(cfg.get("idle_action", "alert_only"))
+
+            live_keys: set[str] = set()
+            for s in sessions:
+                status = s.get("status")
+                if status not in ("busy", "idle", "orphan"):
+                    continue
+                key = s.get("name") or s.get("endpoint")
+                if not key:
+                    continue
+                live_keys.add(key)
+                probe = probes.get(key) or probes.get(s.get("endpoint") or "")
+                util = probe.get("utilization_gpu") if isinstance(probe, dict) else None
+                idle_s_metric = (s.get("metrics") or {}).get("idle_s")
+
+                is_idle_now = (util == 0) or (status == "idle" and isinstance(idle_s_metric, (int, float)))
+                if not is_idle_now:
+                    self._idle_since.pop(key, None)
+                    continue
+
+                if key not in self._idle_since:
+                    self._idle_since[key] = now - float(idle_s_metric or 0.0)
+                idle_elapsed = max(now - self._idle_since[key], float(idle_s_metric or 0.0))
+
+                if idle_elapsed < idle_sec_thresh:
+                    continue
+
+                # CRITICAL SAFETY RULE: NEVER auto-stop protected orphan sessions!
+                is_protected_orphan = (status == "orphan") and protect_orphan
+                effective_action = "alert_only" if is_protected_orphan else action
+
+                last_t = self._last_notified.get(f"idle:{key}", 0.0)
+                if now - last_t < 900.0:
+                    continue
+                self._last_notified[f"idle:{key}"] = now
+
+                mins_elapsed = int(idle_elapsed // 60)
+                if effective_action == "auto_stop" and stop_session_fn is not None:
+                    stop_session_fn(key)
+                    msg = f"防空烧保护已自动退卡止损：会话「{key}」已连续闲置 {mins_elapsed} 分钟（达到阈值 {int(idle_sec_thresh // 60)} 分钟）。"
+                    ev = {"at": _now_iso(), "kind": "idle_auto_stopped", "session": key, "message": msg}
+                    triggered.append(ev)
+                    if notify_fn:
+                        notify_fn("🛡️ Colab 防空烧已自动退卡", msg)
+                else:
+                    prot_note = "（孤儿机保护已开启，未自动关机）" if is_protected_orphan else "（当前为仅告警安全档，未自动关机）"
+                    msg = f"防空烧预警：显卡「{key}」已连续闲置约 {mins_elapsed} 分钟{prot_note}，如已跑完请前往 :8765 面板安全退卡。"
+                    ev = {"at": _now_iso(), "kind": "idle_alert", "session": key, "message": msg}
+                    triggered.append(ev)
+                    if notify_fn:
+                        notify_fn("⚠️ Colab 显卡空转预警", msg)
+
+            for stale in list(self._idle_since.keys()):
+                if stale not in live_keys:
+                    self._idle_since.pop(stale, None)
+
+        if triggered:
+            with self._lock:
+                self._recent_events.extend(triggered)
+                self._recent_events = self._recent_events[-20:]
+        return triggered
 
 
 class WatchProcessManager:
@@ -821,7 +1196,7 @@ class WatchProcessManager:
 
 
 class PilotDashboard(Dashboard):
-    """Localized Dashboard enriching ``/api/state`` with Pilot auth, watch & proxy telemetry."""
+    """Localized Dashboard enriching ``/api/state`` with Pilot V3 ops console, jobs, queue & guard."""
 
     def __init__(
         self,
@@ -831,15 +1206,52 @@ class PilotDashboard(Dashboard):
         auth_dir: Path | None = None,
         runtime_dir: Path | None = None,
         watch_manager: WatchProcessManager | None = None,
+        guard_manager: IdleGuardManager | None = None,
+        job_manager: Any | None = None,
+        queue_manager: Any | None = None,
+        runner_fn: Callable[..., Any] | None = None,
+        root_dir: Path | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        from colab_pilot import default_subprocess_runner
+        from colab_pilot_jobs import JobManager, QueueManager
+
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
         self.bridge = bridge
         self.watch_status_path = watch_status_path
         self.auth_dir = auth_dir
         self.runtime_dir = runtime_dir
-        self.watch_manager = watch_manager or WatchProcessManager(watch_status_path=watch_status_path)
+        self.runner_fn = runner_fn or default_subprocess_runner
+        self.watch_manager = watch_manager or WatchProcessManager(
+            watch_status_path=watch_status_path, root_dir=self.root_dir
+        )
+        self.guard_manager = guard_manager or IdleGuardManager(root_dir=self.root_dir)
+        self.job_manager = job_manager or JobManager(root_dir=self.root_dir, runner_fn=self.runner_fn)
+        self.queue_manager = queue_manager or QueueManager(root_dir=self.root_dir)
         self._proxy_cache: tuple[float, dict[str, Any]] | None = None
+        self._probe_lock = threading.Lock()
+        self._probe_cache: dict[str, dict[str, Any]] = {}
+
+    def should_stay_awake(self) -> bool:
+        """Used by Lazy Sleep Mode: stay awake only if watcher, auto-stop guard, or offline job is active."""
+        try:
+            watching, _ = self.watch_manager.is_running()
+            if watching:
+                return True
+        except Exception:
+            pass
+        try:
+            if self.guard_manager.is_auto_stop_enabled():
+                return True
+        except Exception:
+            pass
+        try:
+            if self.job_manager.has_active_jobs():
+                return True
+        except Exception:
+            pass
+        return False
 
     def _read_watch_status(self) -> dict[str, Any] | None:
         path = self.watch_status_path or self.watch_manager.watch_status_path
@@ -865,11 +1277,290 @@ class PilotDashboard(Dashboard):
         self._proxy_cache = (now, info)
         return info
 
+    def _validate_session_id(self, raw: Any) -> str | None:
+        s = str(raw or "").strip()
+        if not s or not _SAFE_SESSION_RE.match(s):
+            return None
+        return s
+
+    def _colab_env_and_exe(self) -> tuple[str, dict[str, str]]:
+        from colab_pilot import build_isolated_env, runtime_paths
+
+        paths = runtime_paths(self.root_dir)
+        env = build_isolated_env(self.root_dir)
+        return str(paths["colab_exe"]), env
+
+    def probe_session(self, session: str) -> tuple[int, dict[str, Any]]:
+        """On-demand read-only ``nvidia-smi`` VRAM/utilization/temperature probe for one session."""
+        target = self._validate_session_id(session)
+        if not target:
+            return 400, {"ok": False, "error": "无效的会话名称或 endpoint。"}
+        colab_exe, env = self._colab_env_and_exe()
+        res = self.runner_fn(
+            [colab_exe, "exec", "-s", target, "--timeout", "25"],
+            env=env,
+            input_text=FULL_NVIDIA_SMI_PROBE_CODE,
+            timeout=45.0,
+        )
+        if res.returncode != 0:
+            detail = _redact((res.stderr or res.stdout).strip()) or "探测失败"
+            return 502, {
+                "ok": False,
+                "session": target,
+                "error": f"探测显存与利用率失败（若该实例为浏览器直接创建的孤儿机，官方 CLI 可能无权 attach 内核）：{detail}",
+            }
+        parsed = parse_full_nvidia_smi_output(res.stdout)
+        with self._probe_lock:
+            self._probe_cache[target] = parsed
+        return 200, {"ok": True, "session": target, "probe": parsed}
+
+    def list_session_files(self, session: str, remote_path: str = "/content") -> tuple[int, dict[str, Any]]:
+        """Read-only directory listing on the remote Colab VM."""
+        target = self._validate_session_id(session)
+        if not target:
+            return 400, {"ok": False, "error": "无效的会话名称或 endpoint。"}
+        clean_path = (remote_path or "/content").strip().replace("\\", "/")
+        if not clean_path.startswith("/"):
+            clean_path = "/" + clean_path
+        if ".." in clean_path.split("/"):
+            return 400, {"ok": False, "error": "路径不能包含 '..'。"}
+
+        colab_exe, env = self._colab_env_and_exe()
+        code = (
+            "import json, os, pathlib\n"
+            f"root = pathlib.Path({clean_path!r})\n"
+            "if not root.exists():\n"
+            "    print(json.dumps({'ok': False, 'error': f'目录不存在: {root}', 'items': []}))\n"
+            "else:\n"
+            "    items = []\n"
+            "    for entry in sorted(os.scandir(root), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))[:200]:\n"
+            "        try:\n"
+            "            st = entry.stat(follow_symlinks=False)\n"
+            "            items.append({'name': entry.name, 'path': str(root / entry.name), 'is_dir': entry.is_dir(follow_symlinks=False), 'size_bytes': int(st.st_size), 'mtime': float(st.st_mtime)})\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    print(json.dumps({'ok': True, 'path': str(root), 'items': items}))\n"
+        )
+        res = self.runner_fn(
+            [colab_exe, "exec", "-s", target, "--timeout", "25"],
+            env=env,
+            input_text=code,
+            timeout=45.0,
+        )
+        if res.returncode != 0:
+            detail = _redact((res.stderr or res.stdout).strip()) or "读取云端目录失败"
+            return 502, {
+                "ok": False,
+                "session": target,
+                "path": clean_path,
+                "error": f"列出云端文件失败（孤儿机可能需在原浏览器会话查看）：{detail}",
+            }
+        raw_lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        for ln in reversed(raw_lines):
+            if ln.startswith("{"):
+                try:
+                    data = json.loads(ln)
+                    return 200, {
+                        "ok": bool(data.get("ok", True)),
+                        "session": target,
+                        "path": data.get("path") or clean_path,
+                        "items": data.get("items") or [],
+                        "error": data.get("error"),
+                    }
+                except Exception:
+                    pass
+        return 200, {"ok": True, "session": target, "path": clean_path, "items": []}
+
+    def transfer_to_shared_drive(
+        self, session: str, remote_path: str, drive_dir: str | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        """Transfer a remote file/directory on Colab directly to shared Google Drive (zero local disk)."""
+        from colab_pilot_jobs import validate_drive_dir
+
+        target = self._validate_session_id(session)
+        if not target:
+            return 400, {"ok": False, "error": "无效的会话名称或 endpoint。"}
+        clean_remote = (remote_path or "").strip().replace("\\", "/")
+        if not clean_remote or not clean_remote.startswith("/") or ".." in clean_remote.split("/"):
+            return 400, {"ok": False, "error": "非法的云端文件路径。"}
+        try:
+            safe_drive = validate_drive_dir(drive_dir, Path(clean_remote).name or target)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+
+        colab_exe, env = self._colab_env_and_exe()
+        code = (
+            "import json, os, pathlib, shutil, zipfile\n"
+            f"src = pathlib.Path({clean_remote!r})\n"
+            f"dst_dir = pathlib.Path('/content/drive/MyDrive') / {safe_drive!r}\n"
+            "if not pathlib.Path('/content/drive/MyDrive').exists():\n"
+            "    try:\n"
+            "        from google.colab import drive\n"
+            "        drive.mount('/content/drive', force_remount=False)\n"
+            "    except Exception as e:\n"
+            "        print(json.dumps({'ok': False, 'error': f'Google Drive 未挂载，请先执行 colab drivemount: {e}'}))\n"
+            "        raise SystemExit(0)\n"
+            "if not src.exists():\n"
+            "    print(json.dumps({'ok': False, 'error': f'云端源文件不存在: {src}'}))\n"
+            "    raise SystemExit(0)\n"
+            "dst_dir.mkdir(parents=True, exist_ok=True)\n"
+            "if src.is_dir():\n"
+            "    out = dst_dir / (src.name + '.zip')\n"
+            "    tmp = out.with_name(out.name + '.tmp')\n"
+            "    with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
+            "        for r, _, fs in os.walk(src):\n"
+            "            for f in fs:\n"
+            "                fp = pathlib.Path(r) / f\n"
+            "                zf.write(fp, arcname=str(fp.relative_to(src)))\n"
+            "    os.replace(tmp, out)\n"
+            "else:\n"
+            "    out = dst_dir / src.name\n"
+            "    tmp = out.with_name(out.name + '.tmp')\n"
+            "    with open(src, 'rb') as rf, open(tmp, 'wb') as wf:\n"
+            "        shutil.copyfileobj(rf, wf, length=1024*1024)\n"
+            "        wf.flush()\n"
+            "        os.fsync(wf.fileno())\n"
+            "    os.replace(tmp, out)\n"
+            "if hasattr(os, 'sync'): os.sync()\n"
+            "print(json.dumps({'ok': True, 'saved_to': str(out), 'size_bytes': out.stat().st_size}))\n"
+        )
+        res = self.runner_fn(
+            [colab_exe, "exec", "-s", target, "--timeout", "180"],
+            env=env,
+            input_text=code,
+            timeout=200.0,
+        )
+        if res.returncode != 0:
+            detail = _redact((res.stderr or res.stdout).strip()) or "转存失败"
+            return 502, {"ok": False, "error": f"转存到共享 Google Drive 失败：{detail}"}
+        for ln in reversed((res.stdout or "").splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{"):
+                try:
+                    data = json.loads(ln)
+                    if not data.get("ok"):
+                        return 400, {"ok": False, "error": data.get("error") or "转存未成功"}
+                    return 200, {
+                        "ok": True,
+                        "session": target,
+                        "remote_path": clean_remote,
+                        "drive_dir": safe_drive,
+                        "saved_to": data.get("saved_to"),
+                        "size_bytes": data.get("size_bytes"),
+                    }
+                except Exception:
+                    pass
+        return 200, {"ok": True, "session": target, "remote_path": clean_remote, "drive_dir": safe_drive}
+
+    def stop_session_confirmed(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Stop a single Colab session ONLY when explicit secondary confirmation is provided."""
+        target = self._validate_session_id(payload.get("session"))
+        if not target:
+            return 400, {"ok": False, "error": "必须提供合法的会话名称或 endpoint。"}
+        confirmed = payload.get("confirm") is True
+        confirm_target = str(payload.get("confirm_target") or "").strip()
+        if not confirmed or confirm_target != target:
+            return 400, {
+                "ok": False,
+                "error": "安全拦截：退卡操作必须经过二次确认（confirm=true 且 confirm_target 与目标会话一致）。",
+            }
+        colab_exe, env = self._colab_env_and_exe()
+        res = self.runner_fn([colab_exe, "stop", "-s", target], env=env, timeout=60.0)
+        if res.returncode != 0:
+            detail = _redact((res.stderr or res.stdout).strip()) or "退卡命令返回错误"
+            return 502, {"ok": False, "session": target, "error": f"退卡失败：{detail}"}
+        with self._probe_lock:
+            self._probe_cache.pop(target, None)
+        if self.poller is not None and hasattr(self.poller, "force_refresh_soon"):
+            self.poller.force_refresh_soon()
+        return 200, {
+            "ok": True,
+            "stopped": target,
+            "detail": _redact((res.stdout or "").strip()) or f"已安全释放云端显卡 {target}。",
+        }
+
+    def handle(self, path: str, query: dict) -> tuple[int, dict]:
+        if path == "/api/state":
+            if self.poller is not None and hasattr(self.poller, "touch_client"):
+                self.poller.touch_client(wake_if_sleeping=True)
+            return super().handle(path, query)
+        if path == "/api/sessions/files":
+            return self.list_session_files(query.get("session", ""), query.get("path", "/content"))
+        if path == "/api/jobs":
+            return 200, {"ok": True, "jobs": self.job_manager.list_jobs()}
+        if path == "/api/jobs/logs":
+            job_id = str(query.get("job_id") or "").strip()
+            tail = int(query.get("tail") or 200)
+            if not job_id:
+                return 400, {"ok": False, "error": "缺少 job_id 参数。"}
+            try:
+                return 200, self.job_manager.fetch_remote_logs(job_id, tail=tail)
+            except KeyError as exc:
+                return 404, {"ok": False, "error": str(exc)}
+        if path == "/api/guard":
+            return 200, {"ok": True, "guard": self.guard_manager.snapshot()}
+        if path == "/api/queue":
+            return 200, {"ok": True, "queue": self.queue_manager.list_items(include_done=True)}
+        return super().handle(path, query)
+
     def handle_post(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if path == "/api/watch/start":
             return self.watch_manager.start(payload)
         if path == "/api/watch/stop":
             return self.watch_manager.stop()
+        if path == "/api/heartbeat":
+            woke = False
+            if self.poller is not None and hasattr(self.poller, "touch_client"):
+                woke = self.poller.touch_client(wake_if_sleeping=True)
+            return 200, {"ok": True, "woke": woke}
+        if path == "/api/sessions/probe":
+            return self.probe_session(str(payload.get("session") or ""))
+        if path == "/api/sessions/transfer-drive":
+            return self.transfer_to_shared_drive(
+                str(payload.get("session") or ""),
+                str(payload.get("remote_path") or ""),
+                payload.get("drive_dir"),
+            )
+        if path == "/api/sessions/stop":
+            return self.stop_session_confirmed(payload)
+        if path == "/api/jobs/submit":
+            try:
+                rec = self.job_manager.submit(
+                    code_dir=str(payload.get("code_dir") or ""),
+                    entry=str(payload.get("entry") or ""),
+                    gpu=str(payload.get("gpu") or "A100"),
+                    fallback=payload.get("fallback"),
+                    session=payload.get("session"),
+                    drive_dir=payload.get("drive_dir"),
+                    gh_repo=payload.get("gh_repo"),
+                    gh_token_env=payload.get("gh_token_env"),
+                    auto_stop=bool(payload.get("auto_stop", False)),
+                    dry_run=bool(payload.get("dry_run", False)),
+                )
+                return 200, {"ok": True, "job": rec}
+            except Exception as exc:
+                return 400, {"ok": False, "error": _redact(str(exc)) or "投递失败"}
+        if path == "/api/guard/config":
+            return self.guard_manager.update_config(payload)
+        if path == "/api/queue/add":
+            try:
+                item = self.queue_manager.add(
+                    agent=str(payload.get("agent") or ""),
+                    gpu=str(payload.get("gpu") or "A100"),
+                    project=payload.get("project"),
+                    code_dir=payload.get("code_dir"),
+                    entry=payload.get("entry"),
+                    priority=int(payload.get("priority", 5)),
+                    note=payload.get("note"),
+                )
+                return 200, {"ok": True, "item": item}
+            except Exception as exc:
+                return 400, {"ok": False, "error": str(exc)}
+        if path == "/api/queue/cancel":
+            item = self.queue_manager.cancel(str(payload.get("id") or ""))
+            if item is None:
+                return 404, {"ok": False, "error": "未找到对应的排队记录。"}
+            return 200, {"ok": True, "item": item}
         return 404, {"ok": False, "error": f"未知接口路径：{path}"}
 
     def _state(self, thresholds: metrics.Thresholds | None = None) -> dict[str, Any]:
@@ -903,11 +1594,21 @@ class PilotDashboard(Dashboard):
                 ),
             }
 
+        from colab_pilot import AutostartManager, PILOT_VERSION
+
         samples_count = len(self.usage_log.read()) if self.usage_log else 0
         watcher_snap = _redact_obj(self.watch_manager.snapshot())
+        lazy_sleep = (
+            self.poller.lazy_sleep_snapshot()
+            if (self.poller is not None and hasattr(self.poller, "lazy_sleep_snapshot"))
+            else {"enabled": True, "sleeping": False, "idle_threshold_sec": 180, "idle_seconds": 0, "wake_count": 0}
+        )
+        with self._probe_lock:
+            probes_copy = dict(self._probe_cache)
+
         payload["watcher"] = watcher_snap
         payload["pilot"] = {
-            "version": "0.2.0",
+            "version": PILOT_VERSION,
             "locale": "zh-CN",
             "auth": _redact_obj(auth_snapshot),
             "watch": self._read_watch_status(),
@@ -915,6 +1616,12 @@ class PilotDashboard(Dashboard):
             "proxy": self._proxy_status(),
             "usage_log_samples": samples_count,
             "runtime_dir": str(self.runtime_dir) if self.runtime_dir else None,
+            "lazy_sleep": lazy_sleep,
+            "autostart": AutostartManager(root_dir=self.root_dir).status(),
+            "guard": self.guard_manager.snapshot(),
+            "probes": probes_copy,
+            "jobs": self.job_manager.list_jobs()[:20],
+            "queue": self.queue_manager.list_items(include_done=False)[:20],
         }
         return payload
 
@@ -1046,7 +1753,12 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
 
 
 def _err(message: str) -> None:
-    print(f"[colab-monitor] {message}", file=sys.stderr, flush=True)
+    if sys.stderr is None:
+        return
+    try:
+        print(f"[colab-monitor] {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 def _is_pilot_monitor(host: str, port: int) -> bool:
@@ -1081,6 +1793,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
             try:
@@ -1181,8 +1895,44 @@ def main(argv: list[str] | None = None) -> int:
 
     stop = threading.Event()
     if not args.no_api:
+        from colab_pilot import trigger_windows_topmost_alert
+
+        def _on_usage_sample(sample: dict[str, Any]) -> None:
+            usage_log.append(sample)
+            try:
+                # Evaluate guard rules safely (never auto-stops protected orphan sessions!)
+                st_payload = app._state()
+                with app._probe_lock:
+                    probes_snap = dict(app._probe_cache)
+
+                def _desktop_notify(title: str, body: str) -> None:
+                    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("COLAB_PILOT_NO_DESKTOP_NOTIFY"):
+                        return
+                    trigger_windows_topmost_alert(title, body)
+
+                def _guard_stop(session_key: str) -> tuple[int, dict[str, Any]]:
+                    return app.stop_session_confirmed(
+                        {"session": session_key, "confirm": True, "confirm_target": session_key}
+                    )
+
+                app.guard_manager.evaluate(
+                    usage=st_payload.get("api", {}).get("usage"),
+                    sessions=st_payload.get("sessions") or [],
+                    probes=probes_snap,
+                    stop_session_fn=_guard_stop,
+                    notify_fn=_desktop_notify,
+                )
+            except Exception:
+                pass
+
         bridge = AutoRefreshColabBridge(auth_dir=auth_dir)
-        poller = HotReloadApiPoller(bridge, interval=args.interval, on_sample=usage_log.append)
+        poller = HotReloadApiPoller(
+            bridge,
+            interval=args.interval,
+            on_sample=_on_usage_sample,
+            idle_sleep_after_sec=180.0,
+            should_stay_awake_fn=app.should_stay_awake,
+        )
         app.bridge = bridge
         app.poller = poller
         poller.poll_once()

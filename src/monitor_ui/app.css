@@ -1170,3 +1170,88 @@ body.drawer-open { overflow: hidden; }
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
 }
+
+/* V3 Console Enhancements */
+.sleep-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+  border: 1px solid color-mix(in oklab, var(--success) 35%, var(--border));
+  border-radius: 999px; background: color-mix(in oklab, var(--success-soft) 75%, var(--card));
+  font: 500 11.5px var(--sans); color: var(--success); white-space: nowrap;
+}
+@media (max-width: 1080px) { .sleep-pill { display: none; } }
+
+.job-cta {
+  height: 36px; padding: 0 14px; border-radius: 999px; font-weight: 600; font-size: 13px;
+  border-color: var(--border-strong); background: var(--card);
+}
+.job-cta:hover { background: var(--muted); }
+
+.v3-bar-card { margin-top: 16px; }
+
+/* VRAM & GPU Utilization mini meter in Sessions table */
+.probe-box { display: flex; flex-direction: column; gap: 4px; min-width: 175px; max-width: 240px; white-space: normal; }
+.probe-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font: 500 11.5px var(--mono); color: var(--foreground); }
+.probe-bar { height: 5px; border-radius: 999px; background: var(--accent); overflow: hidden; }
+.probe-bar > span { display: block; height: 100%; background: var(--success); transition: width 0.25s ease; }
+.probe-bar.high > span { background: var(--warning); }
+.probe-verdict { font-size: 11px; color: var(--muted-foreground); line-height: 1.3; }
+.probe-verdict.busy { color: var(--success); }
+.probe-verdict.idle { color: var(--warning); }
+
+.sess-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sess-actions .btn.sm { height: 26px; padding: 0 8px; font-size: 12px; }
+
+/* Inputs inside V3 Modals & Guard Settings */
+.wm-input {
+  height: 34px; padding: 0 10px; border: 1px solid var(--input); border-radius: var(--radius-lg);
+  background: var(--card); color: var(--foreground); font-size: 12.5px; width: 100%;
+}
+.wm-input:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px var(--ring-soft); }
+
+.drive-tip {
+  margin-top: 4px; padding: 8px 11px; border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in oklab, var(--success) 32%, var(--border));
+  background: color-mix(in oklab, var(--success-soft) 60%, var(--card));
+  font-size: 12px; color: var(--soft-foreground); line-height: 1.5;
+}
+.drive-tip code { background: var(--card); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--foreground); }
+
+.job-dry-result {
+  padding: 11px 13px; border-radius: var(--radius-xl);
+  border: 1px solid color-mix(in oklab, var(--success) 42%, var(--border));
+  background: color-mix(in oklab, var(--success-soft) 72%, var(--card));
+  font-size: 12.5px; color: var(--foreground); line-height: 1.55;
+}
+.job-dry-result .mono { font-size: 11.5px; color: var(--soft-foreground); margin-top: 4px; }
+
+/* Stop Confirmation Danger Box */
+.stop-modal { z-index: 78; width: min(520px, calc(100vw - 28px)); }
+.stop-modal-head { border-bottom-color: color-mix(in oklab, var(--destructive) 30%, var(--border)); }
+.stop-danger-box {
+  padding: 12px 14px; border-radius: var(--radius-xl);
+  border: 1px solid color-mix(in oklab, var(--destructive) 42%, var(--border));
+  background: var(--destructive-soft); color: var(--destructive);
+}
+.stop-danger-title { font-weight: 650; font-size: 13.5px; line-height: 1.45; }
+.stop-danger-title code { background: rgb(255 255 255 / 0.55); padding: 1px 5px; border-radius: 4px; }
+.stop-danger-desc { margin-top: 4px; font-size: 12.5px; color: var(--soft-foreground); line-height: 1.5; }
+
+/* Guard Settings Card */
+.guard-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 20px; padding: 12px 0; border-top: 1px solid var(--border);
+}
+.guard-row:first-child { border-top: 0; padding-top: 4px; }
+.guard-controls { display: inline-flex; align-items: center; gap: 12px; flex: none; }
+
+/* Cloud Files Drawer */
+.files-toolbar { display: flex; align-items: flex-end; gap: 8px; padding-top: 12px; }
+.files-path-bar {
+  margin: 10px 0 8px; padding: 6px 10px; border-radius: var(--radius-md);
+  background: var(--muted); border: 1px solid var(--border); font-size: 12px; color: var(--soft-foreground);
+  overflow-wrap: anywhere;
+}
+.files-list { border: 1px solid var(--border); border-radius: var(--radius-xl); overflow: hidden; padding: 0; }
+.files-list li { padding: 9px 12px; gap: 10px; }
+.files-list .file-name { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-list .file-meta { font: 11px var(--mono); color: var(--muted-foreground); }
