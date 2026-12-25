@@ -575,3 +575,321 @@ def test_monitor_daemon_start_and_stop_lifecycle() -> None:
         stop_res = _run_cmd("monitor", "--stop", "--port", str(port), "--host", "127.0.0.1")
         assert stop_res.returncode == 0, stop_res.stderr + stop_res.stdout
         assert not cp.check_tcp_port("127.0.0.1", port, timeout=0.3)
+
+
+# ---------------------------------------------------------------------------
+# 4. Monitor Watch API, CSRF Protection, Duplicate Guard & Desktop Alert Tests
+# ---------------------------------------------------------------------------
+
+
+def _http_post_json(
+    url: str,
+    payload: dict | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
+    import urllib.error
+
+    body = json.dumps(payload or {}).encode("utf-8")
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=8.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"raw": raw}
+        return exc.code, data
+
+
+def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path) -> None:
+    import threading
+    import urllib.error
+
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    mgr = cpm.WatchProcessManager(watch_status_path=watch_status, root_dir=root)
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        watch_manager=mgr,
+    )
+
+    # Binding 0.0.0.0 MUST be strictly rejected
+    with pytest.raises(ValueError, match="loopback"):
+        cpm.make_pilot_server(app, "0.0.0.0", _free_local_port())
+
+    port = _free_local_port()
+    server = cpm.make_pilot_server(app, "127.0.0.1", port)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+
+        # 1) CSRF: missing custom X-Colab-Pilot-Request header -> 403
+        st_no_hdr, d_no_hdr = _http_post_json(
+            f"{base}/api/watch/start",
+            {"gpu": "A100", "dry_run": True},
+            headers={"Origin": base},
+        )
+        assert st_no_hdr == 403, d_no_hdr
+
+        # 2) CSRF: evil external Origin even with header -> 403
+        st_evil, d_evil = _http_post_json(
+            f"{base}/api/watch/start",
+            {"gpu": "A100", "dry_run": True},
+            headers={"Origin": "https://evil.example.com", "X-Colab-Pilot-Request": "1"},
+        )
+        assert st_evil == 403, d_evil
+
+        # 3) CSRF: OPTIONS preflight rejected with 403 (no CORS allowed)
+        opt_req = urllib.request.Request(
+            f"{base}/api/watch/start",
+            headers={"Origin": "https://evil.example.com"},
+            method="OPTIONS",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with pytest.raises(urllib.error.HTTPError) as opt_exc:
+            opener.open(opt_req, timeout=5.0)
+        assert opt_exc.value.code == 403
+
+        # 4) Valid local POST with interval_sec=45 (<180s) & dry_run=True -> clamped to 180s and completes cleanly
+        st_ok, d_ok = _http_post_json(
+            f"{base}/api/watch/start",
+            {
+                "gpu": "A100",
+                "fallback": "L4",
+                "high_mem": True,
+                "interval_sec": 45,
+                "max_attempts": 10,
+                "desktop_notify": False,
+                "dry_run": True,
+            },
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1"},
+        )
+        assert st_ok == 200, d_ok
+        assert d_ok["ok"] is True
+        assert d_ok["interval_sec"] == 180
+        assert d_ok["interval_clamped"] is True
+        assert d_ok["dry_run"] is True
+
+        # Wait briefly for isolated dry-run watch_status.json to settle
+        deadline = time.time() + 5.0
+        state_data = {}
+        while time.time() < deadline:
+            with opener.open(f"{base}/api/state", timeout=3.0) as resp:
+                state_data = json.loads(resp.read().decode("utf-8"))
+            if state_data.get("watcher", {}).get("state") == "dry_run_ok":
+                break
+            time.sleep(0.15)
+
+        assert state_data["watcher"]["state"] == "dry_run_ok"
+        assert state_data["watcher"]["requested_gpu"] == "A100"
+        assert state_data["watcher"]["fallback_gpu"] == "L4"
+        assert state_data["watcher"]["interval_sec"] == 180
+        assert state_data["watcher"]["interval_clamped"] is True
+        assert state_data["watcher"]["running"] is False
+
+        # 5) Invalid GPU -> 400
+        st_bad, _ = _http_post_json(
+            f"{base}/api/watch/start",
+            {"gpu": "RTX9999", "dry_run": True},
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1"},
+        )
+        assert st_bad == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3.0)
+
+
+def test_monitor_watch_duplicate_start_guard_and_safe_stop(tmp_path: Path) -> None:
+    import threading
+
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    spawned_cmds: list[list[str]] = []
+    terminated_pids: list[int] = []
+
+    class FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else 0
+
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+    fake_holder: list[FakeProc] = []
+
+    def fake_popen(cmd, **kwargs):
+        spawned_cmds.append(list(cmd))
+        p = FakeProc(pid=54321)
+        fake_holder.append(p)
+        return p
+
+    def fake_terminate(pid: int) -> None:
+        terminated_pids.append(pid)
+        for p in fake_holder:
+            if p.pid == pid:
+                p._alive = False
+
+    mgr = cpm.WatchProcessManager(
+        watch_status_path=watch_status,
+        root_dir=root,
+        popen_fn=fake_popen,
+        terminate_fn=fake_terminate,
+    )
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        watch_manager=mgr,
+    )
+
+    port = _free_local_port()
+    server = cpm.make_pilot_server(app, "127.0.0.1", port)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1"}
+
+        # First start succeeds
+        st1, d1 = _http_post_json(
+            f"{base}/api/watch/start",
+            {"gpu": "H100", "interval_sec": 240, "max_attempts": 15, "desktop_notify": True},
+            headers=hdrs,
+        )
+        assert st1 == 200, d1
+        assert d1["ok"] is True
+        assert d1["pid"] == 54321
+        assert d1["watcher"]["running"] is True
+        assert len(spawned_cmds) == 1
+        assert "--desktop-notify" in spawned_cmds[0]
+
+        # Second start while active MUST be rejected with 409 Conflict
+        st2, d2 = _http_post_json(
+            f"{base}/api/watch/start",
+            {"gpu": "A100", "interval_sec": 240},
+            headers=hdrs,
+        )
+        assert st2 == 409, d2
+        assert d2["ok"] is False
+        assert len(spawned_cmds) == 1, "Duplicate start must not spawn a second watcher process"
+
+        # Stop terminates ONLY local watcher PID and marks watch_status.json as cancelled
+        st_stop, d_stop = _http_post_json(f"{base}/api/watch/stop", {}, headers=hdrs)
+        assert st_stop == 200, d_stop
+        assert d_stop["ok"] is True
+        assert d_stop["stopped"] is True
+        assert d_stop["pid"] == 54321
+        assert terminated_pids == [54321]
+        assert d_stop["watcher"]["running"] is False
+        assert d_stop["watcher"]["state"] == "cancelled"
+
+        saved = json.loads(watch_status.read_text(encoding="utf-8"))
+        assert saved["state"] == "cancelled"
+        assert "手动停止蹲卡" in saved["last_message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3.0)
+
+
+def test_watch_desktop_notify_toggle_on_gpu_acquired(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(returncode=0, stdout="NVIDIA A100-SXM4-40GB, 40960 MiB\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    # 1) desktop_notify=True -> triggers desktop alert callback & writes acquired_event_id
+    alerts_on: list[tuple[str, str]] = []
+    runner_on = cp.WatchRunner(
+        gpu="A100",
+        session_name="notify-on-a100",
+        interval_sec=240,
+        max_attempts=2,
+        desktop_notify=True,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda lo, hi: 20,
+        log_fn=lambda _: None,
+        desktop_notify_fn=lambda title, body: alerts_on.append((title, body)),
+    )
+    assert runner_on.run() == cp.EXIT_OK
+    assert len(alerts_on) == 1
+    assert "抢卡成功" in alerts_on[0][0]
+    assert "A100" in alerts_on[0][1]
+    assert "notify-on-a100" in alerts_on[0][1]
+
+    ws_on = json.loads(runner_on.status_file.read_text(encoding="utf-8"))
+    assert ws_on["assigned_gpu"] == "A100"
+    assert ws_on["acquired_event_id"] and ws_on["acquired_event_id"].startswith("acq-")
+    assert ws_on["acquired_at"] is not None
+
+    # 2) desktop_notify=False -> skips desktop alert callback, still records acquired_event_id
+    alerts_off: list[tuple[str, str]] = []
+    runner_off = cp.WatchRunner(
+        gpu="A100",
+        session_name="notify-off-a100",
+        interval_sec=240,
+        max_attempts=2,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda lo, hi: 20,
+        log_fn=lambda _: None,
+        desktop_notify_fn=lambda title, body: alerts_off.append((title, body)),
+    )
+    assert runner_off.run() == cp.EXIT_OK
+    assert alerts_off == []
+    ws_off = json.loads(runner_off.status_file.read_text(encoding="utf-8"))
+    assert ws_off["acquired_event_id"] and ws_off["acquired_event_id"].startswith("acq-")

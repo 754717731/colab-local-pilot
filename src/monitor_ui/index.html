@@ -65,6 +65,12 @@
           <h1>算力与显卡总览</h1>
           <div class="lede" id="lede">正在同步 Google Colab 账号状态…</div>
         </div>
+        <div class="page-actions">
+          <button class="btn primary watch-cta" type="button" id="overview-watch-btn" data-watch-trigger>
+            <span class="watch-cta-dot" aria-hidden="true"></span>
+            <span class="watch-cta-text">🎯 安全蹲卡 / 申请显卡</span>
+          </button>
+        </div>
       </div>
 
       <div class="notice api-notice" hidden>
@@ -157,7 +163,11 @@
             <h2>本机防封号蹲卡状态</h2>
             <p class="card-desc">实时读取本机安全蹲卡日志（watch_status.json），内置 180 秒安全限速、5→8→12 分钟退避与防降级秒退保护。</p>
           </div>
-          <span class="status" id="watch-badge"></span>
+          <div class="watch-head-right">
+            <span class="status" id="watch-badge"></span>
+            <button class="btn sm" type="button" id="ov-watch-config-btn" data-watch-trigger>配置蹲卡</button>
+            <button class="btn sm danger-soft" type="button" id="ov-watch-stop-btn" hidden>⏹ 停止蹲卡</button>
+          </div>
         </div>
         <div class="watch-grid" id="watch-body"></div>
       </section>
@@ -192,6 +202,12 @@
           <h1>云端显卡与会话列表</h1>
           <div class="lede">查看账号下所有正在运行、空闲、孤儿或已释放的云端机器，点击任意一行可查看明细与一键退卡命令。</div>
         </div>
+        <div class="page-actions">
+          <button class="btn primary watch-cta" type="button" id="sessions-watch-btn" data-watch-trigger>
+            <span class="watch-cta-dot" aria-hidden="true"></span>
+            <span class="watch-cta-text">🎯 安全蹲卡 / 申请显卡</span>
+          </button>
+        </div>
       </div>
       <div class="notice api-notice" hidden>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.75M8 11h.01" stroke-linecap="round"/></svg>
@@ -201,6 +217,33 @@
           <div class="notice-actions" hidden></div>
         </div>
       </div>
+      <!-- 实时蹲卡进度横幅（仅蹲卡运行中展示） -->
+      <section class="card watch-live-banner" id="sessions-watch-banner" hidden>
+        <div class="wlb-head">
+          <div class="wlb-title-wrap">
+            <span class="wlb-pulse" aria-hidden="true"></span>
+            <div>
+              <div class="wlb-title" id="wlb-title">正在后台安全蹲卡…</div>
+              <div class="wlb-sub" id="wlb-sub">防封号温和轮询中，仅在本机排队等待，绝不影响现有云端显卡。</div>
+            </div>
+          </div>
+          <div class="wlb-actions">
+            <span class="status busy" id="wlb-badge"><span class="d"></span>蹲卡中</span>
+            <button class="btn sm" type="button" id="wlb-config-btn" data-watch-trigger>查看配置</button>
+            <button class="btn sm danger" type="button" id="wlb-stop-btn">⏹ 停止蹲卡</button>
+          </div>
+        </div>
+        <div class="wlb-progress-row">
+          <div class="wlb-progress-meta">
+            <span id="wlb-attempt">第 0 / 30 轮尝试</span>
+            <span class="mono" id="wlb-countdown">准备中…</span>
+          </div>
+          <div class="bar wlb-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="wlb-bar">
+            <span id="wlb-bar-fill" style="width: 6%"></span>
+          </div>
+        </div>
+        <div class="wlb-log" id="wlb-log">等待后台蹲卡进程回报最新状态…</div>
+      </section>
       <div class="section-row" style="margin-top:0">
         <div class="seg" role="group" aria-label="按状态筛选" id="status-seg">
           <button type="button" data-status="all" aria-pressed="true">全部 <span class="n" data-n="all"></span></button>
@@ -368,6 +411,156 @@
   <div class="cmdk-empty" id="cmdk-empty" hidden>没有找到匹配结果。</div>
   <div class="cmdk-foot" aria-hidden="true"><span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> 切换</span><span><kbd class="kbd">↵</kbd> 打开</span><span><kbd class="kbd">Esc</kbd> 关闭</span></div>
 </div>
+<!-- 安全选卡与蹲卡配置模态框 -->
+<div class="modal-scrim" id="watch-modal-scrim" hidden></div>
+<div class="modal watch-modal" id="watch-modal" role="dialog" aria-modal="true" aria-labelledby="watch-modal-title" tabindex="-1" hidden>
+  <div class="modal-head">
+    <div>
+      <h2 id="watch-modal-title">🎯 安全选卡与蹲卡配置</h2>
+      <p class="modal-sub">按防封号安全节奏后台帮你排队抢卡，抢到非目标假卡 2 秒自动退卡止损，绝不干扰正在运行的云端训练。</p>
+    </div>
+    <button class="btn ghost icon" type="button" id="watch-modal-close" aria-label="关闭窗口"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="modal-body">
+    <div class="wm-active" id="watch-modal-active" hidden>
+      <div class="wm-active-info">
+        <div class="wm-active-title" id="wm-active-title">⏳ 当前后台正在蹲守显卡</div>
+        <div class="wm-active-desc" id="wm-active-desc">如需更换目标卡型，请先安全停止当前蹲卡任务（不会影响云端已开机的显卡）。</div>
+      </div>
+      <button class="btn sm danger" type="button" id="wm-active-stop-btn">⏹ 停止当前蹲卡</button>
+    </div>
+
+    <div class="wm-sec">
+      <div class="wm-label">1. 选择目标显卡型号</div>
+      <div class="gpu-grid" id="watch-gpu-grid" role="radiogroup" aria-label="目标显卡型号">
+        <button type="button" class="gpu-card" data-gpu="A100" role="radio" aria-checked="true">
+          <div class="gpu-card-top"><span class="gpu-name">A100</span><span class="gpu-tier">40G / 80G 旗舰卡</span></div>
+          <div class="gpu-desc">大模型训练首选</div>
+        </button>
+        <button type="button" class="gpu-card" data-gpu="H100" role="radio" aria-checked="false">
+          <div class="gpu-card-top"><span class="gpu-name">H100</span><span class="gpu-tier">80G 顶配算力</span></div>
+          <div class="gpu-desc">极速重型训练</div>
+        </button>
+        <button type="button" class="gpu-card" data-gpu="L4" role="radio" aria-checked="false">
+          <div class="gpu-card-top"><span class="gpu-name">L4</span><span class="gpu-tier">24G 性价比王</span></div>
+          <div class="gpu-desc">中小模型微调/推理最省点</div>
+        </button>
+        <button type="button" class="gpu-card" data-gpu="T4" role="radio" aria-checked="false">
+          <div class="gpu-card-top"><span class="gpu-name">T4</span><span class="gpu-tier">16G 入门省点卡</span></div>
+          <div class="gpu-desc">代码联调与轻量测试</div>
+        </button>
+        <button type="button" class="gpu-card" data-gpu="G4" role="radio" aria-checked="false">
+          <div class="gpu-card-top"><span class="gpu-name">G4</span><span class="gpu-tier">官方可选规格</span></div>
+          <div class="gpu-desc">按官方 CLI 支持规格申请</div>
+        </button>
+      </div>
+    </div>
+
+    <div class="wm-sec wm-two-col">
+      <label class="wm-field">
+        <span class="wm-label">2. 备选降级卡（可选）</span>
+        <select id="watch-fallback" class="wm-select">
+          <option value="" selected>不降级（非目标卡秒退止损）</option>
+          <option value="L4">连续缺卡 3 次后退而求其次拿 L4</option>
+          <option value="T4">连续缺卡 3 次后拿 T4</option>
+        </select>
+      </label>
+      <div class="wm-field">
+        <span class="wm-label">3. 内存规格</span>
+        <label class="wm-check-box">
+          <input type="checkbox" id="watch-high-mem">
+          <span><strong>启用高内存模式（High-RAM）</strong><small>适合大数据集与大模型加载</small></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="wm-sec wm-two-col">
+      <label class="wm-field">
+        <span class="wm-label">4. 防封号轮询间隔</span>
+        <div class="field-input">
+          <input type="number" id="watch-interval" min="180" max="3600" step="10" value="240" inputmode="numeric">
+          <span class="unit">秒（≥180s）</span>
+        </div>
+        <span class="wm-hint">默认 240 秒（4 分钟），前后端双重锁死最低 180 秒。</span>
+      </label>
+      <label class="wm-field">
+        <span class="wm-label">最大尝试次数</span>
+        <div class="field-input">
+          <input type="number" id="watch-max-attempts" min="1" max="200" step="1" value="30" inputmode="numeric">
+          <span class="unit">次</span>
+        </div>
+        <span class="wm-hint">默认 30 次，到点自动安全收工，不会无限空跑。</span>
+      </label>
+    </div>
+
+    <div class="safety-shield" role="note">
+      <span class="safety-badge">🛡️ 已焊死防封号保护</span>
+      <span class="safety-text">最低 3 分钟温和询问 + 15~45s 随机抖动 + 503 自动退避 + 风控即刻停机 + 拿到假卡 2 秒秒退</span>
+    </div>
+
+    <div class="wm-sec">
+      <div class="wm-label">5. 抢到真卡后的多端提醒方式（推荐全开）</div>
+      <div class="notify-checks">
+        <label class="wm-check-row">
+          <input type="checkbox" id="watch-notify-web" checked>
+          <span><strong>网页置顶弹窗 + 清脆提示音</strong><small>页面内立即弹出抢卡成功卡片与连接命令，并播放双音提醒。</small></span>
+        </label>
+        <label class="wm-check-row">
+          <input type="checkbox" id="watch-notify-desktop" checked>
+          <span><strong>浏览器系统通知 + Windows 桌面置顶弹窗提醒</strong><small>即使最小化浏览器看论文或写代码，抢到真卡也会立刻在 Windows 屏幕最顶层弹出提醒！</small></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="wm-error" id="watch-form-error" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <button class="btn sm watch-sim-btn" type="button" id="watch-sim-btn">🧪 模拟测试弹窗效果（不连云端）</button>
+    <div class="modal-foot-right">
+      <button class="btn" type="button" id="watch-cancel-btn">取消</button>
+      <button class="btn primary" type="button" id="watch-submit-btn">🎯 开始安全蹲卡</button>
+    </div>
+  </div>
+</div>
+
+<!-- 抢卡成功庆祝模态框 -->
+<div class="modal-scrim acquired-scrim" id="acquired-modal-scrim" hidden></div>
+<div class="modal acquired-modal" id="acquired-modal" role="dialog" aria-modal="true" aria-labelledby="acquired-title" tabindex="-1" hidden>
+  <div class="acquired-hero">
+    <div class="acquired-icon" aria-hidden="true">🎉</div>
+    <span class="acquired-sim-pill" id="acquired-sim-badge" hidden>模拟预览模式 · 未连接云端 · 未消耗算力点</span>
+    <h2 id="acquired-title">🎉 已成功抢到真 A100 显卡！</h2>
+    <p class="acquired-sub" id="acquired-sub">已通过 nvidia-smi 物理显卡核验，确认不是降级假卡，现在可以直接开工！</p>
+  </div>
+  <div class="acquired-body">
+    <div class="acquired-tiles">
+      <div class="acquired-tile">
+        <div class="acquired-k">物理显卡名称</div>
+        <div class="acquired-v mono" id="acquired-gpu-name">NVIDIA A100-SXM4-40GB</div>
+      </div>
+      <div class="acquired-tile">
+        <div class="acquired-k">显存容量</div>
+        <div class="acquired-v mono" id="acquired-vram">40960 MiB（约 40.0 GB）</div>
+      </div>
+      <div class="acquired-tile">
+        <div class="acquired-k">会话名称</div>
+        <div class="acquired-v mono" id="acquired-session">pilot-a100-demo</div>
+      </div>
+    </div>
+
+    <div class="acquired-cmds">
+      <div class="wm-label">一键复制连接 / 执行命令</div>
+      <div class="acquired-cmd-list" id="acquired-cmd-list"></div>
+    </div>
+
+    <div class="acquired-meta" id="acquired-notify-meta">🔔 已播放双音提示音 · 真实抢到真卡时还会同步弹出 Windows 桌面置顶提醒</div>
+  </div>
+  <div class="modal-foot acquired-foot">
+    <button class="btn" type="button" id="acquired-go-sessions">查看云端显卡列表</button>
+    <button class="btn primary" type="button" id="acquired-ok-btn">我知道了</button>
+  </div>
+</div>
+
 <section class="toaster" id="toaster" aria-label="消息通知" aria-live="polite"></section>
 <div class="tip" id="tip" role="tooltip" hidden></div>
 

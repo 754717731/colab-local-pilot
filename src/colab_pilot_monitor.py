@@ -16,6 +16,8 @@ import argparse
 import datetime
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -24,7 +26,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 SRC_DIR = Path(__file__).resolve().parent
@@ -381,6 +383,443 @@ class HotReloadApiPoller(ApiPoller):
                 stop.wait(min(3.0, remaining))
 
 
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                False,
+                int(pid),
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid_tree(pid: int) -> None:
+    """Terminate ONLY the local watcher subprocess tree (never touches remote Colab runtimes)."""
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+
+
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+
+
+class WatchProcessManager:
+    """Thread-safe local subprocess manager for ``colab_pilot.py watch``."""
+
+    def __init__(
+        self,
+        *,
+        watch_status_path: Path | None = None,
+        root_dir: Path | None = None,
+        popen_fn: Callable[..., Any] | None = None,
+        terminate_fn: Callable[[int], None] | None = None,
+    ) -> None:
+        from colab_pilot import is_c_drive_path, runtime_paths
+
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        paths = runtime_paths(self.root_dir)
+        self.watch_status_path = (watch_status_path or paths["watch_status"]).resolve()
+        if is_c_drive_path(self.watch_status_path):
+            raise RuntimeError(f"Zero-C-drive policy violation: watch_status_path={self.watch_status_path}")
+        self.watch_log_path = self.watch_status_path.parent / "watch_runner.log"
+        if is_c_drive_path(self.watch_log_path):
+            raise RuntimeError(f"Zero-C-drive policy violation: watch_log_path={self.watch_log_path}")
+
+        self._lock = threading.Lock()
+        self._proc: Any | None = None
+        self._pid: int | None = None
+        self._log_fh: Any | None = None
+        self._popen_fn = popen_fn or subprocess.Popen
+        self._terminate_fn = terminate_fn or _terminate_pid_tree
+
+    def _read_status_unlocked(self) -> dict[str, Any] | None:
+        if not self.watch_status_path.exists():
+            return None
+        try:
+            raw = json.loads(self.watch_status_path.read_text(encoding="utf-8"))
+            return _redact_obj(raw) if isinstance(raw, dict) else None
+        except Exception:
+            return None
+
+    def _close_log_unlocked(self) -> None:
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+    def _reap_if_exited_unlocked(self) -> tuple[bool, int | None]:
+        if self._proc is None:
+            return False, None
+        poll = getattr(self._proc, "poll", None)
+        if callable(poll):
+            rc = poll()
+            if rc is not None:
+                self._proc = None
+                self._pid = None
+                self._close_log_unlocked()
+                return False, None
+            return True, self._pid
+        if self._pid and _is_pid_alive(self._pid):
+            return True, self._pid
+        self._proc = None
+        self._pid = None
+        self._close_log_unlocked()
+        return False, None
+
+    def is_running(self) -> tuple[bool, int | None]:
+        with self._lock:
+            return self._reap_if_exited_unlocked()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            running, pid = self._reap_if_exited_unlocked()
+            status = self._read_status_unlocked() or {}
+
+        next_attempt_at = status.get("next_attempt_at")
+        next_in_sec: int | None = None
+        if running and isinstance(next_attempt_at, str) and next_attempt_at:
+            try:
+                dt = datetime.datetime.fromisoformat(next_attempt_at.replace("Z", "+00:00"))
+                diff = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                next_in_sec = max(0, int(round(diff)))
+            except Exception:
+                next_in_sec = None
+
+        raw_state = status.get("state")
+        if running and raw_state in (None, "idle", "cancelled", "dry_run_ok", "completed", "max_attempts_reached"):
+            effective_state = "initializing"
+        else:
+            effective_state = raw_state or "idle"
+
+        return {
+            "running": running,
+            "pid": pid if running else None,
+            "state": effective_state,
+            "requested_gpu": status.get("requested_gpu"),
+            "current_target_gpu": status.get("current_target_gpu") or status.get("requested_gpu"),
+            "fallback_gpu": status.get("fallback_gpu"),
+            "fallback_after": status.get("fallback_after", 3),
+            "high_mem": bool(status.get("high_mem", False)),
+            "interval_sec": status.get("interval_sec"),
+            "interval_clamped": bool(status.get("interval_clamped", False)),
+            "attempt": int(status.get("attempt") or 0),
+            "max_attempts": int(status.get("max_attempts") or 30),
+            "consecutive_capacity_errors": int(status.get("consecutive_capacity_errors") or 0),
+            "assigned_gpu": status.get("assigned_gpu"),
+            "nvidia_smi": status.get("nvidia_smi"),
+            "session": status.get("session"),
+            "last_message": status.get("last_message"),
+            "last_error_kind": status.get("last_error_kind"),
+            "next_wait_sec": status.get("next_wait_sec") if running else None,
+            "next_attempt_at": next_attempt_at if running else None,
+            "next_attempt_in_sec": next_in_sec,
+            "started_at": status.get("started_at"),
+            "updated_at": status.get("updated_at"),
+            "desktop_notify": bool(status.get("desktop_notify", True)),
+            "dry_run": bool(status.get("dry_run", False)),
+            "acquired_event_id": status.get("acquired_event_id"),
+            "acquired_at": status.get("acquired_at"),
+            "events": (status.get("events") or [])[-12:],
+        }
+
+    def start(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        from colab_pilot import (
+            DEFAULT_WATCH_INTERVAL_SEC,
+            PILOT_VERSION,
+            SUPPORTED_GPUS,
+            build_isolated_env,
+            clamp_watch_interval,
+            runtime_paths,
+            write_json_atomic,
+        )
+
+        if not isinstance(params, dict):
+            return 400, {"ok": False, "error": "请求体必须为 JSON 对象。"}
+
+        gpu = str(params.get("gpu") or "").strip().upper()
+        if gpu not in SUPPORTED_GPUS:
+            return 400, {
+                "ok": False,
+                "error": f"不支持的显卡型号「{gpu or '空'}」，仅支持：{', '.join(SUPPORTED_GPUS)}。",
+            }
+
+        raw_fb = params.get("fallback")
+        fallback: str | None = None
+        if raw_fb is not None and str(raw_fb).strip().lower() not in ("", "none", "null"):
+            fallback = str(raw_fb).strip().upper()
+            if fallback not in SUPPORTED_GPUS:
+                return 400, {
+                    "ok": False,
+                    "error": f"不支持的备选降级卡型「{fallback}」，仅支持：{', '.join(SUPPORTED_GPUS)}。",
+                }
+            if fallback == gpu:
+                fallback = None
+
+        try:
+            fallback_after = max(1, min(20, int(params.get("fallback_after", 3))))
+        except (TypeError, ValueError):
+            fallback_after = 3
+
+        try:
+            req_interval = int(params.get("interval_sec", DEFAULT_WATCH_INTERVAL_SEC))
+        except (TypeError, ValueError):
+            req_interval = DEFAULT_WATCH_INTERVAL_SEC
+        safe_interval, interval_clamped = clamp_watch_interval(req_interval)
+
+        try:
+            max_attempts = max(1, min(200, int(params.get("max_attempts", 30))))
+        except (TypeError, ValueError):
+            max_attempts = 30
+
+        high_mem = bool(params.get("high_mem", False))
+        desktop_notify = bool(params.get("desktop_notify", True))
+        dry_run = bool(params.get("dry_run", False))
+
+        session_name: str | None = None
+        if params.get("session"):
+            cand = str(params["session"]).strip()
+            if not _SAFE_SESSION_RE.match(cand):
+                return 400, {"ok": False, "error": "自定义会话名称仅支持字母、数字、下划线和连字符（最长 48 字符）。"}
+            session_name = cand
+
+        with self._lock:
+            running, active_pid = self._reap_if_exited_unlocked()
+            if running:
+                return 409, {
+                    "ok": False,
+                    "error": f"后台已有正在运行的蹲卡任务（PID={active_pid}），请先停止当前任务后再启动新任务。",
+                    "watcher": self._snapshot_locked_unlocked_preview(running=True, pid=active_pid),
+                }
+
+            paths = runtime_paths(PROJECT_ROOT)
+            venv_python = paths["venv_python"] if paths["venv_python"].exists() else Path(sys.executable)
+            pilot_script = SRC_DIR / "colab_pilot.py"
+
+            cmd = [
+                str(venv_python),
+                str(pilot_script),
+                "watch",
+                "--gpu",
+                gpu,
+                "--interval-sec",
+                str(safe_interval),
+                "--max-attempts",
+                str(max_attempts),
+                "--fallback-after",
+                str(fallback_after),
+                "--desktop-notify" if desktop_notify else "--no-desktop-notify",
+            ]
+            if fallback:
+                cmd += ["--fallback", fallback]
+            if high_mem:
+                cmd.append("--high-mem")
+            if session_name:
+                cmd += ["-s", session_name]
+            if dry_run:
+                cmd.append("--dry-run")
+
+            env = build_isolated_env(PROJECT_ROOT)
+            env["COLAB_PILOT_WATCH_STATUS"] = str(self.watch_status_path)
+            if interval_clamped:
+                env["COLAB_PILOT_INTERVAL_CLAMPED"] = "1"
+            else:
+                env.pop("COLAB_PILOT_INTERVAL_CLAMPED", None)
+            if not desktop_notify:
+                env["COLAB_PILOT_NO_DESKTOP_NOTIFY"] = "1"
+            else:
+                env.pop("COLAB_PILOT_NO_DESKTOP_NOTIFY", None)
+
+            now = _now_iso()
+            init_msg = (
+                f"正在启动安全蹲卡进程（目标 {gpu}，备选 {fallback or '无'}，防封号间隔 {safe_interval}s"
+                f"{'，已从 ' + str(req_interval) + 's 自动抬升至安全红线' if interval_clamped else ''}）..."
+            )
+            write_json_atomic(
+                self.watch_status_path,
+                {
+                    "version": PILOT_VERSION,
+                    "pid": None,
+                    "session": session_name,
+                    "requested_gpu": gpu,
+                    "current_target_gpu": gpu,
+                    "fallback_gpu": fallback,
+                    "fallback_after": fallback_after,
+                    "high_mem": high_mem,
+                    "interval_sec": safe_interval,
+                    "interval_clamped": interval_clamped,
+                    "max_attempts": max_attempts,
+                    "auto_stop": False,
+                    "desktop_notify": desktop_notify,
+                    "dry_run": dry_run,
+                    "exec_script": None,
+                    "state": "initializing",
+                    "attempt": 0,
+                    "consecutive_capacity_errors": 0,
+                    "assigned_gpu": None,
+                    "nvidia_smi": None,
+                    "last_error_kind": None,
+                    "last_message": init_msg,
+                    "next_wait_sec": None,
+                    "next_attempt_at": None,
+                    "acquired_event_id": None,
+                    "acquired_at": None,
+                    "started_at": now,
+                    "updated_at": now,
+                    "events": [{"at": now, "state": "initializing", "attempt": 0, "message": init_msg}],
+                },
+            )
+
+            self.watch_log_path.parent.mkdir(parents=True, exist_ok=True)
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                )
+            log_fh = open(self.watch_log_path, "ab")
+            try:
+                proc = self._popen_fn(
+                    cmd,
+                    cwd=str(PROJECT_ROOT),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    creationflags=creationflags,
+                    close_fds=True,
+                )
+            except Exception as exc:
+                log_fh.close()
+                return 500, {"ok": False, "error": f"启动蹲卡子进程失败：{_redact(str(exc))}"}
+
+            self._proc = proc
+            self._pid = getattr(proc, "pid", None)
+            self._log_fh = log_fh
+
+        # If dry_run, give the lightweight self-check a short moment to complete cleanly
+        if dry_run:
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                still, _ = self.is_running()
+                if not still:
+                    break
+                time.sleep(0.1)
+
+        snap = self.snapshot()
+        return 200, {
+            "ok": True,
+            "pid": snap.get("pid") or self._pid,
+            "interval_sec": safe_interval,
+            "interval_clamped": interval_clamped,
+            "dry_run": dry_run,
+            "watcher": snap,
+        }
+
+    def _snapshot_locked_unlocked_preview(self, *, running: bool, pid: int | None) -> dict[str, Any]:
+        status = self._read_status_unlocked() or {}
+        return {
+            "running": running,
+            "pid": pid,
+            "state": status.get("state") or ("watching" if running else "idle"),
+            "requested_gpu": status.get("requested_gpu"),
+            "current_target_gpu": status.get("current_target_gpu") or status.get("requested_gpu"),
+            "fallback_gpu": status.get("fallback_gpu"),
+            "attempt": int(status.get("attempt") or 0),
+            "max_attempts": int(status.get("max_attempts") or 30),
+            "interval_sec": status.get("interval_sec"),
+            "last_message": status.get("last_message"),
+        }
+
+    def stop(self) -> tuple[int, dict[str, Any]]:
+        from colab_pilot import PILOT_VERSION, write_json_atomic
+
+        with self._lock:
+            running, pid = self._reap_if_exited_unlocked()
+            stopped_pid = pid if running else None
+            proc = self._proc
+            if running and pid:
+                # ONLY terminate the local watch waiting-loop process; NEVER stop any cloud GPU!
+                self._terminate_fn(pid)
+                if proc is not None and callable(getattr(proc, "wait", None)):
+                    try:
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
+            self._proc = None
+            self._pid = None
+            self._close_log_unlocked()
+
+            existing = self._read_status_unlocked() or {}
+            now = _now_iso()
+            msg = "已手动停止蹲卡（仅终止本机等待循环，现有在线云端显卡完全不受影响）。"
+            events = list(existing.get("events") or [])
+            events.append(
+                {
+                    "at": now,
+                    "state": "cancelled",
+                    "attempt": int(existing.get("attempt") or 0),
+                    "message": msg,
+                }
+            )
+            if len(events) > 100:
+                events = events[-100:]
+            updated = {
+                **existing,
+                "version": existing.get("version") or PILOT_VERSION,
+                "state": "cancelled",
+                "last_message": msg,
+                "next_wait_sec": None,
+                "next_attempt_at": None,
+                "updated_at": now,
+                "events": events,
+            }
+            write_json_atomic(self.watch_status_path, updated)
+
+        return 200, {
+            "ok": True,
+            "stopped": bool(running),
+            "pid": stopped_pid,
+            "watcher": self.snapshot(),
+        }
+
+
 class PilotDashboard(Dashboard):
     """Localized Dashboard enriching ``/api/state`` with Pilot auth, watch & proxy telemetry."""
 
@@ -391,6 +830,7 @@ class PilotDashboard(Dashboard):
         watch_status_path: Path | None = None,
         auth_dir: Path | None = None,
         runtime_dir: Path | None = None,
+        watch_manager: WatchProcessManager | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -398,10 +838,11 @@ class PilotDashboard(Dashboard):
         self.watch_status_path = watch_status_path
         self.auth_dir = auth_dir
         self.runtime_dir = runtime_dir
+        self.watch_manager = watch_manager or WatchProcessManager(watch_status_path=watch_status_path)
         self._proxy_cache: tuple[float, dict[str, Any]] | None = None
 
     def _read_watch_status(self) -> dict[str, Any] | None:
-        path = self.watch_status_path
+        path = self.watch_status_path or self.watch_manager.watch_status_path
         if not path or not path.exists():
             return None
         try:
@@ -423,6 +864,13 @@ class PilotDashboard(Dashboard):
         }
         self._proxy_cache = (now, info)
         return info
+
+    def handle_post(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if path == "/api/watch/start":
+            return self.watch_manager.start(payload)
+        if path == "/api/watch/stop":
+            return self.watch_manager.stop()
+        return 404, {"ok": False, "error": f"未知接口路径：{path}"}
 
     def _state(self, thresholds: metrics.Thresholds | None = None) -> dict[str, Any]:
         payload = super()._state(thresholds)
@@ -456,11 +904,14 @@ class PilotDashboard(Dashboard):
             }
 
         samples_count = len(self.usage_log.read()) if self.usage_log else 0
+        watcher_snap = _redact_obj(self.watch_manager.snapshot())
+        payload["watcher"] = watcher_snap
         payload["pilot"] = {
             "version": "0.2.0",
             "locale": "zh-CN",
             "auth": _redact_obj(auth_snapshot),
             "watch": self._read_watch_status(),
+            "watcher": watcher_snap,
             "proxy": self._proxy_status(),
             "usage_log_samples": samples_count,
             "runtime_dir": str(self.runtime_dir) if self.runtime_dir else None,
@@ -476,15 +927,46 @@ def read_static_asset(name: str) -> bytes:
     return upstream_static(name)
 
 
+def _is_loopback_origin_url(url_value: str) -> bool:
+    try:
+        parsed = urlparse(url_value.strip())
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").strip("[]")
+    return _is_loopback(hostname)
+
+
 def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServer:
+    if not _is_loopback(host):
+        raise ValueError(
+            f"Security policy: colab-pilot monitor must bind to loopback only (127.0.0.1/localhost), got {host!r}"
+        )
+
     class Handler(BaseHTTPRequestHandler):
         server_version = f"colab-monitor/{MONITOR_VERSION}"
 
         def _host_ok(self) -> bool:
-            if not _is_loopback(host):
-                return True
             header = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
             return _is_loopback(header)
+
+        def _csrf_ok(self) -> tuple[bool, str]:
+            if not self._host_ok():
+                return False, "forbidden host"
+            origin = self.headers.get("Origin")
+            if origin is not None and not _is_loopback_origin_url(origin):
+                return False, "forbidden cross-origin request"
+            referer = self.headers.get("Referer")
+            if referer is not None and not _is_loopback_origin_url(referer):
+                return False, "forbidden cross-origin referer"
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
+                return False, "forbidden cross-site fetch"
+            req_hdr = (self.headers.get("X-Colab-Pilot-Request") or "").strip()
+            if req_hdr != "1":
+                return False, "missing required X-Colab-Pilot-Request header"
+            return True, ""
 
         def _send(self, status: int, body: bytes, content_type: str, cache: str = "no-store") -> None:
             self.send_response(status)
@@ -496,7 +978,14 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
             if content_type.startswith("text/html"):
                 self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                pass
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(_redact_obj(payload), ensure_ascii=False).encode("utf-8")
+            self._send(status, body, "application/json; charset=utf-8")
 
         def do_GET(self) -> None:
             if not self._host_ok():
@@ -510,8 +999,45 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
                 return
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
             status, payload = app.handle(url.path, query)
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._send(status, body, "application/json; charset=utf-8")
+            self._send_json(status, payload)
+
+        def do_POST(self) -> None:
+            ok, reason = self._csrf_ok()
+            if not ok:
+                self._send_json(403, {"ok": False, "error": f"跨站安全拦截：{reason}"})
+                return
+            url = urlparse(self.path)
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "无效的 Content-Length"})
+                return
+            if length < 0 or length > 65536:
+                self._send_json(413, {"ok": False, "error": "请求体过大"})
+                return
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            if raw_body.strip():
+                try:
+                    data = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "请求体不是合法 JSON"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须为 JSON 对象"})
+                    return
+            else:
+                data = {}
+
+            handler_fn = getattr(app, "handle_post", None)
+            if not callable(handler_fn):
+                self._send_json(405, {"ok": False, "error": "当前服务不支持 POST 操作"})
+                return
+            status, payload = handler_fn(url.path, data)
+            self._send_json(status, payload)
+
+        def do_OPTIONS(self) -> None:
+            # Never grant cross-origin CORS preflight access to local control endpoints.
+            self._send(403, b"cross-origin preflight forbidden\n", "text/plain; charset=utf-8")
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -566,6 +1092,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv if argv is not None else sys.argv[1:])
     if args.interval < MIN_INTERVAL:
         p.error(f"--interval 最小为 {MIN_INTERVAL:.0f} 秒")
+    if args.subcmd == "serve" and not _is_loopback(args.host):
+        p.error(f"安全红线：监控服务仅允许绑定本机回环地址 (127.0.0.1 / localhost)，禁止绑定 {args.host}")
     args = finish_args(p, args)
 
     auth_dir = Path(args.auth_dir).resolve() if args.auth_dir else None

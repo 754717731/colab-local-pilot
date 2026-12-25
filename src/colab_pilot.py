@@ -464,6 +464,48 @@ NVIDIA_SMI_PROBE_CODE = (
 )
 
 
+def trigger_windows_topmost_alert(
+    title: str,
+    message: str,
+    *,
+    env: dict[str, str] | None = None,
+    python_exe: str | None = None,
+) -> bool:
+    """Spawn a detached, non-blocking Windows topmost MessageBox alert (zero C: writes)."""
+    if os.name != "nt":
+        return False
+    safe_title = redact_secrets(str(title))
+    safe_message = redact_secrets(str(message))
+    exe = python_exe or sys.executable
+    # 0x00040040 = MB_TOPMOST (0x00040000) | MB_ICONINFORMATION (0x00000040)
+    code = (
+        "import ctypes, sys\n"
+        "title = sys.argv[1]\n"
+        "msg = sys.argv[2]\n"
+        "ctypes.windll.user32.MessageBoxW(0, msg, title, 0x00040040)\n"
+    )
+    creationflags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    )
+    child_env = dict(env) if env is not None else dict(os.environ)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        subprocess.Popen(
+            [exe, "-c", code, safe_title, safe_message],
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
 class WatchRunner:
     def __init__(
         self,
@@ -480,12 +522,15 @@ class WatchRunner:
         downloads: Sequence[str] = (),
         auto_stop: bool = False,
         dry_run: bool = False,
+        desktop_notify: bool = True,
+        watch_status_path: Path | None = None,
         root_dir: Path | None = None,
         env: dict[str, str] | None = None,
         runner_fn: Callable[..., CmdResult] = default_subprocess_runner,
         sleep_fn: Callable[[float], None] = time.sleep,
         jitter_fn: Callable[[int, int], int] = random.randint,
         log_fn: Callable[[str], None] = print,
+        desktop_notify_fn: Callable[[str, str], Any] | None = None,
     ) -> None:
         self.gpu = gpu.upper()
         self.fallback = fallback.upper() if fallback else None
@@ -493,13 +538,17 @@ class WatchRunner:
         self.high_mem = high_mem
         self.session_name = session_name or f"pilot-{self.gpu.lower()}-{uuid.uuid4().hex[:6]}"
         self.requested_interval_sec = int(interval_sec)
-        self.interval_sec, self.interval_clamped = clamp_watch_interval(interval_sec)
+        self.interval_sec, clamped_here = clamp_watch_interval(interval_sec)
+        self.interval_clamped = clamped_here or (
+            str((env or os.environ).get("COLAB_PILOT_INTERVAL_CLAMPED", "")).strip() == "1"
+        )
         self.max_attempts = max(1, int(max_attempts))
         self.exec_script = exec_script
         self.exec_timeout = float(exec_timeout)
         self.downloads = list(downloads)
         self.auto_stop = bool(auto_stop)
         self.dry_run = bool(dry_run)
+        self.desktop_notify = bool(desktop_notify)
 
         self.paths = ensure_runtime_dirs(root_dir)
         self.env = env if env is not None else build_isolated_env(root_dir)
@@ -507,18 +556,35 @@ class WatchRunner:
         self.sleep_fn = sleep_fn
         self.jitter_fn = jitter_fn
         self.log_fn = log_fn
-        self.status_file = self.paths["watch_status"]
+        self.desktop_notify_fn = desktop_notify_fn
+
+        override_status = watch_status_path
+        if override_status is None:
+            env_status = (self.env.get("COLAB_PILOT_WATCH_STATUS") or os.environ.get("COLAB_PILOT_WATCH_STATUS") or "").strip()
+            if env_status:
+                override_status = Path(env_status).resolve()
+        if override_status is not None:
+            if is_c_drive_path(override_status):
+                raise RuntimeError(f"Zero-C-drive policy violation for watch_status_path={override_status}")
+            self.status_file = override_status
+        else:
+            self.status_file = self.paths["watch_status"]
 
         self.status: dict[str, Any] = {
             "version": PILOT_VERSION,
+            "pid": os.getpid(),
             "session": self.session_name,
             "requested_gpu": self.gpu,
+            "current_target_gpu": self.gpu,
             "fallback_gpu": self.fallback,
+            "fallback_after": self.fallback_after,
             "high_mem": self.high_mem,
             "interval_sec": self.interval_sec,
             "interval_clamped": self.interval_clamped,
             "max_attempts": self.max_attempts,
             "auto_stop": self.auto_stop,
+            "desktop_notify": self.desktop_notify,
+            "dry_run": self.dry_run,
             "exec_script": self.exec_script,
             "state": "initializing",
             "attempt": 0,
@@ -527,10 +593,39 @@ class WatchRunner:
             "nvidia_smi": None,
             "last_error_kind": None,
             "last_message": None,
+            "next_wait_sec": None,
+            "next_attempt_at": None,
+            "acquired_event_id": None,
+            "acquired_at": None,
             "started_at": now_iso(),
             "updated_at": now_iso(),
             "events": [],
         }
+
+    def _notify_desktop_acquired(self, assigned_gpu: str, smi_info: dict[str, Any]) -> bool:
+        if not self.desktop_notify:
+            return False
+        raw_gpu = smi_info.get("gpu_name") or smi_info.get("raw") or assigned_gpu
+        mem_mib = smi_info.get("memory_mib")
+        mem_txt = f"{mem_mib} MiB（约 {mem_mib / 1024:.1f} GB）" if isinstance(mem_mib, int) and mem_mib > 0 else "以云端为准"
+        title = f"✅ Colab 抢卡成功提醒（{assigned_gpu}）"
+        body = (
+            f"已成功抢到真 {assigned_gpu} 显卡并通过物理核验！\n\n"
+            f"物理型号：{raw_gpu}\n"
+            f"显存容量：{mem_txt}\n"
+            f"会话名称：{self.session_name}\n\n"
+            "请返回 Colab 算力监控面板（http://127.0.0.1:8765/）或终端开始执行任务。"
+        )
+        if self.desktop_notify_fn is not None:
+            try:
+                self.desktop_notify_fn(title, body)
+                return True
+            except Exception:
+                return False
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("COLAB_PILOT_NO_DESKTOP_NOTIFY"):
+            return False
+        py_exe = str(self.paths["venv_python"]) if self.paths["venv_python"].exists() else sys.executable
+        return trigger_windows_topmost_alert(title, body, env=self.env, python_exe=py_exe)
 
     def _emit(self, message: str) -> None:
         self.log_fn(redact_secrets(message))
@@ -708,6 +803,8 @@ class WatchRunner:
                 "requesting",
                 f"第 {attempt}/{self.max_attempts} 次尝试申请 {target_gpu}...",
                 current_target_gpu=target_gpu,
+                next_wait_sec=None,
+                next_attempt_at=None,
             )
             self._emit(f"[colab-pilot] 第 {attempt}/{self.max_attempts} 次申请 {target_gpu}...")
 
@@ -736,16 +833,24 @@ class WatchRunner:
                         consecutive_capacity_errors=consecutive_capacity,
                     )
                 else:
+                    assigned_gpu = smi_info.get("detected_family", target_gpu)
+                    acquired_event_id = f"acq-{uuid.uuid4().hex[:10]}"
+                    acquired_at = now_iso()
                     self._emit(
                         f"[colab-pilot] 成功拿到真卡！物理校验通过：{smi_info.get('raw') or target_gpu}"
                     )
                     self._update_status(
                         "gpu_acquired",
                         f"成功分配并核验物理显卡：{smi_info.get('raw') or target_gpu}",
-                        assigned_gpu=smi_info.get("detected_family", target_gpu),
+                        assigned_gpu=assigned_gpu,
                         nvidia_smi=smi_info,
                         consecutive_capacity_errors=0,
+                        next_wait_sec=None,
+                        next_attempt_at=None,
+                        acquired_event_id=acquired_event_id,
+                        acquired_at=acquired_at,
                     )
+                    self._notify_desktop_acquired(assigned_gpu, smi_info)
                     exit_code = EXIT_OK
                     try:
                         if self.exec_script:
@@ -829,10 +934,14 @@ class WatchRunner:
                 consecutive_capacity,
                 jitter_fn=self.jitter_fn,
             )
+            next_at = (
+                datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=total_wait)
+            ).isoformat()
             self._update_status(
                 "waiting_backoff",
                 f"温和退避等待 {total_wait}s（基准 {wait_base}s + 抖动 {jitter}s），随后进入第 {attempt + 1} 次尝试。",
                 next_wait_sec=total_wait,
+                next_attempt_at=next_at,
                 consecutive_capacity_errors=consecutive_capacity,
             )
             self._emit(
@@ -843,6 +952,8 @@ class WatchRunner:
         self._update_status(
             "max_attempts_reached",
             f"已达到最大尝试次数 {self.max_attempts}，未分配到目标显卡，安全退出。",
+            next_wait_sec=None,
+            next_attempt_at=None,
         )
         self._emit(f"[colab-pilot] 已达最大尝试次数 {self.max_attempts}，安全停止蹲卡。")
         return EXIT_MAX_ATTEMPTS
@@ -1210,6 +1321,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         downloads=args.download or (),
         auto_stop=args.auto_stop,
         dry_run=args.dry_run,
+        desktop_notify=args.desktop_notify,
         env=env,
     )
     return runner.run()
@@ -1299,6 +1411,13 @@ def _stop_monitor_daemon(paths: dict[str, Path], host: str, port: int) -> int:
 
 
 def cmd_monitor(args: argparse.Namespace) -> int:
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            f"[colab-pilot] 安全拦截：监控面板仅允许绑定本机回环地址 (127.0.0.1 / localhost)，禁止绑定 {args.host}。",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
 
@@ -1543,6 +1662,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="任务结束后自动取回产物（可重复传入，LOCAL 严禁指向 C 盘）",
     )
     p_watch.add_argument("--auto-stop", action="store_true", help="脚本执行完毕后无论成功失败自动退卡释放实例")
+    p_watch.add_argument(
+        "--desktop-notify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="抢到真卡通过物理核验后弹出 Windows 桌面置顶提醒（默认开启，可 --no-desktop-notify 关闭）",
+    )
     p_watch.add_argument("--dry-run", action="store_true", help="仅校验参数、限速保护并写入状态文件，不连云端")
     p_watch.set_defaults(func=cmd_watch)
 
