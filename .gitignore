@@ -1,0 +1,41 @@
+# Isolated zero-C-drive runtime (venvs, caches, upstream clones, logs, auth tokens)
+_runtime/
+
+# Secrets, tokens, environment files & credentials (never commit)
+*.env
+.env
+.env.*
+*token*
+*secret*
+*credentials*
+*oauth*.json
+*.key
+*.pem
+*.p12
+
+# Python / Node / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+node_modules/
+dist/
+build/
+*.egg-info/
+
+# Logs & large binaries / checkpoints
+*.log
+*.out
+*.err
+*.zip
+*.tar.gz
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.vhdx

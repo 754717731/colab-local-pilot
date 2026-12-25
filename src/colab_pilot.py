@@ -1,0 +1,1315 @@
+#!/usr/bin/env python3
+"""Colab Local Pilot: zero-C-drive local control plane, GPU monitor & anti-ban watcher.
+
+Wraps Google's official ``google-colab-cli`` and community ``colab-monitor``
+dashboard inside a 100% non-system-drive isolated runtime (``_runtime/``) with:
+  - Cross-device remote OAuth2 copy-paste login (never uses local default browser)
+  - Isolated file-backed keyring under ``_runtime/auth/`` (zero writes to C:\\)
+  - Hard anti-ban rate limiting (>=180s interval, jitter, 5->8->12m backoff, 403 abort)
+  - Physical GPU verification via ``nvidia-smi`` + anti-downgrade instant release
+  - Auto-execution with log streaming into ``colab-monitor`` + ``--auto-stop`` guard
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+# Ensure src/ is importable regardless of working directory.
+SRC_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SRC_DIR.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from colab_pilot_keyring import (  # noqa: E402
+    IsolatedFileKeyring,
+    inspect_auth_state,
+    resolve_keyring_file,
+)
+
+PILOT_VERSION = "0.1.0"
+
+# Hard anti-ban rate limit & backoff constants
+MIN_WATCH_INTERVAL_SEC = 180
+DEFAULT_WATCH_INTERVAL_SEC = 240
+JITTER_MIN_SEC = 15
+JITTER_MAX_SEC = 45
+CAPACITY_BACKOFF_LADDER = (300, 480, 720)  # 5 min -> 8 min -> 12 min
+DEFAULT_PROXY_HOST = "127.0.0.1"
+DEFAULT_PROXY_PORT = 7897
+DEFAULT_MONITOR_PORT = 8765
+
+SUPPORTED_GPUS = ("T4", "L4", "G4", "A100", "H100")
+
+# Exit codes
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_RISK_ABORT = 43
+EXIT_MAX_ATTEMPTS = 44
+
+# All redirected environment directories relative to <root>/_runtime
+ISOLATED_DIR_MAP = {
+    "UV_CACHE_DIR": "uv_cache",
+    "UV_PYTHON_INSTALL_DIR": "uv_python",
+    "UV_TOOL_DIR": "uv_tools",
+    "PIP_CACHE_DIR": "pip_cache",
+    "NPM_CONFIG_CACHE": "npm_cache",
+    "XDG_CONFIG_HOME": "xdg_config",
+    "XDG_CACHE_HOME": "xdg_cache",
+    "XDG_DATA_HOME": "xdg_data",
+    "CLOUDSDK_CONFIG": "gcloud_config",
+    "TMP": "tmp",
+    "TEMP": "tmp",
+    "TMPDIR": "tmp",
+    "USERPROFILE": "home",
+    "HOME": "home",
+    "APPDATA": "appdata",
+    "LOCALAPPDATA": "localappdata",
+    "COLAB_PILOT_AUTH_DIR": "auth",
+}
+
+# Patterns that MUST be redacted before hitting terminal output or JSON logs.
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"ya29\.[A-Za-z0-9._\-]{12,}"), "***TOKEN***"),
+    (re.compile(r"1//[A-Za-z0-9._\-]{12,}"), "***TOKEN***"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b"), "***TOKEN***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "***TOKEN***"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1***TOKEN***"),
+    (re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{12,}"), r"\1***TOKEN***"),
+    (
+        re.compile(
+            r'(?i)("?(?:access_token|refresh_token|id_token|client_secret|'
+            r'runtime_proxy_token|oauth_token|token)"?\s*[:=]\s*"?)([A-Za-z0-9._\-+/=]{8,})("?)'
+        ),
+        r"\1***TOKEN***\3",
+    ),
+)
+
+_RISK_CONTROL_PATTERNS = (
+    re.compile(r"\b403\b"),
+    re.compile(r"DENYLISTED", re.IGNORECASE),
+    re.compile(r"PERMISSION_DENIED", re.IGNORECASE),
+    re.compile(r"ACCOUNT_SUSPENDED", re.IGNORECASE),
+    re.compile(r"CAPTCHA", re.IGNORECASE),
+    re.compile(r"\bFORBIDDEN\b", re.IGNORECASE),
+    re.compile(r"\bBANNED\b", re.IGNORECASE),
+    re.compile(r"\bSUSPENDED\b", re.IGNORECASE),
+    re.compile(r"ABUSE", re.IGNORECASE),
+)
+
+_CAPACITY_PATTERNS = (
+    re.compile(r"\b50[234]\b"),
+    re.compile(r"UNAVAILABLE", re.IGNORECASE),
+    re.compile(r"CAPACITY", re.IGNORECASE),
+    re.compile(r"PRECONDITION FAILED", re.IGNORECASE),
+    re.compile(r"TOO MANY", re.IGNORECASE),
+    re.compile(r"TIMED OUT", re.IGNORECASE),
+    re.compile(r"RESOURCE_EXHAUSTED", re.IGNORECASE),
+)
+
+_AUTH_ERROR_PATTERNS = (
+    re.compile(r"\b401\b"),
+    re.compile(r"UNAUTHENTICATED", re.IGNORECASE),
+    re.compile(r"INVALID_GRANT", re.IGNORECASE),
+    re.compile(r"TOKEN.*EXPIRED", re.IGNORECASE),
+)
+
+_ENTITLEMENT_PATTERNS = (
+    re.compile(r"\b400\b"),
+    re.compile(r"REJECTED ACCELERATOR", re.IGNORECASE),
+    re.compile(r"ENTITLEMENT", re.IGNORECASE),
+)
+
+_GPU_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("H100", re.compile(r"\bH100\b", re.IGNORECASE)),
+    ("A100", re.compile(r"\bA100\b", re.IGNORECASE)),
+    ("L4", re.compile(r"\bL4\b", re.IGNORECASE)),
+    ("G4", re.compile(r"\bG4\b", re.IGNORECASE)),
+    ("T4", re.compile(r"\bT4\b", re.IGNORECASE)),
+    ("V100", re.compile(r"\bV100\b", re.IGNORECASE)),
+    ("P100", re.compile(r"\bP100\b", re.IGNORECASE)),
+)
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def is_c_drive_path(path_value: str | Path) -> bool:
+    """Return True if ``path_value`` points to the Windows C: drive."""
+    text = str(path_value).strip().replace("\\", "/")
+    if len(text) >= 2 and text[1] == ":" and text[0].upper() == "C":
+        return True
+    try:
+        resolved = str(Path(path_value).resolve()).replace("\\", "/")
+        return len(resolved) >= 2 and resolved[1] == ":" and resolved[0].upper() == "C"
+    except OSError:
+        return False
+
+
+def redact_secrets(text: str) -> str:
+    """Mask any OAuth tokens, refresh tokens, PATs, or secrets as ``***TOKEN***``."""
+    if not text:
+        return text
+    out = text
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def redact_obj(obj: Any) -> Any:
+    """Recursively redact secrets across dicts, lists, and strings."""
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    if isinstance(obj, list):
+        return [redact_obj(v) for v in obj]
+    if isinstance(obj, dict):
+        result = {}
+        for k, v in obj.items():
+            low = str(k).lower()
+            if any(s in low for s in ("token", "secret", "password", "authorization")) and isinstance(v, str) and v:
+                result[k] = "***TOKEN***"
+            else:
+                result[k] = redact_obj(v)
+        return result
+    return obj
+
+
+def check_tcp_port(host: str, port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def runtime_paths(root_dir: Path | None = None) -> dict[str, Path]:
+    """Compute canonical isolated paths under ``<root>/_runtime``."""
+    root = (root_dir or PROJECT_ROOT).resolve()
+    rt = root / "_runtime"
+    if is_c_drive_path(rt):
+        raise RuntimeError(
+            f"Zero-C-drive policy violation: runtime directory cannot be on C: ({rt})"
+        )
+    home = rt / "home"
+    colab_cfg_dir = home / ".config" / "colab-cli"
+    monitor_cfg_dir = home / ".config" / "colab-monitor"
+    venv = rt / "venv"
+    scripts_dir = venv / ("Scripts" if os.name == "nt" else "bin")
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    return {
+        "root": root,
+        "src": root / "src",
+        "runtime": rt,
+        "venv": venv,
+        "venv_python": scripts_dir / f"python{exe_suffix}",
+        "colab_exe": scripts_dir / f"colab{exe_suffix}",
+        "monitor_exe": scripts_dir / f"colab-monitor{exe_suffix}",
+        "auth": rt / "auth",
+        "logs": rt / "logs",
+        "tmp": rt / "tmp",
+        "home": home,
+        "colab_runs": home / "colab-runs",
+        "colab_sessions": colab_cfg_dir / "sessions.json",
+        "colab_history": colab_cfg_dir / "history",
+        "monitor_usage_log": monitor_cfg_dir / "usage.jsonl",
+        "watch_status": rt / "logs" / "watch_status.json",
+    }
+
+
+def ensure_runtime_dirs(root_dir: Path | None = None) -> dict[str, Path]:
+    paths = runtime_paths(root_dir)
+    rt = paths["runtime"]
+    for rel in set(ISOLATED_DIR_MAP.values()):
+        (rt / rel).mkdir(parents=True, exist_ok=True)
+    for key in ("logs", "colab_runs"):
+        paths[key].mkdir(parents=True, exist_ok=True)
+    paths["colab_sessions"].parent.mkdir(parents=True, exist_ok=True)
+    paths["colab_history"].mkdir(parents=True, exist_ok=True)
+    paths["monitor_usage_log"].parent.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def build_isolated_env(
+    root_dir: Path | None = None,
+    base_env: dict[str, str] | None = None,
+    *,
+    auto_proxy: bool = True,
+) -> dict[str, str]:
+    """Construct an environment guaranteed to keep caches, home, and auth off C:\\."""
+    paths = ensure_runtime_dirs(root_dir)
+    rt = paths["runtime"]
+    env = dict(os.environ if base_env is None else base_env)
+
+    for var_name, rel_dir in ISOLATED_DIR_MAP.items():
+        target = (rt / rel_dir).resolve()
+        if is_c_drive_path(target):
+            raise RuntimeError(f"Zero-C-drive policy violation for {var_name}={target}")
+        env[var_name] = str(target)
+
+    # Keep HOMEDRIVE/HOMEPATH aligned with USERPROFILE on Windows.
+    home_path = paths["home"].resolve()
+    if home_path.drive:
+        env["HOMEDRIVE"] = home_path.drive
+        env["HOMEPATH"] = str(home_path)[len(home_path.drive) :]
+
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["COLAB_PILOT_ROOT"] = str(paths["root"])
+    env["COLAB_PILOT_RUNTIME_DIR"] = str(rt)
+    env["PYTHON_KEYRING_BACKEND"] = "colab_pilot_keyring.IsolatedFileKeyring"
+
+    src_str = str(paths["src"].resolve())
+    existing_pypath = env.get("PYTHONPATH", "")
+    pypath_parts = [p for p in existing_pypath.split(os.pathsep) if p]
+    if src_str not in pypath_parts:
+        pypath_parts.insert(0, src_str)
+    env["PYTHONPATH"] = os.pathsep.join(pypath_parts)
+
+    # Prepend isolated venv Scripts to PATH so subprocesses find colab / colab-monitor.
+    scripts_dir = str(paths["venv_python"].parent)
+    existing_path = env.get("PATH", "")
+    if scripts_dir.lower() not in existing_path.lower():
+        env["PATH"] = f"{scripts_dir}{os.pathsep}{existing_path}" if existing_path else scripts_dir
+
+    # Always bypass proxy for localhost / loopback (critical for colab-monitor HTTP checks).
+    no_proxy_items = [x.strip() for x in env.get("NO_PROXY", "").split(",") if x.strip()]
+    for loop in ("127.0.0.1", "localhost", "::1"):
+        if loop not in no_proxy_items:
+            no_proxy_items.append(loop)
+    env["NO_PROXY"] = ",".join(no_proxy_items)
+    env["no_proxy"] = env["NO_PROXY"]
+
+    if auto_proxy and not env.get("COLAB_PILOT_NO_AUTO_PROXY"):
+        if not env.get("HTTP_PROXY") and not env.get("HTTPS_PROXY"):
+            if check_tcp_port(DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT):
+                proxy_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}"
+                env["HTTP_PROXY"] = proxy_url
+                env["HTTPS_PROXY"] = proxy_url
+
+    return env
+
+
+def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    if is_c_drive_path(path):
+        raise RuntimeError(f"Refusing to write JSON file on C: drive: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_data = redact_obj(data)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(safe_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Anti-ban math, error classification, and physical GPU parsing
+# ---------------------------------------------------------------------------
+
+
+def clamp_watch_interval(interval_sec: int) -> tuple[int, bool]:
+    """Enforce >= 180s polling interval to prevent Google Colab anti-abuse flags."""
+    if interval_sec < MIN_WATCH_INTERVAL_SEC:
+        return MIN_WATCH_INTERVAL_SEC, True
+    return int(interval_sec), False
+
+
+def compute_backoff_seconds(
+    base_interval_sec: int,
+    consecutive_capacity_errors: int,
+    *,
+    jitter_fn: Callable[[int, int], int] = random.randint,
+) -> tuple[int, int, int]:
+    """Return ``(base_wait, jitter, total_wait)`` with 5->8->12m capacity backoff."""
+    safe_base, _ = clamp_watch_interval(base_interval_sec)
+    if consecutive_capacity_errors > 0:
+        idx = min(consecutive_capacity_errors - 1, len(CAPACITY_BACKOFF_LADDER) - 1)
+        ladder_wait = CAPACITY_BACKOFF_LADDER[idx]
+        wait_base = max(safe_base, ladder_wait)
+    else:
+        wait_base = safe_base
+    jitter = int(jitter_fn(JITTER_MIN_SEC, JITTER_MAX_SEC))
+    jitter = max(JITTER_MIN_SEC, min(JITTER_MAX_SEC, jitter))
+    return wait_base, jitter, wait_base + jitter
+
+
+def classify_assign_error(stderr_text: str, stdout_text: str = "") -> str:
+    """Classify ``colab new`` failure into risk_control / capacity / auth / entitlement / unknown."""
+    combined = f"{stderr_text}\n{stdout_text}"
+    for pat in _RISK_CONTROL_PATTERNS:
+        if pat.search(combined):
+            return "risk_control"
+    for pat in _AUTH_ERROR_PATTERNS:
+        if pat.search(combined):
+            return "auth"
+    for pat in _CAPACITY_PATTERNS:
+        if pat.search(combined):
+            return "capacity"
+    for pat in _ENTITLEMENT_PATTERNS:
+        if pat.search(combined):
+            return "entitlement"
+    return "unknown"
+
+
+def parse_nvidia_smi_output(output_text: str) -> dict[str, Any]:
+    """Parse ``nvidia-smi --query-gpu=name,memory.total --format=csv,noheader`` output."""
+    lines = [line.strip() for line in output_text.splitlines() if line.strip()]
+    gpu_line = ""
+    for line in lines:
+        if "," in line and ("mib" in line.lower() or "nvidia" in line.lower() or "tesla" in line.lower()):
+            gpu_line = line
+            break
+    if not gpu_line and lines:
+        gpu_line = lines[-1]
+
+    gpu_name = gpu_line
+    memory_mib: int | None = None
+    if "," in gpu_line:
+        parts = [p.strip() for p in gpu_line.split(",", 1)]
+        gpu_name = parts[0]
+        mem_match = re.search(r"(\d+)", parts[1])
+        if mem_match:
+            memory_mib = int(mem_match.group(1))
+
+    detected_family = "UNKNOWN"
+    for family, pat in _GPU_FAMILY_PATTERNS:
+        if pat.search(gpu_name):
+            detected_family = family
+            break
+
+    return {
+        "raw": gpu_line,
+        "gpu_name": gpu_name,
+        "memory_mib": memory_mib,
+        "detected_family": detected_family,
+    }
+
+
+def gpu_matches_expected(detected_family: str, expected_gpu: str) -> bool:
+    return detected_family.strip().upper() == expected_gpu.strip().upper()
+
+
+# ---------------------------------------------------------------------------
+# Subprocess runner abstraction (for clean mocking in tests)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def default_subprocess_runner(
+    cmd: Sequence[str],
+    *,
+    env: dict[str, str],
+    input_text: str | None = None,
+    timeout: float | None = None,
+) -> CmdResult:
+    proc = subprocess.run(
+        list(cmd),
+        input=input_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+    )
+    return CmdResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+
+# ---------------------------------------------------------------------------
+# WatchRunner: safe anti-ban capacity watcher + GPU verifier + auto-stop guard
+# ---------------------------------------------------------------------------
+
+NVIDIA_SMI_PROBE_CODE = (
+    "import subprocess, sys\n"
+    "r = subprocess.run(\n"
+    "    ['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader'],\n"
+    "    capture_output=True, text=True\n"
+    ")\n"
+    "if r.stdout:\n"
+    "    print(r.stdout.strip())\n"
+    "if r.returncode != 0:\n"
+    "    if r.stderr:\n"
+    "        print(r.stderr.strip(), file=sys.stderr)\n"
+    "    sys.exit(r.returncode)\n"
+)
+
+
+class WatchRunner:
+    def __init__(
+        self,
+        *,
+        gpu: str,
+        fallback: str | None = None,
+        fallback_after: int = 3,
+        high_mem: bool = False,
+        session_name: str | None = None,
+        interval_sec: int = DEFAULT_WATCH_INTERVAL_SEC,
+        max_attempts: int = 30,
+        exec_script: str | None = None,
+        exec_timeout: float = 86400.0,
+        downloads: Sequence[str] = (),
+        auto_stop: bool = False,
+        dry_run: bool = False,
+        root_dir: Path | None = None,
+        env: dict[str, str] | None = None,
+        runner_fn: Callable[..., CmdResult] = default_subprocess_runner,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        jitter_fn: Callable[[int, int], int] = random.randint,
+        log_fn: Callable[[str], None] = print,
+    ) -> None:
+        self.gpu = gpu.upper()
+        self.fallback = fallback.upper() if fallback else None
+        self.fallback_after = max(1, int(fallback_after))
+        self.high_mem = high_mem
+        self.session_name = session_name or f"pilot-{self.gpu.lower()}-{uuid.uuid4().hex[:6]}"
+        self.requested_interval_sec = int(interval_sec)
+        self.interval_sec, self.interval_clamped = clamp_watch_interval(interval_sec)
+        self.max_attempts = max(1, int(max_attempts))
+        self.exec_script = exec_script
+        self.exec_timeout = float(exec_timeout)
+        self.downloads = list(downloads)
+        self.auto_stop = bool(auto_stop)
+        self.dry_run = bool(dry_run)
+
+        self.paths = ensure_runtime_dirs(root_dir)
+        self.env = env if env is not None else build_isolated_env(root_dir)
+        self.runner_fn = runner_fn
+        self.sleep_fn = sleep_fn
+        self.jitter_fn = jitter_fn
+        self.log_fn = log_fn
+        self.status_file = self.paths["watch_status"]
+
+        self.status: dict[str, Any] = {
+            "version": PILOT_VERSION,
+            "session": self.session_name,
+            "requested_gpu": self.gpu,
+            "fallback_gpu": self.fallback,
+            "high_mem": self.high_mem,
+            "interval_sec": self.interval_sec,
+            "interval_clamped": self.interval_clamped,
+            "max_attempts": self.max_attempts,
+            "auto_stop": self.auto_stop,
+            "exec_script": self.exec_script,
+            "state": "initializing",
+            "attempt": 0,
+            "consecutive_capacity_errors": 0,
+            "assigned_gpu": None,
+            "nvidia_smi": None,
+            "last_error_kind": None,
+            "last_message": None,
+            "started_at": now_iso(),
+            "updated_at": now_iso(),
+            "events": [],
+        }
+
+    def _emit(self, message: str) -> None:
+        self.log_fn(redact_secrets(message))
+
+    def _update_status(self, state: str, message: str, **extra: Any) -> None:
+        safe_msg = redact_secrets(message)
+        self.status["state"] = state
+        self.status["last_message"] = safe_msg
+        self.status["updated_at"] = now_iso()
+        for k, v in extra.items():
+            self.status[k] = redact_obj(v)
+        self.status["events"].append(
+            {
+                "at": self.status["updated_at"],
+                "state": state,
+                "attempt": self.status["attempt"],
+                "message": safe_msg,
+            }
+        )
+        # Keep status history compact.
+        if len(self.status["events"]) > 100:
+            self.status["events"] = self.status["events"][-100:]
+        write_json_atomic(self.status_file, self.status)
+
+    def _colab_cmd(self, *args: str) -> list[str]:
+        return [str(self.paths["colab_exe"]), *args]
+
+    def _stop_session(self, reason: str) -> CmdResult:
+        self._emit(f"[colab-pilot] 正在立即释放实例 '{self.session_name}'（原因：{reason}）...")
+        res = self.runner_fn(
+            self._colab_cmd("stop", "-s", self.session_name),
+            env=self.env,
+            timeout=60.0,
+        )
+        if res.returncode == 0:
+            self._emit(f"[colab-pilot] 实例 '{self.session_name}' 已成功释放止损。")
+        else:
+            self._emit(
+                f"[colab-pilot] 警告：释放实例返回退出码 {res.returncode}："
+                f"{redact_secrets((res.stderr or res.stdout).strip())}"
+            )
+        return res
+
+    def _verify_physical_gpu(self, expected_gpu: str) -> tuple[bool, dict[str, Any]]:
+        self._update_status(
+            "verifying_gpu",
+            f"已申请到会话 {self.session_name}，正在通过 nvidia-smi 核验物理显卡型号（期望 {expected_gpu}）...",
+        )
+        res = self.runner_fn(
+            self._colab_cmd("exec", "-s", self.session_name, "--timeout", "45"),
+            env=self.env,
+            input_text=NVIDIA_SMI_PROBE_CODE,
+            timeout=90.0,
+        )
+        if res.returncode != 0:
+            detail = redact_secrets((res.stderr or res.stdout).strip())
+            return False, {
+                "raw": detail,
+                "gpu_name": "PROBE_FAILED",
+                "memory_mib": None,
+                "detected_family": "UNKNOWN",
+            }
+        parsed = parse_nvidia_smi_output(res.stdout)
+        matched = gpu_matches_expected(parsed["detected_family"], expected_gpu)
+        return matched, parsed
+
+    def _run_exec_and_collect(self) -> int:
+        assert self.exec_script is not None
+        script_path = Path(self.exec_script).resolve()
+        if not script_path.exists():
+            self._emit(f"[colab-pilot] 错误：脚本不存在：{script_path}")
+            self._update_status("exec_failed", f"脚本不存在：{script_path}")
+            return EXIT_ERROR
+
+        exec_log_path = self.paths["logs"] / f"{self.session_name}_exec.log"
+        self._update_status(
+            "executing",
+            f"开始在远端 {self.status['assigned_gpu']} 执行脚本 {script_path.name}...",
+            exec_log=str(exec_log_path),
+        )
+        self._emit(
+            f"[colab-pilot] 开始执行脚本 {script_path.name}（日志写入 {exec_log_path.name}，可在监控面板查看）..."
+        )
+        cmd = self._colab_cmd(
+            "exec",
+            "-s",
+            self.session_name,
+            "-f",
+            str(script_path),
+            "--timeout",
+            str(self.exec_timeout),
+        )
+        res = self.runner_fn(cmd, env=self.env, timeout=None)
+        combined = ""
+        if res.stdout:
+            combined += res.stdout
+        if res.stderr:
+            combined += ("\n" if combined and not combined.endswith("\n") else "") + res.stderr
+        safe_log = redact_secrets(combined)
+        exec_log_path.write_text(safe_log, encoding="utf-8")
+        if safe_log.strip():
+            self._emit(safe_log.rstrip())
+
+        for item in self.downloads:
+            if ":" not in item:
+                self._emit(f"[colab-pilot] 跳过格式错误的 --download 参数（需 REMOTE:LOCAL）：{item}")
+                continue
+            remote_path, local_path = item.split(":", 1)
+            local_resolved = Path(local_path).resolve()
+            if is_c_drive_path(local_resolved):
+                self._emit(f"[colab-pilot] 零 C 盘红线拦截：拒绝下载产物到 C 盘路径 {local_resolved}")
+                continue
+            local_resolved.parent.mkdir(parents=True, exist_ok=True)
+            self._emit(f"[colab-pilot] 正在取回远端产物 {remote_path} -> {local_resolved} ...")
+            dl = self.runner_fn(
+                self._colab_cmd("download", "-s", self.session_name, remote_path, str(local_resolved)),
+                env=self.env,
+                timeout=300.0,
+            )
+            if dl.returncode != 0:
+                self._emit(
+                    f"[colab-pilot] 警告：取回 {remote_path} 失败："
+                    f"{redact_secrets((dl.stderr or dl.stdout).strip())}"
+                )
+
+        if res.returncode == 0:
+            self._update_status("exec_succeeded", f"脚本 {script_path.name} 执行成功。")
+        else:
+            self._update_status(
+                "exec_failed",
+                f"脚本 {script_path.name} 返回非零退出码 {res.returncode}。",
+                exec_returncode=res.returncode,
+            )
+        return res.returncode
+
+    def run(self) -> int:
+        if self.interval_clamped:
+            self._emit(
+                f"[防封号保护] 你传入的轮询间隔 {self.requested_interval_sec} 秒低于安全红线，"
+                f"已自动抬升至 {MIN_WATCH_INTERVAL_SEC} 秒（并附带 {JITTER_MIN_SEC}~{JITTER_MAX_SEC} 秒随机抖动）！"
+            )
+
+        if self.dry_run:
+            self._update_status(
+                "dry_run_ok",
+                f"干跑自检通过：目标 {self.gpu}（备选 {self.fallback or '无'}），"
+                f"生效间隔 {self.interval_sec}s + {JITTER_MIN_SEC}~{JITTER_MAX_SEC}s 抖动，"
+                f"退避阶梯 {CAPACITY_BACKOFF_LADDER}s。",
+            )
+            self._emit(
+                f"[colab-pilot] Dry-run 自检完成：目标 GPU={self.gpu}，备选={self.fallback or '无'}，"
+                f"安全间隔={self.interval_sec}s（+{JITTER_MIN_SEC}~{JITTER_MAX_SEC}s 抖动），"
+                f"容量不足退避={list(CAPACITY_BACKOFF_LADDER)}s。"
+            )
+            return EXIT_OK
+
+        self._update_status(
+            "watching",
+            f"开始温和蹲卡：主目标 {self.gpu}，备选 {self.fallback or '无'}，间隔 {self.interval_sec}s，最多 {self.max_attempts} 次。",
+        )
+        self._emit(
+            f"[colab-pilot] 启动防封号温和蹲卡：主目标={self.gpu}，备选={self.fallback or '无'}，"
+            f"会话名={self.session_name}，基准间隔={self.interval_sec}s，最大尝试={self.max_attempts}。"
+        )
+
+        consecutive_capacity = 0
+        primary_capacity_misses = 0
+
+        for attempt in range(1, self.max_attempts + 1):
+            use_fallback = bool(self.fallback and primary_capacity_misses >= self.fallback_after)
+            target_gpu = self.fallback if use_fallback and self.fallback else self.gpu
+
+            self.status["attempt"] = attempt
+            self._update_status(
+                "requesting",
+                f"第 {attempt}/{self.max_attempts} 次尝试申请 {target_gpu}...",
+                current_target_gpu=target_gpu,
+            )
+            self._emit(f"[colab-pilot] 第 {attempt}/{self.max_attempts} 次申请 {target_gpu}...")
+
+            cmd = self._colab_cmd("new", "-s", self.session_name, "--gpu", target_gpu)
+            if self.high_mem:
+                cmd.append("--high-mem")
+
+            res = self.runner_fn(cmd, env=self.env, timeout=180.0)
+            if res.returncode == 0:
+                matched, smi_info = self._verify_physical_gpu(target_gpu)
+                if not matched:
+                    detected = smi_info.get("detected_family", "UNKNOWN")
+                    raw_gpu = smi_info.get("gpu_name", "UNKNOWN")
+                    self._emit(
+                        f"[防降级秒退] 要求 {target_gpu}，但远端物理卡实际为 '{raw_gpu}' ({detected})！"
+                        " 立即退卡止损，防止白烧算力点。"
+                    )
+                    self._stop_session(f"gpu_downgrade_detected:{detected}!=expected:{target_gpu}")
+                    consecutive_capacity += 1
+                    if target_gpu == self.gpu:
+                        primary_capacity_misses += 1
+                    self._update_status(
+                        "downgrade_rejected",
+                        f"检测到降级卡 {raw_gpu}（要求 {target_gpu}），已自动秒退。",
+                        nvidia_smi=smi_info,
+                        consecutive_capacity_errors=consecutive_capacity,
+                    )
+                else:
+                    self._emit(
+                        f"[colab-pilot] 成功拿到真卡！物理校验通过：{smi_info.get('raw') or target_gpu}"
+                    )
+                    self._update_status(
+                        "gpu_acquired",
+                        f"成功分配并核验物理显卡：{smi_info.get('raw') or target_gpu}",
+                        assigned_gpu=smi_info.get("detected_family", target_gpu),
+                        nvidia_smi=smi_info,
+                        consecutive_capacity_errors=0,
+                    )
+                    exit_code = EXIT_OK
+                    try:
+                        if self.exec_script:
+                            exit_code = self._run_exec_and_collect()
+                    finally:
+                        if self.auto_stop:
+                            self._update_status("stopping", "任务结束，触发 --auto-stop 自动退卡守卫...")
+                            self._stop_session("auto_stop_after_completion")
+                    final_state = "completed" if exit_code == 0 else "completed_with_error"
+                    self._update_status(
+                        final_state,
+                        f"蹲卡流程结束（退出码 {exit_code}，auto_stop={self.auto_stop}）。",
+                    )
+                    return exit_code
+            else:
+                kind = classify_assign_error(res.stderr, res.stdout)
+                snippet = redact_secrets((res.stderr or res.stdout).strip())[:300]
+                if kind == "risk_control":
+                    self._emit(
+                        f"[紧急风控熔断] 检测到权限拒绝/风控告警（{snippet}）！\n"
+                        "为保护你的 Colab 主账号安全，已立即终止所有重试。请暂停一段时间并在主号端确认账号状态。"
+                    )
+                    self._update_status(
+                        "risk_control_aborted",
+                        f"触发风控熔断立即停机：{snippet}",
+                        last_error_kind="risk_control",
+                    )
+                    return EXIT_RISK_ABORT
+
+                if kind == "auth":
+                    self._emit(
+                        f"[鉴权失效] OAuth 登录态无效或已过期（{snippet}）。"
+                        "请先运行 `colab-pilot.cmd login` 重新跨设备授权。"
+                    )
+                    self._update_status(
+                        "auth_error",
+                        f"登录态失效：{snippet}",
+                        last_error_kind="auth",
+                    )
+                    return EXIT_ERROR
+
+                if kind == "entitlement":
+                    self._emit(
+                        f"[账号权限不足] 后端拒绝了 {target_gpu}（{snippet}）。"
+                        "当前账号可能未开通该卡型权限。"
+                    )
+                    if self.fallback and target_gpu != self.fallback:
+                        primary_capacity_misses = self.fallback_after
+                        consecutive_capacity += 1
+                        self._update_status(
+                            "entitlement_fallback",
+                            f"{target_gpu} 权限受限，下一轮将切换备选卡型 {self.fallback}。",
+                            last_error_kind="entitlement",
+                        )
+                    else:
+                        self._update_status(
+                            "entitlement_aborted",
+                            f"无该卡型权限：{snippet}",
+                            last_error_kind="entitlement",
+                        )
+                        return EXIT_ERROR
+                else:
+                    consecutive_capacity += 1
+                    if target_gpu == self.gpu:
+                        primary_capacity_misses += 1
+                    self._emit(
+                        f"[colab-pilot] {target_gpu} 暂不可用（类别={kind}，连续缺卡={consecutive_capacity}）：{snippet}"
+                    )
+                    self._update_status(
+                        "capacity_unavailable",
+                        f"{target_gpu} 暂不可用（{kind}）：{snippet}",
+                        last_error_kind=kind,
+                        consecutive_capacity_errors=consecutive_capacity,
+                    )
+
+            if attempt >= self.max_attempts:
+                break
+
+            wait_base, jitter, total_wait = compute_backoff_seconds(
+                self.interval_sec,
+                consecutive_capacity,
+                jitter_fn=self.jitter_fn,
+            )
+            self._update_status(
+                "waiting_backoff",
+                f"温和退避等待 {total_wait}s（基准 {wait_base}s + 抖动 {jitter}s），随后进入第 {attempt + 1} 次尝试。",
+                next_wait_sec=total_wait,
+                consecutive_capacity_errors=consecutive_capacity,
+            )
+            self._emit(
+                f"[colab-pilot] 防封号退避等待 {total_wait} 秒（基准 {wait_base}s + 随机抖动 {jitter}s）..."
+            )
+            self.sleep_fn(total_wait)
+
+        self._update_status(
+            "max_attempts_reached",
+            f"已达到最大尝试次数 {self.max_attempts}，未分配到目标显卡，安全退出。",
+        )
+        self._emit(f"[colab-pilot] 已达最大尝试次数 {self.max_attempts}，安全停止蹲卡。")
+        return EXIT_MAX_ATTEMPTS
+
+
+# ---------------------------------------------------------------------------
+# Subcommand handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+
+    env_checks: dict[str, dict[str, Any]] = {}
+    all_non_c = True
+    for var_name in ISOLATED_DIR_MAP:
+        val = env.get(var_name, "")
+        on_c = is_c_drive_path(val) or not bool(val)
+        if on_c:
+            all_non_c = False
+        env_checks[var_name] = {"path": val, "isolated_non_c": not on_c}
+
+    # Verify keyring isolation
+    keyring_ok = False
+    keyring_detail = ""
+    try:
+        kr = IsolatedFileKeyring(auth_dir=paths["auth"])
+        store_path = kr.store_path
+        keyring_ok = not is_c_drive_path(store_path) and str(paths["runtime"]) in str(store_path)
+        keyring_detail = str(store_path)
+    except Exception as exc:
+        keyring_detail = str(exc)
+
+    # Check proxy connectivity
+    proxy_up = check_tcp_port(DEFAULT_PROXY_HOST, DEFAULT_PROXY_PORT)
+
+    # Check google-colab-cli
+    colab_exists = paths["colab_exe"].exists()
+    colab_version = None
+    oauth_bundled = False
+    if colab_exists:
+        ver_res = default_subprocess_runner([str(paths["colab_exe"]), "version"], env=env, timeout=20.0)
+        if ver_res.returncode == 0:
+            colab_version = ver_res.stdout.strip()
+        bundle_res = default_subprocess_runner(
+            [
+                str(paths["venv_python"]),
+                "-c",
+                "import importlib.resources as r; print(r.files('colab_cli').joinpath('oauth_config.json').is_file())",
+            ],
+            env=env,
+            timeout=15.0,
+        )
+        oauth_bundled = bundle_res.returncode == 0 and bundle_res.stdout.strip().lower() == "true"
+
+    # Check colab-monitor
+    monitor_exists = paths["monitor_exe"].exists()
+    monitor_version = None
+    if monitor_exists:
+        m_res = default_subprocess_runner(
+            [str(paths["monitor_exe"]), "status", "--version"], env=env, timeout=20.0
+        )
+        if m_res.returncode == 0:
+            monitor_version = (m_res.stdout or m_res.stderr).strip()
+
+    # Check OAuth token state (strictly masked!)
+    auth_info = inspect_auth_state(paths["auth"])
+
+    report = {
+        "pilot_version": PILOT_VERSION,
+        "runtime_root": str(paths["runtime"]),
+        "zero_c_drive_isolated": all_non_c and keyring_ok,
+        "env_isolation": env_checks,
+        "keyring": {
+            "backend": env.get("PYTHON_KEYRING_BACKEND"),
+            "store_path": keyring_detail,
+            "isolated_ok": keyring_ok,
+        },
+        "proxy": {
+            "address": f"{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}",
+            "reachable": proxy_up,
+            "active_https_proxy": env.get("HTTPS_PROXY"),
+        },
+        "google_colab_cli": {
+            "executable": str(paths["colab_exe"]),
+            "ready": colab_exists and bool(colab_version),
+            "version": colab_version,
+            "oauth_config_bundled": oauth_bundled,
+        },
+        "colab_monitor": {
+            "executable": str(paths["monitor_exe"]),
+            "ready": monitor_exists and bool(monitor_version),
+            "version": monitor_version,
+        },
+        "auth": auth_info,
+    }
+
+    healthy = (
+        report["zero_c_drive_isolated"]
+        and report["google_colab_cli"]["ready"]
+        and report["colab_monitor"]["ready"]
+    )
+
+    if args.json:
+        print(json.dumps(redact_obj(report), indent=2, ensure_ascii=False))
+        return EXIT_OK if healthy else EXIT_ERROR
+
+    print("=" * 66)
+    print(f"  Colab Local Pilot v{PILOT_VERSION} — 环境与零 C 盘隔离体检 (doctor)")
+    print("=" * 66)
+    print(f"  [1] 隔离运行目录 : {paths['runtime']}")
+    print(f"  [2] 零 C 盘隔离  : {'PASS (全部 17 项环境变量均指向非系统盘)' if all_non_c else 'FAIL'}")
+    print(f"  [3] 凭证仓库隔离 : {'PASS' if keyring_ok else 'FAIL'} -> {keyring_detail}")
+    print(
+        f"  [4] 本机代理检查 : {DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT} -> "
+        f"{'在线 (已自动接入)' if proxy_up else '未检测到监听（如需直连或自定义代理请设 HTTPS_PROXY）'}"
+    )
+    print(
+        f"  [5] 官方 Colab CLI: {'PASS' if report['google_colab_cli']['ready'] else 'FAIL'} "
+        f"({colab_version or '未安装'} | 内置 OAuth 客户端={oauth_bundled})"
+    )
+    print(
+        f"  [6] 监控面板组件 : {'PASS' if report['colab_monitor']['ready'] else 'FAIL'} "
+        f"({monitor_version or '未安装'})"
+    )
+    if auth_info["bound"]:
+        status_str = "已绑定（令牌已脱敏保护）"
+        if auth_info.get("has_refresh_token"):
+            status_str += " · 支持自动续期"
+        if auth_info.get("expired") is True:
+            status_str += " · 访问令牌待自动刷新"
+    else:
+        status_str = "尚未绑定主号（请运行 colab-pilot.cmd login 跨设备扫码/粘贴授权码）"
+    print(f"  [7] 主号授权状态 : {status_str}")
+    print("=" * 66)
+    return EXIT_OK if healthy else EXIT_ERROR
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+
+    if args.logout:
+        res = default_subprocess_runner([str(paths["colab_exe"]), "logout"], env=env, timeout=30.0)
+        print(redact_secrets((res.stdout or "") + (res.stderr or "")).strip())
+        return res.returncode
+
+    if args.whoami:
+        res = default_subprocess_runner([str(paths["colab_exe"]), "whoami"], env=env, timeout=30.0)
+        print(redact_secrets((res.stdout or "") + (res.stderr or "")).strip())
+        return res.returncode
+
+    print("=" * 66)
+    print("  Colab Local Pilot — 跨设备免串号主号授权 (OAuth2 Remote Flow)")
+    print("=" * 66)
+    print("  [安全提示] 本流程绝对不会自动弹出你当前电脑的默认浏览器！")
+    print("  [操作步骤]")
+    print("    1. 复制下面即将打印出的 https://accounts.google.com/... 授权链接")
+    print("    2. 在你的【主号手机浏览器】或【主号电脑浏览器】打开并同意授权")
+    print("    3. 将 Google 页面展示的授权码（Authorization Code）粘贴回此终端并回车")
+    print(f"  [落盘路径] 凭证将 100% 隔离保存至：{resolve_keyring_file(paths['auth'])}")
+    print("=" * 66)
+
+    # Trigger official google-colab-cli remote copy-paste OAuth flow directly
+    # inside the isolated venv with PYTHON_KEYRING_BACKEND=IsolatedFileKeyring.
+    helper_code = (
+        "from colab_cli.auth import AuthProvider, get_credentials\n"
+        "get_credentials(provider=AuthProvider.OAUTH2)\n"
+        "print('[colab-pilot] OAuth2 授权成功，凭证已安全写入隔离目录！')\n"
+    )
+    proc = subprocess.run([str(paths["venv_python"]), "-c", helper_code], env=env)
+    if proc.returncode != 0:
+        print("[colab-pilot] 授权未完成或已取消。", file=sys.stderr)
+        return proc.returncode
+
+    auth_info = inspect_auth_state(paths["auth"])
+    if auth_info["bound"]:
+        print(
+            f"[colab-pilot] 核验通过：凭证已保存在 {auth_info['store_path']} "
+            f"（refresh_token={'有' if auth_info['has_refresh_token'] else '无'}，零 C 盘落盘）。"
+        )
+    return EXIT_OK
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    auth_info = inspect_auth_state(paths["auth"])
+
+    if not auth_info["bound"]:
+        payload = {
+            "bound": False,
+            "message": "尚未绑定主号 OAuth 凭证，请先运行 colab-pilot.cmd login。",
+            "watch_status_file": str(paths["watch_status"]) if paths["watch_status"].exists() else None,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print("[colab-pilot] 当前尚未绑定主号凭证，无法查询云端算力。")
+            print("  -> 请先运行 `colab-pilot.cmd login` 完成一次性跨设备授权。")
+        return EXIT_OK
+
+    if args.json:
+        # Delegate to colab-monitor status --json with isolated paths for clean structured schema.
+        cmd = [
+            str(paths["monitor_exe"]),
+            "status",
+            "--json",
+            "--config",
+            str(paths["colab_sessions"]),
+            "--history-dir",
+            str(paths["colab_history"]),
+            "--log-dir",
+            str(paths["logs"]),
+            "--usage-log",
+            str(paths["monitor_usage_log"]),
+        ]
+        res = default_subprocess_runner(cmd, env=env, timeout=45.0)
+        output = redact_secrets(res.stdout)
+        if output.strip():
+            print(output.strip())
+        else:
+            print(redact_secrets(res.stderr).strip(), file=sys.stderr)
+        return res.returncode
+
+    print("=== [1] 云端活跃会话与显卡 (colab sessions) ===")
+    s_res = default_subprocess_runner([str(paths["colab_exe"]), "sessions"], env=env, timeout=30.0)
+    print(redact_secrets((s_res.stdout or s_res.stderr).strip()))
+
+    print("\n=== [2] 本地跟踪状态 (colab status) ===")
+    st_cmd = [str(paths["colab_exe"]), "status"]
+    if args.session:
+        st_cmd += ["-s", args.session]
+    st_res = default_subprocess_runner(st_cmd, env=env, timeout=30.0)
+    print(redact_secrets((st_res.stdout or st_res.stderr).strip()))
+
+    print("\n=== [3] 算力点余额与消耗速率 (colab usage) ===")
+    u_res = default_subprocess_runner([str(paths["colab_exe"]), "usage"], env=env, timeout=30.0)
+    print(redact_secrets((u_res.stdout or u_res.stderr).strip()))
+
+    if paths["watch_status"].exists():
+        try:
+            ws = json.loads(paths["watch_status"].read_text(encoding="utf-8"))
+            print("\n=== [4] 最近蹲卡状态 (watch_status.json) ===")
+            print(
+                f"  状态={ws.get('state')} | 目标={ws.get('requested_gpu')} | "
+                f"已分配={ws.get('assigned_gpu') or '-'} | 更新={ws.get('updated_at')}"
+            )
+            if ws.get("last_message"):
+                print(f"  摘要: {redact_secrets(str(ws['last_message']))}")
+        except Exception:
+            pass
+    return EXIT_OK if (s_res.returncode == 0 and u_res.returncode == 0) else EXIT_ERROR
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    runner = WatchRunner(
+        gpu=args.gpu,
+        fallback=args.fallback,
+        fallback_after=args.fallback_after,
+        high_mem=args.high_mem,
+        session_name=args.session,
+        interval_sec=args.interval_sec,
+        max_attempts=args.max_attempts,
+        exec_script=args.exec_script,
+        exec_timeout=args.exec_timeout,
+        downloads=args.download or (),
+        auto_stop=args.auto_stop,
+        dry_run=args.dry_run,
+    )
+    return runner.run()
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    auth_info = inspect_auth_state(paths["auth"])
+
+    no_api = bool(args.no_api)
+    if not no_api and not auth_info["bound"]:
+        print(
+            "[colab-pilot] 提示：检测到尚未绑定主号 Token，已自动以 --no-api 本地只读模式启动监控面板；"
+            "如需实时同步云端算力点与会话，请先运行 `colab-pilot.cmd login`。"
+        )
+        no_api = True
+
+    subcmd = "status" if args.status_only else "serve"
+    cmd = [
+        str(paths["monitor_exe"]),
+        subcmd,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--config",
+        str(paths["colab_sessions"]),
+        "--history-dir",
+        str(paths["colab_history"]),
+        "--log-dir",
+        str(paths["logs"]),
+        "--log-dir",
+        str(paths["colab_runs"]),
+        "--usage-log",
+        str(paths["monitor_usage_log"]),
+    ]
+    if subcmd == "serve":
+        cmd += ["--interval", str(max(60, int(args.interval)))]
+        if args.open_browser:
+            cmd.append("--open")
+    if no_api:
+        cmd.append("--no-api")
+
+    if subcmd == "serve":
+        print(f"[colab-pilot] 正在启动本地显卡与算力监控面板：http://{args.host}:{args.port}/")
+        print(f"[colab-pilot] 数据与日志隔离目录：{paths['runtime']}（按 Ctrl-C 退出）")
+
+    try:
+        proc = subprocess.run(cmd, env=env)
+        return proc.returncode
+    except KeyboardInterrupt:
+        return EXIT_OK
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+
+    if args.all_sessions and args.session:
+        print("[colab-pilot] 错误：--all 与 --session 不能同时传入。", file=sys.stderr)
+        return 2
+
+    cmd = [str(paths["colab_exe"]), "stop"]
+    if args.all_sessions:
+        cmd.append("--all")
+    elif args.session:
+        cmd += ["-s", args.session]
+
+    res = default_subprocess_runner(cmd, env=env, timeout=60.0)
+    out = redact_secrets((res.stdout or "") + (res.stderr or "")).strip()
+    if out:
+        print(out)
+    return res.returncode
+
+
+def cmd_colab_passthrough(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    forward = list(args.colab_args)
+    if forward and forward[0] == "--":
+        forward = forward[1:]
+    proc = subprocess.run([str(paths["colab_exe"]), *forward], env=env)
+    return proc.returncode
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="colab-pilot",
+        description=(
+            "Colab Local Pilot — 零 C 盘隔离的本机直连 Colab 控制台、"
+            "显卡/算力监管面板与防封号温和蹲卡工具"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"colab-pilot {PILOT_VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="检查 _runtime 零 C 盘隔离、代理、官方 CLI、监控面板与登录态")
+    p_doc.add_argument("--json", action="store_true", help="以 JSON 格式输出体检结果")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    # login
+    p_login = sub.add_parser("login", help="跨设备复制授权链接与授权码绑定主号（不弹本机默认浏览器）")
+    p_login.add_argument("--logout", action="store_true", help="注销并清除隔离目录中的本地 OAuth 凭证")
+    p_login.add_argument("--whoami", action="store_true", help="查看当前已绑定凭证对应的账号与权限范围")
+    p_login.set_defaults(func=cmd_login)
+
+    # status
+    p_status = sub.add_parser("status", help="一键查看当前活跃显卡会话、运行时状态与算力点余额")
+    p_status.add_argument("-s", "--session", default=None, help="可选：指定会话名称")
+    p_status.add_argument("--json", action="store_true", help="输出结构化 JSON 状态报告")
+    p_status.set_defaults(func=cmd_status)
+
+    # watch
+    p_watch = sub.add_parser(
+        "watch",
+        help="防封号温和蹲卡 + nvidia-smi 物理显卡核验 + 防降级秒退 + 跑完自动退卡守卫",
+    )
+    p_watch.add_argument(
+        "--gpu",
+        required=True,
+        choices=SUPPORTED_GPUS,
+        type=str.upper,
+        help=f"主目标 GPU 型号（支持：{', '.join(SUPPORTED_GPUS)}）",
+    )
+    p_watch.add_argument(
+        "--fallback",
+        default=None,
+        choices=SUPPORTED_GPUS,
+        type=str.upper,
+        help="可选：主目标连续缺卡后的备选 GPU 型号（例如 --fallback L4）",
+    )
+    p_watch.add_argument(
+        "--fallback-after",
+        type=int,
+        default=3,
+        help="主目标连续缺卡多少次后切换尝试 --fallback（默认 3）",
+    )
+    p_watch.add_argument("--high-mem", action="store_true", help="申请高内存机型（仅部分卡型支持）")
+    p_watch.add_argument("-s", "--session", default=None, help="自定义会话名称（默认自动生成）")
+    p_watch.add_argument(
+        "--interval-sec",
+        type=int,
+        default=DEFAULT_WATCH_INTERVAL_SEC,
+        help=f"基础轮询间隔秒数（硬红线 >= {MIN_WATCH_INTERVAL_SEC}s，默认 {DEFAULT_WATCH_INTERVAL_SEC}s）",
+    )
+    p_watch.add_argument("--max-attempts", type=int, default=30, help="最大尝试次数（默认 30）")
+    p_watch.add_argument("--exec", dest="exec_script", default=None, help="抢到真卡后自动执行的本地 .py/.ipynb 脚本")
+    p_watch.add_argument(
+        "--exec-timeout",
+        type=float,
+        default=86400.0,
+        help="执行脚本时的无输出超时秒数（默认 86400，0 表示无限制）",
+    )
+    p_watch.add_argument(
+        "--download",
+        action="append",
+        default=[],
+        metavar="REMOTE:LOCAL",
+        help="任务结束后自动取回产物（可重复传入，LOCAL 严禁指向 C 盘）",
+    )
+    p_watch.add_argument("--auto-stop", action="store_true", help="脚本执行完毕后无论成功失败自动退卡释放实例")
+    p_watch.add_argument("--dry-run", action="store_true", help="仅校验参数、限速保护并写入状态文件，不连云端")
+    p_watch.set_defaults(func=cmd_watch)
+
+    # monitor
+    p_mon = sub.add_parser("monitor", help="启动本地可视化显卡与算力监管 Web 面板（基于 colab-monitor）")
+    p_mon.add_argument("--port", type=int, default=DEFAULT_MONITOR_PORT, help=f"监听端口（默认 {DEFAULT_MONITOR_PORT}）")
+    p_mon.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_mon.add_argument("--interval", type=int, default=60, help="向 Colab 拉取算力指标的间隔秒数（最小 60）")
+    p_mon.add_argument("--no-api", action="store_true", help="纯离线只读模式（仅读取本地会话与日志）")
+    p_mon.add_argument("--open", dest="open_browser", action="store_true", help="启动后自动打开本机浏览器访问面板")
+    p_mon.add_argument("--status", dest="status_only", action="store_true", help="仅在终端打印一次监控摘要并退出")
+    p_mon.set_defaults(func=cmd_monitor)
+
+    # stop
+    p_stop = sub.add_parser("stop", help="一键退卡止损，释放指定或全部活跃 Colab 实例")
+    p_stop.add_argument("-s", "--session", default=None, help="指定要释放的会话名或 endpoint")
+    p_stop.add_argument("--all", dest="all_sessions", action="store_true", help="释放当前账号下全部活跃会话")
+    p_stop.set_defaults(func=cmd_stop)
+
+    # colab passthrough
+    p_raw = sub.add_parser("colab", help="在零 C 盘隔离环境中透传调用官方 google-colab-cli 任意子命令")
+    p_raw.add_argument("colab_args", nargs=argparse.REMAINDER, help="透传给官方 colab CLI 的参数")
+    p_raw.set_defaults(func=cmd_colab_passthrough)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _configure_utf8_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
