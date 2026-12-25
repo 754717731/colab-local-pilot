@@ -35,11 +35,12 @@ if str(SRC_DIR) not in sys.path:
 
 from colab_pilot_keyring import (  # noqa: E402
     IsolatedFileKeyring,
+    ensure_fresh_credentials,
     inspect_auth_state,
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "0.1.0"
+PILOT_VERSION = "0.2.0"
 
 # Hard anti-ban rate limit & backoff constants
 MIN_WATCH_INTERVAL_SEC = 180
@@ -232,6 +233,8 @@ def runtime_paths(root_dir: Path | None = None) -> dict[str, Path]:
         "colab_history": colab_cfg_dir / "history",
         "monitor_usage_log": monitor_cfg_dir / "usage.jsonl",
         "watch_status": rt / "logs" / "watch_status.json",
+        "monitor_daemon": rt / "logs" / "monitor_daemon.json",
+        "monitor_daemon_log": rt / "logs" / "monitor_daemon.txt",
     }
 
 
@@ -967,16 +970,39 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"({monitor_version or '未安装'})"
     )
     if auth_info["bound"]:
-        status_str = "已绑定（令牌已脱敏保护）"
+        if auth_info.get("has_colab_scope"):
+            status_str = "已绑定 · Colab 核心权限完整（令牌已脱敏保护）"
+        else:
+            status_str = "已绑定但缺少 Colab 核心权限（授权页漏勾「全选」，请运行 colab-pilot login 重新勾选全选）"
         if auth_info.get("has_refresh_token"):
-            status_str += " · 支持自动续期"
+            status_str += " · 支持静默自动续期"
         if auth_info.get("expired") is True:
             status_str += " · 访问令牌待自动刷新"
     else:
-        status_str = "尚未绑定主号（请运行 colab-pilot.cmd login 跨设备扫码/粘贴授权码）"
+        status_str = "尚未绑定主号（请运行 colab-pilot login 跨设备复制链接授权）"
     print(f"  [7] 主号授权状态 : {status_str}")
     print("=" * 66)
     return EXIT_OK if healthy else EXIT_ERROR
+
+
+def _silent_refresh_in_isolated_env(paths: dict[str, Path], env: dict[str, str]) -> tuple[bool, str | None]:
+    """Ensure expired access_token is silently refreshed via refresh_token and persisted."""
+    auth_info = inspect_auth_state(paths["auth"])
+    if not auth_info.get("bound") or not auth_info.get("has_refresh_token"):
+        return False, None
+    saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR")}
+    try:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR"):
+            if k in env:
+                os.environ[k] = env[k]
+        _, refreshed, err = ensure_fresh_credentials(paths["auth"], min_ttl_seconds=120)
+        return refreshed, redact_secrets(err) if err else None
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
 
 
 def cmd_login(args: argparse.Namespace) -> int:
@@ -989,38 +1015,87 @@ def cmd_login(args: argparse.Namespace) -> int:
         return res.returncode
 
     if args.whoami:
+        _silent_refresh_in_isolated_env(paths, env)
         res = default_subprocess_runner([str(paths["colab_exe"]), "whoami"], env=env, timeout=30.0)
         print(redact_secrets((res.stdout or "") + (res.stderr or "")).strip())
         return res.returncode
 
-    print("=" * 66)
+    existing = inspect_auth_state(paths["auth"])
+    need_force_flow = bool(args.force) or (existing["bound"] and not existing["has_colab_scope"])
+
+    print("=" * 68)
     print("  Colab Local Pilot — 跨设备免串号主号授权 (OAuth2 Remote Flow)")
-    print("=" * 66)
+    print("=" * 68)
     print("  [安全提示] 本流程绝对不会自动弹出你当前电脑的默认浏览器！")
+    if existing["bound"] and not existing["has_colab_scope"]:
+        print("  [自动检测] 当前已绑定凭证缺少 Colab 核心权限 (colaboratory)，将强制发起完整重新授权。")
     print("  [操作步骤]")
     print("    1. 复制下面即将打印出的 https://accounts.google.com/... 授权链接")
-    print("    2. 在你的【主号手机浏览器】或【主号电脑浏览器】打开并同意授权")
-    print("    3. 将 Google 页面展示的授权码（Authorization Code）粘贴回此终端并回车")
+    print("    2. 在你的【主号手机浏览器】或【主号电脑浏览器】打开并登录主号")
+    print("    3. ★ 关键必看 ★：在 Google 权限确认页，务必勾选【全选 (Select all)】")
+    print("       （至少勾选 Google Colaboratory 与 Cloud Platform 复选框）再点「继续」！")
+    print("       若漏勾复选框，Google 只发基础邮箱权限，监控面板将报 401 Unauthorized。")
+    print("    4. 将页面展示的授权码（Authorization Code）粘贴回本终端并回车")
     print(f"  [落盘路径] 凭证将 100% 隔离保存至：{resolve_keyring_file(paths['auth'])}")
-    print("=" * 66)
+    print("=" * 68)
 
-    # Trigger official google-colab-cli remote copy-paste OAuth flow directly
-    # inside the isolated venv with PYTHON_KEYRING_BACKEND=IsolatedFileKeyring.
-    helper_code = (
-        "from colab_cli.auth import AuthProvider, get_credentials\n"
-        "get_credentials(provider=AuthProvider.OAUTH2)\n"
-        "print('[colab-pilot] OAuth2 授权成功，凭证已安全写入隔离目录！')\n"
-    )
+    if need_force_flow:
+        helper_code = (
+            "import json, importlib.resources as r\n"
+            "from colab_cli.auth import _run_remote_flow, _save_token_to_keyring\n"
+            "cfg = json.loads(r.files('colab_cli').joinpath('oauth_config.json').read_text(encoding='utf-8'))\n"
+            "creds = _run_remote_flow(cfg)\n"
+            "_save_token_to_keyring(creds.to_json())\n"
+            "print('[colab-pilot] 新 OAuth2 凭证已原子写入隔离目录！')\n"
+        )
+    else:
+        helper_code = (
+            "from colab_cli.auth import AuthProvider, get_credentials\n"
+            "get_credentials(provider=AuthProvider.OAUTH2)\n"
+            "print('[colab-pilot] OAuth2 授权成功，凭证已安全写入隔离目录！')\n"
+        )
+
     proc = subprocess.run([str(paths["venv_python"]), "-c", helper_code], env=env)
     if proc.returncode != 0:
         print("[colab-pilot] 授权未完成或已取消。", file=sys.stderr)
         return proc.returncode
 
     auth_info = inspect_auth_state(paths["auth"])
-    if auth_info["bound"]:
+    if not auth_info["bound"]:
+        print("[colab-pilot] 警告：未检测到已保存的 OAuth 凭证。", file=sys.stderr)
+        return EXIT_ERROR
+
+    if not auth_info["has_colab_scope"]:
+        print("=" * 68, file=sys.stderr)
         print(
-            f"[colab-pilot] 核验通过：凭证已保存在 {auth_info['store_path']} "
-            f"（refresh_token={'有' if auth_info['has_refresh_token'] else '无'}，零 C 盘落盘）。"
+            "[colab-pilot] ⚠️ 权限不完整！本次授权仍缺少 Colab 核心权限 (colaboratory)。",
+            file=sys.stderr,
+        )
+        print(
+            "  原因：在 Google 权限页可能漏勾了【全选 (Select all)】复选框。",
+            file=sys.stderr,
+        )
+        print(
+            "  请再次运行 `colab-pilot login` 并在 Google 权限页勾选【全选】后再点击继续。",
+            file=sys.stderr,
+        )
+        print("=" * 68, file=sys.stderr)
+        return EXIT_ERROR
+
+    print(
+        f"[colab-pilot] 核验通过：凭证已保存在 {auth_info['store_path']} "
+        f"（refresh_token={'有' if auth_info['has_refresh_token'] else '无'}，"
+        f"Colab 核心权限=完整，已获 {auth_info['scopes_count']} 项权限，零 C 盘落盘）。"
+    )
+    print("[colab-pilot] 正在实测连接 Google Colab 算力接口...")
+    u_res = default_subprocess_runner([str(paths["colab_exe"]), "usage"], env=env, timeout=25.0)
+    if u_res.returncode == 0:
+        print(redact_secrets(u_res.stdout).strip())
+        print("[colab-pilot] 联调成功！后续每次开机或令牌过期将自动静默续期，无需重新登录。")
+    else:
+        print(
+            f"[colab-pilot] 提示：算力接口实测返回非零退出码（{redact_secrets((u_res.stderr or u_res.stdout).strip())}），"
+            "请确认代理 127.0.0.1:7897 已连通。"
         )
     return EXIT_OK
 
@@ -1033,20 +1108,23 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not auth_info["bound"]:
         payload = {
             "bound": False,
-            "message": "尚未绑定主号 OAuth 凭证，请先运行 colab-pilot.cmd login。",
+            "message": "尚未绑定主号 OAuth 凭证，请先运行 colab-pilot login。",
             "watch_status_file": str(paths["watch_status"]) if paths["watch_status"].exists() else None,
         }
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print("[colab-pilot] 当前尚未绑定主号凭证，无法查询云端算力。")
-            print("  -> 请先运行 `colab-pilot.cmd login` 完成一次性跨设备授权。")
+            print("  -> 请先运行 `colab-pilot login` 完成一次性跨设备授权（并在 Google 页面勾选「全选」）。")
         return EXIT_OK
 
+    _silent_refresh_in_isolated_env(paths, env)
+
     if args.json:
-        # Delegate to colab-monitor status --json with isolated paths for clean structured schema.
         cmd = [
-            str(paths["monitor_exe"]),
+            str(paths["venv_python"]),
+            "-m",
+            "colab_pilot_monitor",
             "status",
             "--json",
             "--config",
@@ -1055,8 +1133,16 @@ def cmd_status(args: argparse.Namespace) -> int:
             str(paths["colab_history"]),
             "--log-dir",
             str(paths["logs"]),
+            "--log-dir",
+            str(paths["colab_runs"]),
             "--usage-log",
             str(paths["monitor_usage_log"]),
+            "--watch-status",
+            str(paths["watch_status"]),
+            "--auth-dir",
+            str(paths["auth"]),
+            "--runtime-dir",
+            str(paths["runtime"]),
         ]
         res = default_subprocess_runner(cmd, env=env, timeout=45.0)
         output = redact_secrets(res.stdout)
@@ -1065,6 +1151,16 @@ def cmd_status(args: argparse.Namespace) -> int:
         else:
             print(redact_secrets(res.stderr).strip(), file=sys.stderr)
         return res.returncode
+
+    if not auth_info["has_colab_scope"]:
+        print("=" * 68)
+        print("  [诊断结果] 主号已绑定，但缺少 Google Colab 核心权限 (colaboratory)")
+        print("=" * 68)
+        print("  原因：上次授权时在 Google 权限页漏勾了【全选 (Select all)】复选框，")
+        print("       Google 仅颁发了基础邮箱权限，因此访问 Colab 算力接口会返回 401 Unauthorized。")
+        print("  修复：运行 `colab-pilot login`（会自动触发完整重授权），在 Google 权限页勾选【全选】后继续即可。")
+        print("=" * 68)
+        return EXIT_ERROR
 
     print("=== [1] 云端活跃会话与显卡 (colab sessions) ===")
     s_res = default_subprocess_runner([str(paths["colab_exe"]), "sessions"], env=env, timeout=30.0)
@@ -1097,6 +1193,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    if not args.dry_run:
+        _silent_refresh_in_isolated_env(paths, env)
     runner = WatchRunner(
         gpu=args.gpu,
         fallback=args.fallback,
@@ -1110,26 +1210,115 @@ def cmd_watch(args: argparse.Namespace) -> int:
         downloads=args.download or (),
         auto_stop=args.auto_stop,
         dry_run=args.dry_run,
+        env=env,
     )
     return runner.run()
+
+
+def _probe_monitor_http(host: str, port: int, timeout: float = 1.5) -> bool:
+    import urllib.request
+
+    probe = "127.0.0.1" if host in ("0.0.0.0", "::", "localhost") else host
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{probe}:{port}/api/state", timeout=timeout) as resp:
+            return resp.status == 200 and (resp.headers.get("Server") or "").startswith("colab-monitor/")
+    except Exception:
+        return False
+
+
+def _find_listening_pids_on_port(port: int) -> list[int]:
+    """Return PIDs currently listening on ``port`` (Windows netstat helper)."""
+    pids: list[int] = []
+    try:
+        res = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+        )
+        suffix = f":{port}"
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(suffix):
+                try:
+                    pid = int(parts[4])
+                    if pid > 0 and pid not in pids:
+                        pids.append(pid)
+                except ValueError:
+                    pass
+    except Exception:
+        pass
+    return pids
+
+
+def _stop_monitor_daemon(paths: dict[str, Path], host: str, port: int) -> int:
+    daemon_file = paths["monitor_daemon"]
+    killed: list[int] = []
+
+    if daemon_file.exists():
+        try:
+            meta = json.loads(daemon_file.read_text(encoding="utf-8"))
+            pid = int(meta.get("pid", 0))
+            if pid > 0:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10.0,
+                )
+                killed.append(pid)
+        except Exception:
+            pass
+        try:
+            daemon_file.unlink()
+        except OSError:
+            pass
+
+    # If the port is still held by a colab-monitor server (e.g. started manually), stop it too.
+    if _probe_monitor_http(host, port, timeout=1.0):
+        for pid in _find_listening_pids_on_port(port):
+            if pid not in killed:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10.0,
+                )
+                killed.append(pid)
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline and check_tcp_port("127.0.0.1", port, timeout=0.25):
+        time.sleep(0.2)
+
+    if killed:
+        print(f"[colab-pilot] 已停止后台中文监控面板（PID={','.join(str(p) for p in killed)}，端口 {port} 已释放）。")
+    else:
+        print(f"[colab-pilot] 端口 {port} 当前没有运行中的中文监控面板。")
+    return EXIT_OK
 
 
 def cmd_monitor(args: argparse.Namespace) -> int:
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
-    auth_info = inspect_auth_state(paths["auth"])
 
+    if args.stop_daemon:
+        return _stop_monitor_daemon(paths, args.host, args.port)
+
+    auth_info = inspect_auth_state(paths["auth"])
     no_api = bool(args.no_api)
     if not no_api and not auth_info["bound"]:
         print(
-            "[colab-pilot] 提示：检测到尚未绑定主号 Token，已自动以 --no-api 本地只读模式启动监控面板；"
-            "如需实时同步云端算力点与会话，请先运行 `colab-pilot.cmd login`。"
+            "[colab-pilot] 提示：检测到尚未绑定主号 Token，已自动以 --no-api 本地只读模式启动中文监控面板；"
+            "如需实时同步云端算力点与会话，请先运行 `colab-pilot login`。"
         )
         no_api = True
 
     subcmd = "status" if args.status_only else "serve"
     cmd = [
-        str(paths["monitor_exe"]),
+        str(paths["venv_python"]),
+        "-m",
+        "colab_pilot_monitor",
         subcmd,
         "--host",
         args.host,
@@ -1145,16 +1334,90 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         str(paths["colab_runs"]),
         "--usage-log",
         str(paths["monitor_usage_log"]),
+        "--watch-status",
+        str(paths["watch_status"]),
+        "--auth-dir",
+        str(paths["auth"]),
+        "--runtime-dir",
+        str(paths["runtime"]),
     ]
     if subcmd == "serve":
         cmd += ["--interval", str(max(60, int(args.interval)))]
-        if args.open_browser:
-            cmd.append("--open")
     if no_api:
         cmd.append("--no-api")
 
+    url = f"http://{args.host}:{args.port}/"
+
+    if args.daemon and subcmd == "serve":
+        if _probe_monitor_http(args.host, args.port, timeout=1.2):
+            print(f"[colab-pilot] 全中文监控面板已在后台运行：{url}")
+            if args.open_browser:
+                import webbrowser
+
+                webbrowser.open(url)
+            return EXIT_OK
+
+        log_file = paths["monitor_daemon_log"]
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        with open(log_file, "ab") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(paths["root"]),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+
+        deadline = time.time() + 18.0
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if _probe_monitor_http(args.host, args.port, timeout=1.0):
+                ready = True
+                break
+            time.sleep(0.35)
+
+        if not ready:
+            print(f"[colab-pilot] 警告：后台监控服务启动失败，请查看日志 {log_file}", file=sys.stderr)
+            return EXIT_ERROR
+
+        write_json_atomic(
+            paths["monitor_daemon"],
+            {
+                "pid": proc.pid,
+                "host": args.host,
+                "port": args.port,
+                "url": url,
+                "no_api": no_api,
+                "started_at": now_iso(),
+                "log_file": str(log_file),
+            },
+        )
+        print(f"[colab-pilot] 全中文监控面板已在后台常驻启动：{url}（PID={proc.pid}）")
+        print(f"[colab-pilot] 历史曲线持久化目录：{paths['monitor_usage_log']}")
+        print(f"[colab-pilot] 如需停止后台面板，请运行：colab-pilot monitor --stop --port {args.port}")
+        if args.open_browser:
+            import webbrowser
+
+            webbrowser.open(url)
+        return EXIT_OK
+
+    if subcmd == "serve" and args.open_browser:
+        cmd.append("--open")
+
     if subcmd == "serve":
-        print(f"[colab-pilot] 正在启动本地显卡与算力监控面板：http://{args.host}:{args.port}/")
+        print(f"[colab-pilot] 正在启动本地全中文显卡与算力监控面板：{url}")
         print(f"[colab-pilot] 数据与日志隔离目录：{paths['runtime']}（按 Ctrl-C 退出）")
 
     try:
@@ -1167,6 +1430,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
 def cmd_stop(args: argparse.Namespace) -> int:
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
+    _silent_refresh_in_isolated_env(paths, env)
 
     if args.all_sessions and args.session:
         print("[colab-pilot] 错误：--all 与 --session 不能同时传入。", file=sys.stderr)
@@ -1188,6 +1452,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
 def cmd_colab_passthrough(args: argparse.Namespace) -> int:
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
+    _silent_refresh_in_isolated_env(paths, env)
     forward = list(args.colab_args)
     if forward and forward[0] == "--":
         forward = forward[1:]
@@ -1220,6 +1485,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_login = sub.add_parser("login", help="跨设备复制授权链接与授权码绑定主号（不弹本机默认浏览器）")
     p_login.add_argument("--logout", action="store_true", help="注销并清除隔离目录中的本地 OAuth 凭证")
     p_login.add_argument("--whoami", action="store_true", help="查看当前已绑定凭证对应的账号与权限范围")
+    p_login.add_argument("--force", action="store_true", help="强制重新发起 OAuth2 授权（补全遗漏权限或切换主号）")
     p_login.set_defaults(func=cmd_login)
 
     # status
@@ -1281,13 +1547,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.set_defaults(func=cmd_watch)
 
     # monitor
-    p_mon = sub.add_parser("monitor", help="启动本地可视化显卡与算力监管 Web 面板（基于 colab-monitor）")
+    p_mon = sub.add_parser("monitor", help="启动本地全中文可视化显卡与算力监管 Web 面板")
     p_mon.add_argument("--port", type=int, default=DEFAULT_MONITOR_PORT, help=f"监听端口（默认 {DEFAULT_MONITOR_PORT}）")
     p_mon.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     p_mon.add_argument("--interval", type=int, default=60, help="向 Colab 拉取算力指标的间隔秒数（最小 60）")
     p_mon.add_argument("--no-api", action="store_true", help="纯离线只读模式（仅读取本地会话与日志）")
     p_mon.add_argument("--open", dest="open_browser", action="store_true", help="启动后自动打开本机浏览器访问面板")
-    p_mon.add_argument("--status", dest="status_only", action="store_true", help="仅在终端打印一次监控摘要并退出")
+    p_mon.add_argument("--status", dest="status_only", action="store_true", help="仅在终端打印一次中文监控摘要并退出")
+    p_mon.add_argument("--daemon", action="store_true", help="在后台常驻启动中文监控面板并立即返回终端")
+    p_mon.add_argument("--stop", dest="stop_daemon", action="store_true", help="停止在指定端口运行的后台中文监控面板")
     p_mon.set_defaults(func=cmd_monitor)
 
     # stop

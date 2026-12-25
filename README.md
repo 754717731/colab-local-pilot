@@ -21,22 +21,24 @@ colab-pilot.cmd doctor
 
 ---
 
-## 二、首次绑定 Colab 主号（仅需操作一次，不碰本机浏览器）
+## 二、首次绑定 Colab 主号（仅需操作一次，关机重启永久免重登）
 
 ```bat
-colab-pilot.cmd login
+colab-pilot login
 ```
 
-按终端提示完成 3 步：
+按终端提示完成 4 步：
 1. 终端会打印出一条 `https://accounts.google.com/...` 官方授权链接（**不会自动弹出本机浏览器**）。
-2. 把这条链接发到你的**主号手机浏览器**或**主号电脑浏览器**里打开，用 Colab 主 Google 账号登录并同意授权。
-3. 页面会显示一串授权码（Authorization Code），复制粘回本机终端按回车即可。
+2. 把这条链接发到你的**主号手机浏览器**或**主号电脑浏览器**里打开，用 Colab 主 Google 账号登录。
+3. **★ 关键必看 ★**：在 Google 权限确认页面，**务必勾选【全选 (Select all)】**（确保 `Google Colaboratory` 与 `Cloud Platform` 复选框都被勾选），再点击「继续」；若漏勾复选框，Google 仅发基础邮箱权限，访问算力接口会报 `401 Unauthorized`。
+4. 页面会显示一串授权码（Authorization Code），复制粘回本机终端按回车即可。
 
-绑定完成后，凭证会通过自定义隔离后端 `IsolatedFileKeyring` 安全保存在 `_runtime\auth\oauth_keyring.json`（不写入 Windows 凭证管理器，也不落盘 `C:\`），支持自动续期。如需检查绑定账号或退出登录：
+绑定完成后，凭证会通过自定义隔离后端 `IsolatedFileKeyring` 安全保存在 `_runtime\auth\oauth_keyring.json`（不写入 Windows 凭证管理器，也不落盘 `C:\`）。当 1 小时后 `access_token` 过期或重启电脑再次打开时，程序会自动使用 `refresh_token` 走本机代理（`127.0.0.1:7897`）静默刷新并原子回写凭证，**一次绑定、永久免重登**。如需检查绑定账号、强制补全权限或退出登录：
 
 ```bat
-colab-pilot.cmd login --whoami
-colab-pilot.cmd login --logout
+colab-pilot login --whoami
+colab-pilot login --force
+colab-pilot login --logout
 ```
 
 ---
@@ -82,16 +84,30 @@ colab-pilot.cmd watch --gpu A100 --interval-sec 30 --dry-run
 > - 申请成功后第一时间通过 `nvidia-smi` 校验物理卡型，若被降级为非目标卡（如要 `A100` 却给 `T4`），立即调用 `colab stop` 秒退止损；
 > - 全程实时状态脱敏写入 `_runtime\logs\watch_status.json`。
 
-### 3. 一键启动本地显卡与算力可视化监控面板
+### 3. 一键启动全中文显卡与算力可视化监控面板（支持双击秒开 & 后台常驻）
+
+- **最省心方式**：直接双击项目根目录的 **`启动中文监控面板.cmd`**，会自动在后台启动全中文监控服务并打开浏览器 `http://127.0.0.1:8765/`；
+- **命令行方式**（已加入 Windows 用户级 `PATH`，任意终端随时调用）：
 
 ```bat
-colab-pilot.cmd monitor --port 8765
+:: 后台常驻启动（推荐，关掉终端窗口不影响面板运行）
+colab-pilot monitor --daemon --port 8765
+
+:: 后台常驻启动并自动打开浏览器
+colab-pilot monitor --daemon --open --port 8765
+
+:: 停止后台运行的中文监控面板
+colab-pilot monitor --stop --port 8765
+
+:: 仅在终端打印一次中文算力摘要并退出
+colab-pilot monitor --status
 ```
 
-启动后在浏览器访问 `http://127.0.0.1:8765/` 即可查看算力余额曲线、活跃机器列表、单机估算耗点速率以及实时训练日志曲线（`--exec` 产生的日志会自动落入 `_runtime\logs\` 被面板自动发现）。
-
-- 尚未绑定主号时，面板会自动以 `--no-api` 本地只读模式启动，零报错可用；
-- 若只想在终端快速打印一眼摘要，可加 `--status`：`colab-pilot.cmd monitor --status`。
+面板特性：
+- **100% 全中文界面 + 大白话指标注解**：清晰展示剩余算力点（点卡余额，越高越充足）、每小时耗点速度（越低越省钱）、预计可用时长、在线显卡列表（A100/L4/T4）、本机防封号蹲卡状态以及训练任务 Loss 曲线；
+- **静默续期与凭证热加载**：`access_token` 过期自动使用 `refresh_token` 静默续期并原子写回；若中途运行 `colab-pilot login` 更新授权，面板 10 秒内自动热加载，无需重启；
+- **30 天历史曲线持久化**：采样数据自动持久保存在 `_runtime\home\.config\colab-monitor\usage.jsonl`，关机重启后历史曲线不丢失；
+- **隐私脱敏**：邮箱默认打码展示（如 `yu***@gmail.com`），绝不展示任何 Token。
 
 ### 4. 一键紧急退卡止损
 
@@ -117,14 +133,17 @@ colab-pilot.cmd colab -- download /content/result.json D:\outputs\result.json
 
 ```text
 colab_pilot/
-├── colab-pilot.cmd              # Windows 统一入口（自动锁定全部隔离环境变量）
+├── colab-pilot.cmd              # Windows 统一入口（已加入用户 PATH，自动锁定零 C 盘隔离环境变量）
+├── 启动中文监控面板.cmd           # 双击一键后台启动全中文算力监控大屏并打开浏览器
 ├── scripts/
 │   └── bootstrap_runtime.ps1    # 一键初始化 _runtime 隔离 Python 3.12 与上游组件
 ├── src/
 │   ├── colab_pilot.py           # 主控 CLI（doctor / login / status / watch / monitor / stop / colab）
-│   └── colab_pilot_keyring.py   # 零 C 盘文件型 Keyring 后端（锁定 _runtime/auth/oauth_keyring.json）
+│   ├── colab_pilot_keyring.py   # 零 C 盘文件型 Keyring 后端与 refresh_token 静默续期原子持久化
+│   ├── colab_pilot_monitor.py   # 全中文监控服务封装（支持凭证热加载、自动续期与蹲卡状态聚合）
+│   └── monitor_ui/              # 版本受控的全中文可视化前端资源（index.html / app.js / app.css）
 ├── tests/
-│   └── test_colab_pilot.py      # 零账号自动化单测与真实 Web/CLI 集成测试
+│   └── test_colab_pilot.py      # 自动化单测与真实 Web/CLI/守护进程/静默续期集成测试
 ├── .gitignore                   # 严格忽略 _runtime/、*.env、*token*、*secret*、大体积权重
 └── _runtime/                    # [gitignored] 全部运行态隔离目录（venv / 缓存 / 凭证 / 日志）
 ```

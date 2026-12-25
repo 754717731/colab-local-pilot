@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colab 算力监控面板</title>
+<link rel="icon" href="/favicon.svg?v=6" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=6">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<script src="/theme.js"></script>
+<link rel="preload" href="/fonts/Inter-Latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="sidebar-header">
+      <a class="brand" href="#/overview">
+        <img class="brand-mark" src="/icon.svg" width="26" height="26" alt="">
+        <span class="brand-name">Colab 算力监控</span>
+      </a>
+    </div>
+    <div class="sidebar-content">
+      <div class="sidebar-group">
+        <div class="nav-label">监控中心</div>
+        <nav class="nav" id="nav">
+          <a href="#/overview" data-route="overview"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>总览大屏</a>
+          <a href="#/sessions" data-route="sessions"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="4" rx="1"/><rect x="1.5" y="9.5" width="13" height="4" rx="1"/><path d="M4 4.5h.01M4 11.5h.01" stroke-width="2" stroke-linecap="round"/></svg>云端显卡<span class="count" id="nav-sessions" hidden></span></a>
+          <a href="#/logs" data-route="logs"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 6.5l2 1.5-2 1.5M8 10h3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>训练日志<span class="count" id="nav-logs" hidden></span></a>
+          <a href="#/history" data-route="history"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5" stroke-linecap="round"/></svg>执行历史</a>
+        </nav>
+      </div>
+    </div>
+    <div class="sidebar-foot">
+      <nav class="foot-nav" aria-label="系统设置">
+        <a href="#/settings" data-route="settings"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5h7M12 4.5h2M2 11.5h2M7 11.5h7"/><circle cx="10.5" cy="4.5" r="1.5"/><circle cx="5.5" cy="11.5" r="1.5"/></svg>设置与状态</a>
+      </nav>
+      <div class="seg theme-seg" role="group" aria-label="界面主题">
+        <button type="button" data-theme-choice="system" aria-label="跟随系统主题" data-tooltip="跟随系统"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5"/><path d="M5 14h6"/></svg></button>
+        <button type="button" data-theme-choice="light" aria-label="浅色主题" data-tooltip="浅色模式"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="3"/><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1" stroke-linecap="round"/></svg></button>
+        <button type="button" data-theme-choice="dark" aria-label="深色主题" data-tooltip="深色模式"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.5 9.5A5.5 5.5 0 016.5 2.5a5.5 5.5 0 107 7z" stroke-linejoin="round"/></svg></button>
+      </div>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <div class="content">
+    <header class="site-header">
+      <button class="btn ghost icon" type="button" id="menu-btn" aria-label="折叠或展开侧边栏" aria-controls="sidebar" aria-expanded="true" data-tooltip="收起/展开侧边栏" data-shortcut="B"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M6 2.5v11"/></svg></button>
+      <span class="vsep" aria-hidden="true"></span>
+      <div class="conn" id="conn">
+        <span class="dot" id="conn-dot"></span>
+        <span class="conn-text"><span class="conn-title" id="conn-title">正在连接…</span><span class="conn-sub" id="conn-sub">正在等待本机监控服务响应</span></span>
+      </div>
+      <span class="grow"></span>
+      <span class="acct-pill" id="acct-pill" hidden></span>
+      <button class="search-trigger" type="button" id="cmdk-open" aria-haspopup="dialog" aria-controls="cmdk" aria-label="搜索页面、显卡与日志"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg><span class="search-label">快速搜索…</span><kbd class="kbd" data-shortcut-label="K">Ctrl K</kbd></button>
+    </header>
+
+    <!-- 总览大屏 -->
+    <main class="page" id="page-overview" data-page="overview">
+      <div class="page-head">
+        <div>
+          <h1>算力与显卡总览</h1>
+          <div class="lede" id="lede">正在同步 Google Colab 账号状态…</div>
+        </div>
+      </div>
+
+      <div class="notice api-notice" hidden>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.75M8 11h.01" stroke-linecap="round"/></svg>
+        <div>
+          <div class="notice-title"></div>
+          <div class="notice-body"></div>
+          <div class="notice-actions" hidden></div>
+        </div>
+      </div>
+
+      <section class="attention" id="attention" role="alert" aria-labelledby="attention-title" hidden>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.5L15 14H1L8 1.5z" stroke-linejoin="round"/><path d="M8 6v3.5M8 11.5v.5" stroke-linecap="round"/></svg>
+        <div class="attention-body">
+          <h2 class="attention-title" id="attention-title">需要留意</h2>
+          <ul class="attention-list" id="attention-list"></ul>
+          <div class="attention-hint" id="orphan-hint" hidden>孤儿机器（CLI 未记录但 Google 仍在计费的机器）需要用上方复制的释放命令手动关闭；本监控面板为只读模式，绝不会替你误删实例。</div>
+        </div>
+      </section>
+
+      <section class="stats" aria-label="核心算力指标">
+        <div class="card stat">
+          <div class="stat-label">剩余算力点</div>
+          <div class="stat-value" id="s-balance"><span class="skeleton value"></span></div>
+          <div class="stat-foot" id="s-balance-foot">点卡余额（越高越充足）</div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">每小时耗点速度</div>
+          <div class="stat-value" id="s-rate"><span class="skeleton value"></span></div>
+          <div class="stat-foot" id="s-rate-foot">所有显卡合计耗速（越低越省钱）</div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">预计可用时长</div>
+          <div class="stat-value" id="s-runway"><span class="skeleton value"></span></div>
+          <div class="stat-foot" id="s-runway-foot">按当前速度还能持续跑多久</div>
+        </div>
+        <div class="card stat">
+          <div class="stat-label">当前云端显卡</div>
+          <div class="stat-value" id="s-machines"><span class="skeleton value"></span></div>
+          <div class="stat-foot" id="s-machines-foot">账号下在线运行/空闲的机器</div>
+        </div>
+      </section>
+
+      <section class="card chart-card">
+        <div class="card-head">
+          <div>
+            <h2>算力消耗与余额走势</h2>
+            <p class="card-desc" id="chart-caption">展示每小时耗点速度（越低越省钱）或点卡余额（越高越充足）的历史变化，数据持久保存在本机 _runtime 目录。</p>
+          </div>
+          <div class="tools">
+            <div class="seg" role="group" aria-label="曲线指标切换" id="measure-seg">
+              <button type="button" data-measure="rate" aria-pressed="true">耗点速度</button>
+              <button type="button" data-measure="balance" aria-pressed="false">算力余额</button>
+            </div>
+            <div class="seg" role="group" aria-label="时间范围切换" id="range-seg">
+              <button type="button" data-range="1h" aria-pressed="false">最近 1 小时</button>
+              <button type="button" data-range="24h" aria-pressed="true">最近 24 小时</button>
+              <button type="button" data-range="7d" aria-pressed="false">最近 7 天</button>
+              <button type="button" data-range="30d" aria-pressed="false">最近 30 天</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart-wrap" id="chart-wrap">
+          <svg id="chart" role="img" aria-label="算力随时间变化走势图"></svg>
+          <div class="tooltip" id="tooltip" hidden></div>
+          <div class="chart-empty" id="chart-empty" hidden>
+            <div>
+              <div class="empty-icon"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 12l4-4 3 3 5-6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+              <div class="empty-title">正在采集历史算力点</div>
+              <div class="empty-desc" id="chart-empty-desc">监控面板运行期间会自动把采样数据保存到本机，采满 2 个点后立即画出走势曲线，重启电脑不丢失。</div>
+            </div>
+          </div>
+        </div>
+        <div class="chart-foot">
+          <span class="chart-guide" id="chart-guide">图表导读：纵轴为算力点或每小时耗速，横轴为时间；重启面板后历史曲线自动延续。</span>
+          <button class="btn ghost sm" type="button" id="table-toggle">查看数据表</button>
+        </div>
+        <div class="table-wrap" id="chart-table" hidden>
+          <table>
+            <thead><tr><th>采样时间</th><th class="num">剩余算力点（越高越充足）</th><th class="num">耗点速度 / 小时（越低越省钱）</th></tr></thead>
+            <tbody id="chart-table-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 本机防封号蹲卡状态卡片 -->
+      <section class="card watch-card" id="watch-card" hidden>
+        <div class="card-head">
+          <div>
+            <h2>本机防封号蹲卡状态</h2>
+            <p class="card-desc">实时读取本机安全蹲卡日志（watch_status.json），内置 180 秒安全限速、5→8→12 分钟退避与防降级秒退保护。</p>
+          </div>
+          <span class="status" id="watch-badge"></span>
+        </div>
+        <div class="watch-grid" id="watch-body"></div>
+      </section>
+
+      <div class="split">
+        <section class="card">
+          <div class="card-head"><div><h2>当前运行中的云端显卡</h2><p class="card-desc">展示正在计费的 A100 / L4 / T4 机器、已运行时长与空闲时长</p></div><a class="btn ghost sm link-arrow" href="#/sessions">查看全部显卡<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+          <ul class="rows" id="ov-sessions"><li class="skel-row" aria-hidden="true"><span class="skeleton sq"></span><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></li><li class="skel-row" aria-hidden="true"><span class="skeleton sq"></span><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></li></ul>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><h2>近期操作动态</h2><p class="card-desc">记录本机 CLI 创建实例、执行代码与停机退卡流水</p></div><a class="btn ghost sm link-arrow" href="#/history">完整历史<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+          <ul class="rows" id="ov-activity"><li class="skel-row" aria-hidden="true"><span class="skeleton sq"></span><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></li><li class="skel-row" aria-hidden="true"><span class="skeleton sq"></span><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></li></ul>
+        </section>
+      </div>
+
+      <div class="split">
+        <section class="card">
+          <div class="card-head"><div><h2>训练任务进度与误差曲线</h2><p class="card-desc">自动识别训练日志中的进度条与指标（Loss 越低代表拟合越好，Accuracy/F1 越高越好）</p></div><a class="btn ghost sm link-arrow" href="#/logs">进入日志页<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+          <ul class="rows jobs" id="ov-jobs"><li class="skel-row" aria-hidden="true"><span class="skeleton sq"></span><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></li><li class="skel-row" aria-hidden="true"><span class="skeleton sq"></span><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></li></ul>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><h2>算力开销账单统计</h2><p class="card-desc" id="spend-since">累计已消耗算力点与各卡型运行时长</p></div></div>
+          <dl class="figures" id="ov-spend"><dt aria-hidden="true"><span class="skeleton line"></span></dt><dd aria-hidden="true"><span class="skeleton line"></span></dd><dt aria-hidden="true"><span class="skeleton line"></span></dt><dd aria-hidden="true"><span class="skeleton line"></span></dd></dl>
+        </section>
+      </div>
+    </main>
+
+    <!-- 云端显卡页 -->
+    <main class="page" id="page-sessions" data-page="sessions" hidden>
+      <div class="page-head">
+        <div>
+          <h1>云端显卡与会话列表</h1>
+          <div class="lede">查看账号下所有正在运行、空闲、孤儿或已释放的云端机器，点击任意一行可查看明细与一键退卡命令。</div>
+        </div>
+      </div>
+      <div class="notice api-notice" hidden>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.75M8 11h.01" stroke-linecap="round"/></svg>
+        <div>
+          <div class="notice-title"></div>
+          <div class="notice-body"></div>
+          <div class="notice-actions" hidden></div>
+        </div>
+      </div>
+      <div class="section-row" style="margin-top:0">
+        <div class="seg" role="group" aria-label="按状态筛选" id="status-seg">
+          <button type="button" data-status="all" aria-pressed="true">全部 <span class="n" data-n="all"></span></button>
+          <button type="button" data-status="busy" aria-pressed="false">运行中 <span class="n" data-n="busy"></span></button>
+          <button type="button" data-status="idle" aria-pressed="false">空闲中 <span class="n" data-n="idle"></span></button>
+          <button type="button" data-status="orphan" aria-pressed="false">孤儿机 <span class="n" data-n="orphan"></span></button>
+          <button type="button" data-status="gone" aria-pressed="false">已释放 <span class="n" data-n="gone"></span></button>
+        </div>
+        <label class="search"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg><input id="session-search" type="search" placeholder="搜索会话名或显卡型号" aria-label="搜索会话"><span class="kbd">/</span></label>
+      </div>
+      <section class="card">
+        <div class="table-wrap" id="sessions-table">
+          <table>
+            <thead><tr><th>会话名称</th><th>当前状态</th><th>显卡规格</th><th class="num">已运行时长</th><th class="num">空闲时长</th><th class="num">耗点速度</th><th class="num">累计消耗</th><th>运行任务</th><th class="col-last">最近执行</th></tr></thead>
+            <tbody id="sessions-body"><tr class="skel-tr" aria-hidden="true"><td colspan="9"><span class="skeleton line"></span></td></tr></tbody>
+          </table>
+        </div>
+        <div class="empty" id="sessions-empty" hidden>
+          <div class="empty-icon"><svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5"/><path d="M5 14h6M8 11.5V14"/></svg></div>
+          <div class="empty-title" id="sessions-empty-title">当前没有运行中的云端显卡</div>
+          <div class="empty-desc" id="sessions-empty-desc">此刻没有机器在扣减算力点，非常省钱。如需安全蹲一张 A100 并自动跑完退卡，可复制下方命令：</div>
+          <div class="snippet" id="sessions-snippet"><code>colab-pilot watch --gpu A100 --fallback L4 --exec train.py --auto-stop</code><button class="btn icon copy" type="button" aria-label="复制命令"></button></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 训练日志页 -->
+    <main class="page" id="page-logs" data-page="logs" hidden>
+      <div class="page-head">
+        <div>
+          <h1>训练日志与指标曲线</h1>
+          <div class="lede" id="logs-lede">实时查看本机保存的训练输出日志，并自动绘制 Loss / Accuracy 等数值曲线（Loss 越低代表拟合越好）。</div>
+        </div>
+      </div>
+      <section class="card pane">
+        <div class="pane-list" id="log-list" aria-label="日志文件列表"><div class="skel-row" aria-hidden="true"><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></div></div>
+        <div class="pane-main">
+          <div class="metrics-panel" id="log-metrics" hidden>
+            <div class="metrics-head">
+              <div class="seg" role="group" aria-label="训练指标选择" id="metric-seg"></div>
+              <span class="faint small" id="metric-caption"></span>
+            </div>
+            <div class="metric-chart" id="log-metric-chart"></div>
+          </div>
+          <div class="term">
+            <div class="term-bar">
+              <span class="term-file" id="term-file">未选择日志文件</span>
+              <div class="term-tools">
+                <label class="search"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg><input id="log-filter" type="search" placeholder="筛选日志关键字" aria-label="筛选日志行"></label>
+                <label class="switch"><input type="checkbox" id="follow" checked><span class="track"></span>自动滚底</label>
+                <button class="btn icon" type="button" id="log-copy" aria-label="复制当前显示日志" data-tooltip="复制当前日志"></button>
+                <button class="btn icon" type="button" id="log-download" aria-label="下载当前显示日志" data-tooltip="下载当前日志"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13.5h11"/></svg></button>
+              </div>
+            </div>
+            <div class="term-body" id="log-view"></div>
+            <div class="term-status"><span><span id="term-left"></span><button class="term-jump" type="button" id="err-jump" hidden></button></span><span id="term-right"></span></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 执行历史页 -->
+    <main class="page" id="page-history" data-page="history" hidden>
+      <div class="page-head">
+        <div>
+          <h1>会话执行历史</h1>
+          <div class="lede">按时间轴回看每次云端实例的开关记录、执行代码、输出内容与报错信息。</div>
+        </div>
+      </div>
+      <section class="card pane">
+        <div class="pane-list" id="history-list-pane" aria-label="历史会话列表"><div class="skel-row" aria-hidden="true"><span class="skel-lines"><span class="skeleton line"></span><span class="skeleton line short"></span></span></div></div>
+        <div class="pane-main"><ul class="timeline" id="timeline"></ul></div>
+      </section>
+    </main>
+
+    <!-- 设置与连接状态页 -->
+    <main class="page" id="page-settings" data-page="settings" hidden>
+      <div class="page-head">
+        <div>
+          <h1>设置与连接状态</h1>
+          <div class="lede">调整界面主题、告警阈值，并核查主号授权自动续期与零 C 盘隔离目录状态。</div>
+        </div>
+      </div>
+      <div class="settings">
+        <section class="card">
+          <div class="card-head"><div><h2>界面主题</h2><p class="card-desc">选择适合当前环境的明暗外观（保存在本机浏览器）。</p></div></div>
+          <div class="card-body">
+            <div class="theme-cards">
+              <button class="theme-card" type="button" data-theme-choice="system"><div class="swatch system"></div>跟随系统</button>
+              <button class="theme-card" type="button" data-theme-choice="light"><div class="swatch light"></div>浅色清爽</button>
+              <button class="theme-card" type="button" data-theme-choice="dark"><div class="swatch dark"></div>深色护眼</button>
+            </div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><h2>省钱告警阈值</h2><p class="card-desc">当机器空转太久、训练日志卡死或算力快耗尽时高亮提醒。</p></div></div>
+          <form class="alerts" id="alerts-form" novalidate>
+            <label class="field"><span class="field-content"><span class="field-label">显卡空闲告警</span>
+              <span class="field-help" id="alert-idle-help">显卡不跑任务空转超过该时长后提醒停机止损。</span></span>
+              <span class="field-input"><input type="number" id="alert-idle" name="idle_alert" min="1" step="any" inputmode="decimal" required aria-describedby="alert-idle-help"><span class="unit">分钟</span></span></label>
+            <label class="field"><span class="field-content"><span class="field-label">日志静默告警</span>
+              <span class="field-help" id="alert-stall-help">运行中的训练任务超过该时长无新日志时提醒检查。</span></span>
+              <span class="field-input"><input type="number" id="alert-stall" name="stall_alert" min="1" step="any" inputmode="decimal" required aria-describedby="alert-stall-help"><span class="unit">分钟</span></span></label>
+            <label class="field"><span class="field-content"><span class="field-label">余额不足告警</span>
+              <span class="field-help" id="alert-runway-help">按当前耗点速度，剩余可用时长低于该值时立即标红。</span></span>
+              <span class="field-input"><input type="number" id="alert-runway" name="runway_alert" min="1" step="any" inputmode="decimal" required aria-describedby="alert-runway-help"><span class="unit">小时</span></span></label>
+            <div class="alerts-foot">
+              <span class="field-error" id="alerts-error" role="alert"></span>
+              <button class="btn" type="button" id="alerts-reset">恢复默认</button>
+              <button class="btn primary" type="submit">保存设置</button>
+            </div>
+          </form>
+          <div class="notify-row">
+            <div>
+              <div class="notify-title">浏览器桌面通知</div>
+              <div class="field-help" id="notify-help">当发现新告警、训练完成或报错时弹出系统通知提醒。</div>
+            </div>
+            <label class="switch light"><input type="checkbox" id="notify-toggle"><span class="track"></span><span class="sr-only">浏览器桌面通知</span></label>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><h2>主号授权与自动续期</h2><p class="card-desc">通过隔离凭证中的 refresh_token 静默续期，关机重启后永久免重登。</p></div><span class="status" id="set-api-status"></span></div>
+          <div class="kv" id="set-api"><div class="k" aria-hidden="true"><span class="skeleton line"></span></div><div class="v" aria-hidden="true"><span class="skeleton line"></span></div></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><div><h2>零 C 盘隔离数据源</h2><p class="card-desc">所有凭证、日志与历史曲线数据均持久保存在 D 盘项目 _runtime 目录内。</p></div></div>
+          <div class="kv" id="set-sources"><div class="k" aria-hidden="true"><span class="skeleton line"></span></div><div class="v" aria-hidden="true"><span class="skeleton line"></span></div></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>关于本监控平台</h2></div>
+          <div class="card-body note about">
+            <img src="/icon.svg" alt="">
+            <div>
+              <div class="about-name">Colab Local Pilot · 全中文算力监控面板</div>
+              <div class="faint app-version-only"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="drawer-scrim" id="drawer-scrim" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1" hidden>
+  <div class="drawer-head">
+    <div class="drawer-titles">
+      <h2 id="drawer-title"></h2>
+      <div class="drawer-ep" id="drawer-ep"></div>
+    </div>
+    <span id="drawer-status"></span>
+    <button class="btn ghost icon" type="button" id="drawer-close" aria-label="关闭详情" data-tooltip="关闭" data-shortcut="Esc"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<div class="cmdk-scrim" id="cmdk-scrim" hidden></div>
+<div class="cmdk" id="cmdk" role="dialog" aria-modal="true" aria-label="快速搜索面板" hidden>
+  <div class="cmdk-input-wrap">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+    <input id="cmdk-input" type="text" role="combobox" aria-expanded="true" aria-controls="cmdk-list" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="搜索页面、云端显卡、训练日志或历史…">
+    <kbd class="kbd">Esc</kbd>
+  </div>
+  <div class="cmdk-list" id="cmdk-list" role="listbox" aria-label="搜索结果"></div>
+  <div class="cmdk-empty" id="cmdk-empty" hidden>没有找到匹配结果。</div>
+  <div class="cmdk-foot" aria-hidden="true"><span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> 切换</span><span><kbd class="kbd">↵</kbd> 打开</span><span><kbd class="kbd">Esc</kbd> 关闭</span></div>
+</div>
+<section class="toaster" id="toaster" aria-label="消息通知" aria-live="polite"></section>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

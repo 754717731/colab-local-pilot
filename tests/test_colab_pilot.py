@@ -33,7 +33,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import colab_pilot as cp  # noqa: E402
-from colab_pilot_keyring import IsolatedFileKeyring, inspect_auth_state  # noqa: E402
+from colab_pilot_keyring import (  # noqa: E402
+    COLAB_SCOPE,
+    IsolatedFileKeyring,
+    ensure_fresh_credentials,
+    inspect_auth_state,
+    mask_email,
+)
 
 
 def _free_local_port() -> int:
@@ -166,6 +172,7 @@ def test_real_colab_monitor_web_server_http_200_and_clean_shutdown() -> None:
         deadline = time.time() + 20.0
         last_err: Exception | None = None
         html_ok = False
+        html_body = ""
         api_data: dict | None = None
 
         while time.time() < deadline:
@@ -175,6 +182,7 @@ def test_real_colab_monitor_web_server_http_200_and_clean_shutdown() -> None:
             try:
                 with opener.open(f"http://127.0.0.1:{port}/", timeout=2.0) as resp:
                     if resp.status == 200 and "text/html" in (resp.headers.get("Content-Type") or ""):
+                        html_body = resp.read().decode("utf-8", errors="replace")
                         html_ok = True
                 with opener.open(f"http://127.0.0.1:{port}/api/state", timeout=2.0) as resp:
                     if resp.status == 200:
@@ -188,8 +196,12 @@ def test_real_colab_monitor_web_server_http_200_and_clean_shutdown() -> None:
                 time.sleep(0.35)
 
         assert html_ok, f"Dashboard HTML failed to return 200: {last_err}"
+        assert "Colab 算力监控" in html_body
+        assert "剩余算力点" in html_body
+        assert "每小时耗点速度" in html_body
         assert api_data is not None, f"Dashboard /api/state failed: {last_err}"
         assert "insights" in api_data
+        assert api_data.get("pilot", {}).get("locale") == "zh-CN"
         # Ensure all monitor data paths are strictly inside _runtime and never on C:\
         cfg = api_data["config"]
         assert not cp.is_c_drive_path(cfg["history_dir"])
@@ -452,3 +464,114 @@ def test_zero_c_drive_guard_rejects_c_paths() -> None:
 
     with pytest.raises(RuntimeError, match="C: drive"):
         IsolatedFileKeyring(auth_dir=Path("C:/Users/Aurora/auth")).store_path
+
+
+def test_oauth_scope_detection_and_email_masking(tmp_path: Path) -> None:
+    assert mask_email("alice.researcher@gmail.com") == "al***@gmail.com"
+    assert mask_email("ab@example.com") == "a***@example.com"
+    assert mask_email(None) is None
+
+    root = _make_isolated_tmp_root(tmp_path)
+    auth_dir = root / "_runtime" / "auth"
+    kr = IsolatedFileKeyring(auth_dir=auth_dir)
+
+    # Partial consent missing colaboratory scope -> detected immediately
+    partial_payload = json.dumps(
+        {
+            "token": "ya29.a0FakePartialToken111111",
+            "refresh_token": "1//0gFakePartialRefresh111111",
+            "client_id": "764086051850-example.apps.googleusercontent.com",
+            "scopes": ["openid", "https://www.googleapis.com/auth/userinfo.email"],
+            "expiry": "2099-01-01T00:00:00Z",
+        }
+    )
+    kr.set_password("google-colab-cli", "oauth_token", partial_payload)
+    partial_state = inspect_auth_state(auth_dir)
+    assert partial_state["bound"] is True
+    assert partial_state["has_colab_scope"] is False
+    assert partial_state["scopes_complete"] is False
+    assert COLAB_SCOPE in partial_state["missing_required_scopes"]
+
+    # Complete consent with colaboratory scope
+    full_payload = json.dumps(
+        {
+            "token": "ya29.a0FakeFullToken222222",
+            "refresh_token": "1//0gFakeFullRefresh222222",
+            "client_id": "764086051850-example.apps.googleusercontent.com",
+            "scopes": ["openid", "https://www.googleapis.com/auth/userinfo.email", COLAB_SCOPE],
+            "expiry": "2099-01-01T00:00:00Z",
+        }
+    )
+    kr.set_password("google-colab-cli", "oauth_token", full_payload)
+    full_state = inspect_auth_state(auth_dir)
+    assert full_state["has_colab_scope"] is True
+    assert full_state["scopes_complete"] is True
+    assert full_state["missing_required_scopes"] == []
+
+
+def test_silent_refresh_token_persistence_atomic_writeback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    from google.oauth2.credentials import Credentials
+
+    root = _make_isolated_tmp_root(tmp_path)
+    auth_dir = root / "_runtime" / "auth"
+    kr = IsolatedFileKeyring(auth_dir=auth_dir)
+
+    expired_payload = json.dumps(
+        {
+            "token": "ya29.a0ExpiredTokenOld000000",
+            "refresh_token": "1//0gPersistentRefresh999999",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "client_id": "764086051850-example.apps.googleusercontent.com",
+            "client_secret": "fake-client-secret-value",
+            "scopes": ["openid", COLAB_SCOPE],
+            "expiry": "2020-01-01T00:00:00Z",
+        }
+    )
+    kr.set_password("google-colab-cli", "oauth_token", expired_payload)
+    assert inspect_auth_state(auth_dir)["expired"] is True
+
+    def fake_refresh(self, request):
+        self.token = "ya29.a0FreshRotatedToken888888"
+        self.expiry = dt.datetime(2099, 6, 1, 0, 0, 0)
+
+    monkeypatch.setattr(Credentials, "refresh", fake_refresh)
+    creds, refreshed, err = ensure_fresh_credentials(
+        auth_dir,
+        min_ttl_seconds=120,
+        request_factory=lambda: object(),
+    )
+    assert err is None
+    assert refreshed is True
+    assert creds is not None and creds.token == "ya29.a0FreshRotatedToken888888"
+
+    # Verify atomic write-back persisted into oauth_keyring.json
+    saved_raw = kr.get_password("google-colab-cli", "oauth_token")
+    assert saved_raw is not None
+    saved = json.loads(saved_raw)
+    assert saved["token"] == "ya29.a0FreshRotatedToken888888"
+    assert saved["refresh_token"] == "1//0gPersistentRefresh999999"
+
+    state = inspect_auth_state(auth_dir)
+    assert state["expired"] is False
+    assert "ya29.a0FreshRotatedToken888888" not in json.dumps(state)
+
+
+def test_monitor_daemon_start_and_stop_lifecycle() -> None:
+    port = _free_local_port()
+    try:
+        start_res = _run_cmd("monitor", "--daemon", "--port", str(port), "--host", "127.0.0.1", "--no-api")
+        assert start_res.returncode == 0, start_res.stderr + start_res.stdout
+        assert "后台常驻启动" in start_res.stdout
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/api/state", timeout=3.0) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["pilot"]["locale"] == "zh-CN"
+            assert not cp.is_c_drive_path(data["config"]["usage_log"])
+    finally:
+        stop_res = _run_cmd("monitor", "--stop", "--port", str(port), "--host", "127.0.0.1")
+        assert stop_res.returncode == 0, stop_res.stderr + stop_res.stdout
+        assert not cp.check_tcp_port("127.0.0.1", port, timeout=0.3)
