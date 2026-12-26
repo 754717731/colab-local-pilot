@@ -892,7 +892,16 @@ class JobManager:
         colab_exe = str(self.paths["colab_exe"])
 
         # Step 1: Allocate a new session if user did not specify an existing session
-        if not record["reuse_session"]:
+        if record["reuse_session"]:
+            # Auto-refresh runtimeProxyInfo token for adopted/long-running sessions (prevents 1h expiry!)
+            try:
+                from colab_pilot import default_subprocess_runner, refresh_session_proxy_token
+
+                if self.runner_fn is default_subprocess_runner:
+                    refresh_session_proxy_token(target_session, root_dir=self.root_dir, env=run_env)
+            except Exception:
+                pass
+        else:
             assign_env = dict(run_env)
             assign_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
             assign_env["COLAB_CLI_REQUEST_TIMEOUT"] = "75"

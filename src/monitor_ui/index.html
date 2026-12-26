@@ -54,6 +54,7 @@
         <span class="conn-text"><span class="conn-title" id="conn-title">正在连接…</span><span class="conn-sub" id="conn-sub">正在等待本机监控服务响应</span></span>
       </div>
       <span class="grow"></span>
+      <button class="host-pill offline" type="button" id="host-pill" title="点击查看主机真 Chrome 代开卡傻瓜安装包路径并复制">⚪ 主机助手待装载（点此查看傻瓜包路径）</button>
       <span class="sleep-pill" id="sleep-pill" title="关页超过 180 秒且无蹲卡/自动断电巡逻/脱机任务时自动零流量休眠">⚡ 智能休眠省流已启用（关页零流量）</span>
       <span class="acct-pill" id="acct-pill" hidden></span>
       <button class="search-trigger" type="button" id="cmdk-open" aria-haspopup="dialog" aria-controls="cmdk" aria-label="搜索页面、显卡与日志"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg><span class="search-label">快速搜索…</span><kbd class="kbd" data-shortcut-label="K">Ctrl K</kbd></button>
@@ -91,7 +92,7 @@
         <div class="attention-body">
           <h2 class="attention-title" id="attention-title">需要留意</h2>
           <ul class="attention-list" id="attention-list"></ul>
-          <div class="attention-hint" id="orphan-hint" hidden>孤儿机器（CLI 未记录但 Google 仍在计费的机器）需要用上方复制的释放命令手动关闭；本监控面板为只读模式，绝不会替你误删实例。</div>
+          <div class="attention-hint" id="orphan-hint" hidden>孤儿机器（CLI 未记录但 Google 仍在计费的机器，例如主机 Chrome 刚开出的显卡）可前往「云端显卡」页点击「⚡ 一键收编接管」立即纳入本机全功能托管，或复制释放命令安全止损。</div>
         </div>
       </section>
 
@@ -514,6 +515,36 @@
     </div>
 
     <div class="wm-sec">
+      <div class="wm-label">0. 选择开卡通道（V4 强烈推荐主机真 Chrome 通道）</div>
+      <div class="channel-grid" id="watch-channel-grid" role="radiogroup" aria-label="开卡通道选择">
+        <button type="button" class="channel-card" data-channel="host_chrome" role="radio" aria-checked="true">
+          <div class="channel-card-top">
+            <span class="channel-name">🌟 主机真 Chrome 网页通道代开卡 + 本机自动收编</span>
+            <span class="channel-badge ok" id="wm-host-channel-badge">强烈推荐 · 0风控 · 绕过命令行503缺陷</span>
+          </div>
+          <div class="channel-desc" id="wm-host-channel-desc">通过私人加密 GitHub 孤儿信箱通知主机原装 Chrome 真人节奏开卡，成功后自动收编为本机受控会话并跑 nvidia-smi 验真卡！</div>
+        </button>
+        <button type="button" class="channel-card" data-channel="local_cli" role="radio" aria-checked="false">
+          <div class="channel-card-top">
+            <span class="channel-name">本机命令行通道（仅适合 T4 或备用）</span>
+            <span class="channel-badge muted">本地直连 CLI</span>
+          </div>
+          <div class="channel-desc">直接通过本机 google-colab-cli 轮询申请（适合 T4 或主机未开机时备用）。</div>
+        </button>
+      </div>
+      <div class="wm-host-extras" id="wm-host-extras">
+        <label class="wm-check-row" id="watch-warm-t4-row">
+          <input type="checkbox" id="watch-warm-t4">
+          <span><strong>🔥 启用“先连 T4 暖机再热切目标卡”提高命中率</strong><small id="watch-warm-t4-sub">先在同标签页快速连接 T4 暖机 35～50 秒，再热切换至 A100 / H100 / L4（目标为 T4 时自动跳过）。</small></span>
+        </label>
+        <div class="wm-host-offline-tip" id="wm-host-offline-tip" hidden>
+          <span>💡 主机 Chrome 助手当前未检测到在线心跳：下发指令后指令会安全暂存在私人加密信箱，等主机 Chrome 装好扩展后自动接单；也可点击右侧复制傻瓜包路径。</span>
+          <button class="btn sm" type="button" id="wm-copy-bundle-btn">📋 复制傻瓜包路径</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="wm-sec">
       <div class="wm-label">1. 选择目标显卡型号</div>
       <div class="gpu-grid" id="watch-gpu-grid" role="radiogroup" aria-label="目标显卡型号">
         <button type="button" class="gpu-card" data-gpu="A100" role="radio" aria-checked="true">
@@ -551,8 +582,8 @@
       <div class="wm-field">
         <span class="wm-label">3. 内存规格</span>
         <label class="wm-check-box" id="watch-high-mem-box">
-          <input type="checkbox" id="watch-high-mem">
-          <span><strong>启用高内存模式（High-RAM）</strong><small id="watch-high-mem-sub">适合大数据集与大模型加载（仅 A100 / T4 可选）</small></span>
+          <input type="checkbox" id="watch-high-mem" checked>
+          <span><strong>优先匹配高内存池（High-RAM）</strong><small id="watch-high-mem-sub">适合大数据集与大模型加载（选 A100 时默认勾选；仅 A100 / T4 可选）</small></span>
         </label>
         <div class="wm-highmem-hint" id="watch-high-mem-hint" role="status" aria-live="polite">仅 A100 与 T4 区分高低内存档；若同时设置了 L4 备选卡，降级到 L4 时后台也会自动去勾防报错。</div>
       </div>

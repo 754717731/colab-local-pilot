@@ -56,7 +56,7 @@ from colab_pilot_keyring import (  # noqa: E402
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "0.3.0"
+PILOT_VERSION = "0.4.0"
 AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -2470,6 +2470,426 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# V4 Orphan Session Adoption & Runtime Proxy Token Auto-Refresh
+# ---------------------------------------------------------------------------
+
+
+def _enum_name_str(val: Any, default: str = "") -> str:
+    if val is None:
+        return default
+    name = getattr(val, "name", None)
+    if isinstance(name, str) and name:
+        return name.upper()
+    v = getattr(val, "value", None)
+    if isinstance(v, str) and v:
+        return v.upper()
+    return str(val).upper()
+
+
+def _fetch_live_listed_assignments(
+    *,
+    root_dir: Path | None = None,
+    client: Any | None = None,
+    env: dict[str, str] | None = None,
+) -> list[Any]:
+    """Fetch live ``ListedAssignment`` objects from Google Colab (with isolated env & token refresh)."""
+    if client is not None:
+        return list(client.list_assignments() or [])
+
+    paths = ensure_runtime_dirs(root_dir)
+    iso_env = env if env is not None else build_isolated_env(root_dir)
+    saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR")}
+    try:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR"):
+            if k in iso_env:
+                os.environ[k] = iso_env[k]
+        creds, _, err = ensure_fresh_credentials(paths["auth"], min_ttl_seconds=120)
+        if creds is None:
+            raise RuntimeError(redact_secrets(err or "尚未绑定或无法刷新 Google Colab OAuth2 凭证。"))
+        from colab_cli.client import Client, Prod
+        from google.auth.transport import requests as google_requests
+
+        session = google_requests.AuthorizedSession(creds)
+        api_client = Client(Prod(), session)
+        return list(api_client.list_assignments() or [])
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def _extract_proxy_fields(assignment: Any) -> tuple[str | None, str | None, datetime.datetime | None]:
+    proxy_info = (
+        assignment.get("runtime_proxy_info")
+        if isinstance(assignment, dict)
+        else getattr(assignment, "runtime_proxy_info", None)
+    )
+    if proxy_info is None:
+        return None, None, None
+    if isinstance(proxy_info, dict):
+        tok = proxy_info.get("token")
+        url = proxy_info.get("url")
+        exp = proxy_info.get("token_expires_at")
+        if isinstance(exp, str):
+            try:
+                exp = datetime.datetime.fromisoformat(exp.replace("Z", "+00:00"))
+            except Exception:
+                exp = None
+        elif exp is None and isinstance(proxy_info.get("token_expires_in_seconds"), (int, float)):
+            exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+                seconds=float(proxy_info["token_expires_in_seconds"])
+            )
+        return tok, url, exp
+
+    tok = getattr(proxy_info, "token", None)
+    url = getattr(proxy_info, "url", None)
+    exp = None
+    if hasattr(proxy_info, "expires_at") and callable(proxy_info.expires_at):
+        try:
+            exp = proxy_info.expires_at()
+        except Exception:
+            exp = None
+    elif hasattr(proxy_info, "token_expires_at"):
+        exp = getattr(proxy_info, "token_expires_at")
+    return tok, url, exp
+
+
+def _extract_assignment_meta(assignment: Any) -> dict[str, Any]:
+    if isinstance(assignment, dict):
+        return {
+            "endpoint": str(assignment.get("endpoint") or "").strip(),
+            "accelerator": _enum_name_str(assignment.get("accelerator"), "NONE"),
+            "variant": _enum_name_str(assignment.get("variant"), "GPU"),
+            "machine_shape": _enum_name_str(assignment.get("machine_shape"), "STANDARD"),
+        }
+    return {
+        "endpoint": str(getattr(assignment, "endpoint", "") or "").strip(),
+        "accelerator": _enum_name_str(getattr(assignment, "accelerator", None), "NONE"),
+        "variant": _enum_name_str(getattr(assignment, "variant", None), "GPU"),
+        "machine_shape": _enum_name_str(getattr(assignment, "machine_shape", None), "STANDARD"),
+    }
+
+
+def adopt_orphan_session(
+    *,
+    endpoint: str | None = None,
+    gpu: str | None = None,
+    session_name: str | None = None,
+    root_dir: Path | None = None,
+    client: Any | None = None,
+    list_assignments_fn: Callable[[], list[Any]] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Adopt a live cloud Colab assignment (orphan/browser-created GPU) into local ``sessions.json``.
+
+    Once adopted, ``colab-pilot job submit``, ``probe``, ``files``, ``transfer-drive``,
+    and ``stop`` all work seamlessly against this session as a first-class managed instance.
+    """
+    from colab_cli.state import SessionState, StateStore
+
+    paths = ensure_runtime_dirs(root_dir)
+    if is_c_drive_path(paths["colab_sessions"]):
+        raise RuntimeError(f"Zero-C-drive policy violation: sessions.json={paths['colab_sessions']}")
+
+    assignments = (
+        list(list_assignments_fn() or [])
+        if list_assignments_fn is not None
+        else _fetch_live_listed_assignments(root_dir=root_dir, client=client, env=env)
+    )
+    if not assignments:
+        raise LookupError("当前云端没有在线的 Colab 实例可供收编。")
+
+    store = StateStore(str(paths["colab_sessions"]))
+    existing_map = store.list()
+    existing_by_ep = {st.endpoint: name for name, st in existing_map.items() if st.endpoint}
+
+    req_ep = (endpoint or "").strip()
+    req_gpu = (gpu or "").strip().upper()
+
+    chosen_raw = None
+    chosen_meta: dict[str, Any] | None = None
+
+    if req_ep:
+        for item in assignments:
+            meta = _extract_assignment_meta(item)
+            if meta["endpoint"] == req_ep:
+                chosen_raw = item
+                chosen_meta = meta
+                break
+        if chosen_raw is None:
+            raise LookupError(f"未在云端在线实例中找到 endpoint={req_ep}。")
+    else:
+        # Prefer untracked orphan assignments first, matching requested GPU if specified
+        untracked = []
+        tracked = []
+        for item in assignments:
+            meta = _extract_assignment_meta(item)
+            if not meta["endpoint"]:
+                continue
+            if req_gpu and meta["accelerator"] != req_gpu:
+                continue
+            if meta["endpoint"] in existing_by_ep:
+                tracked.append((item, meta))
+            else:
+                untracked.append((item, meta))
+        pool = untracked or tracked
+        if not pool:
+            hint = f"（筛选卡型 {req_gpu}）" if req_gpu else ""
+            raise LookupError(f"未找到可收编的在线云端实例{hint}。")
+        chosen_raw, chosen_meta = pool[0]
+
+    assert chosen_raw is not None and chosen_meta is not None
+    tok, url, exp = _extract_proxy_fields(chosen_raw)
+    if not tok or not url:
+        raise RuntimeError(
+            f"实例 {chosen_meta['endpoint']} 缺少 runtimeProxyInfo 代理凭证，暂时无法收编接管。"
+        )
+
+    ep = chosen_meta["endpoint"]
+    acc = chosen_meta["accelerator"]
+    already_tracked = ep in existing_by_ep
+    if session_name and session_name.strip():
+        final_name = session_name.strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", final_name):
+            raise ValueError("自定义会话名称仅支持字母、数字、下划线和连字符（最长 64 字符）。")
+    elif already_tracked:
+        final_name = existing_by_ep[ep]
+    else:
+        acc_slug = "cpu" if acc == "NONE" else acc.lower()
+        ep_clean = re.sub(r"[^A-Za-z0-9]", "", ep).lower()
+        suffix = ep_clean[-6:] if len(ep_clean) >= 6 else uuid.uuid4().hex[:6]
+        final_name = f"host-{acc_slug}-{suffix}"
+        if final_name in existing_map and existing_map[final_name].endpoint != ep:
+            final_name = f"host-{acc_slug}-{uuid.uuid4().hex[:6]}"
+
+    prev = existing_map.get(final_name)
+    state_obj = SessionState(
+        name=final_name,
+        token=tok,
+        url=url,
+        endpoint=ep,
+        token_expires_at=exp,
+        variant=chosen_meta["variant"],
+        accelerator=acc,
+        machine_shape=chosen_meta["machine_shape"],
+        kernel_id=prev.kernel_id if (prev and prev.endpoint == ep) else None,
+        session_id=prev.session_id if (prev and prev.endpoint == ep) else None,
+        last_execution=prev.last_execution if (prev and prev.endpoint == ep) else None,
+        running=prev.running if (prev and prev.endpoint == ep) else None,
+    )
+    store.add(state_obj)
+
+    return {
+        "ok": True,
+        "already_tracked": already_tracked,
+        "session": final_name,
+        "endpoint": ep,
+        "accelerator": acc,
+        "variant": chosen_meta["variant"],
+        "machine_shape": chosen_meta["machine_shape"],
+        "token_expires_at": exp.isoformat() if isinstance(exp, datetime.datetime) else None,
+    }
+
+
+def refresh_session_proxy_token(
+    session_or_endpoint: str,
+    *,
+    root_dir: Path | None = None,
+    client: Any | None = None,
+    list_assignments_fn: Callable[[], list[Any]] | None = None,
+    env: dict[str, str] | None = None,
+    min_ttl_seconds: int = 600,
+) -> dict[str, Any]:
+    """Refresh ``runtimeProxyInfo`` token & URL in ``sessions.json`` before executing remote commands.
+
+    Prevents HTTP 401/403 proxy token expiry after ~1 hour on adopted/long-running sessions.
+    """
+    from colab_cli.state import StateStore
+
+    target = (session_or_endpoint or "").strip()
+    if not target:
+        return {"refreshed": False, "reason": "empty_target"}
+
+    paths = ensure_runtime_dirs(root_dir)
+    store = StateStore(str(paths["colab_sessions"]))
+    existing = store.list()
+
+    matched_state = existing.get(target)
+    if matched_state is None:
+        for st in existing.values():
+            if st.endpoint == target:
+                matched_state = st
+                break
+    if matched_state is None:
+        return {"refreshed": False, "reason": "session_not_tracked"}
+
+    try:
+        assignments = (
+            list(list_assignments_fn() or [])
+            if list_assignments_fn is not None
+            else _fetch_live_listed_assignments(root_dir=root_dir, client=client, env=env)
+        )
+    except Exception as exc:
+        return {"refreshed": False, "reason": "fetch_failed", "error": redact_secrets(str(exc))}
+
+    for item in assignments:
+        meta = _extract_assignment_meta(item)
+        if meta["endpoint"] != matched_state.endpoint:
+            continue
+        tok, url, exp = _extract_proxy_fields(item)
+        if not tok or not url:
+            return {"refreshed": False, "reason": "missing_proxy_info", "session": matched_state.name}
+
+        needs_update = (
+            tok != matched_state.token
+            or url != matched_state.url
+            or matched_state.token_expires_at is None
+        )
+        if not needs_update and isinstance(matched_state.token_expires_at, datetime.datetime):
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            exp_dt = matched_state.token_expires_at
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+            if (exp_dt - now_utc).total_seconds() <= float(min_ttl_seconds):
+                needs_update = True
+
+        if needs_update:
+            updated = matched_state.model_copy(
+                update={
+                    "token": tok,
+                    "url": url,
+                    "token_expires_at": exp,
+                    "accelerator": meta["accelerator"] or matched_state.accelerator,
+                    "machine_shape": meta["machine_shape"] or matched_state.machine_shape,
+                }
+            )
+            store.add(updated)
+            return {
+                "refreshed": True,
+                "session": updated.name,
+                "endpoint": updated.endpoint,
+                "token_expires_at": exp.isoformat() if isinstance(exp, datetime.datetime) else None,
+            }
+        return {
+            "refreshed": False,
+            "reason": "still_fresh",
+            "session": matched_state.name,
+            "endpoint": matched_state.endpoint,
+        }
+
+    return {
+        "refreshed": False,
+        "reason": "endpoint_not_online",
+        "session": matched_state.name,
+        "endpoint": matched_state.endpoint,
+    }
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    _silent_refresh_in_isolated_env(paths, env)
+    try:
+        info = adopt_orphan_session(
+            endpoint=args.endpoint,
+            gpu=args.gpu,
+            session_name=args.session,
+            root_dir=paths["root"],
+            env=env,
+        )
+    except Exception as exc:
+        msg = redact_secrets(str(exc))
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg}, indent=2, ensure_ascii=False))
+        else:
+            print(f"[colab-pilot] 收编孤儿实例失败：{msg}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if args.json:
+        print(json.dumps(redact_obj(info), indent=2, ensure_ascii=False))
+    else:
+        action_txt = "已刷新并同步" if info["already_tracked"] else "已成功收编接管"
+        print("=" * 66)
+        print(f"  Colab Local Pilot — 云端显卡{action_txt}")
+        print("=" * 66)
+        print(f"  本地会话名 : {info['session']}")
+        print(f"  云端端点   : {info['endpoint']}")
+        print(f"  显卡规格   : {info['accelerator']} ({info['machine_shape']})")
+        print(f"  凭证过期于 : {info.get('token_expires_at') or '自动续鲜保护中'}")
+        print("  后续可直接 : colab-pilot job submit -s " + info["session"] + " ...")
+        print("=" * 66)
+    return EXIT_OK
+
+
+def cmd_host_bundle(args: argparse.Namespace) -> int:
+    from colab_pilot_relay import (
+        DEFAULT_HOST_BUNDLE_DIR,
+        build_host_bundle,
+        load_relay_config,
+    )
+
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+        if k in env:
+            os.environ[k] = env[k]
+
+    if args.build:
+        try:
+            res = build_host_bundle(
+                root_dir=paths["root"],
+                output_dir=args.output,
+                init_github=not args.offline,
+            )
+        except Exception as exc:
+            msg = redact_secrets(str(exc))
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, indent=2, ensure_ascii=False))
+            else:
+                print(f"[colab-pilot] 生成主机代开卡一键安装包失败：{msg}", file=sys.stderr)
+            return EXIT_ERROR
+
+        if args.json:
+            print(json.dumps(redact_obj(res), indent=2, ensure_ascii=False))
+        else:
+            print("=" * 68)
+            print("  Colab Local Pilot V4 — 主机真 Chrome 代开卡一键安装包已生成")
+            print("=" * 68)
+            print(f"  傻瓜包目录 : {res['output_dir']}")
+            print(f"  一键脚本   : {res['installer_cmd']}")
+            print(f"  扩展目录   : {res['extension_dir']}")
+            print(f"  私人中继仓 : {res['repo']} (孤儿分支: {res['branch']})")
+            if res.get("github_branch"):
+                gb = res["github_branch"]
+                print(f"  分支初始化 : {'新建孤儿分支成功' if gb.get('created') else '孤儿分支已就绪'} (sha={str(gb.get('sha') or '')[:10]})")
+            print("  零泄漏确认 : 真实 Token 仅写入 _runtime/auth/ 与上述本地主机包，Git 仓库零密钥！")
+            print("=" * 68)
+        return EXIT_OK
+
+    cfg = load_relay_config(paths["root"])
+    out_dir = Path(args.output).resolve() if args.output else DEFAULT_HOST_BUNDLE_DIR.resolve()
+    info = {
+        "configured": cfg is not None,
+        "repo": cfg["repo"] if cfg else None,
+        "branch": cfg["branch"] if cfg else "pilot-host-relay",
+        "bundle_dir": str(out_dir),
+        "bundle_ready": (out_dir / "chrome_extension" / "relay_config.json").is_file()
+        and (out_dir / "一键安装主机代开卡助手.cmd").is_file(),
+    }
+    if args.json:
+        print(json.dumps(redact_obj(info), indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"[colab-pilot] 主机中继配置={'已就绪' if info['configured'] else '未初始化'} | "
+            f"仓库={info['repo'] or '-'} ({info['branch']}) | "
+            f"傻瓜包={'已生成' if info['bundle_ready'] else '未生成'} -> {info['bundle_dir']}"
+        )
+    return EXIT_OK
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
@@ -2691,6 +3111,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--id", required=True, help="队列项 ID（如 q-xxxxxxxx）")
     p_qc.add_argument("--json", action="store_true", help="输出 JSON")
     p_qc.set_defaults(func=cmd_queue)
+
+    # adopt (V4 orphan session adoption)
+    p_adopt = sub.add_parser("adopt", help="将云端孤儿机/浏览器网页开启的显卡一键收编为本机完全受控会话")
+    p_adopt.add_argument("--endpoint", default=None, help="可选：指定云端实例 endpoint（如 m-s-xxxx）")
+    p_adopt.add_argument("--gpu", default=None, choices=SUPPORTED_GPUS, type=str.upper, help="可选：按卡型筛选待收编实例")
+    p_adopt.add_argument("-s", "--session", default=None, help="可选：自定义收编后的本地会话名称")
+    p_adopt.add_argument("--json", action="store_true", help="输出 JSON")
+    p_adopt.set_defaults(func=cmd_adopt)
+
+    # host-bundle (V4 host Chrome extension one-click package builder)
+    p_hb = sub.add_parser("host-bundle", help="初始化 GitHub 孤儿中继分支并生成主机真 Chrome 代开卡傻瓜一键安装包")
+    hb_grp = p_hb.add_mutually_exclusive_group()
+    hb_grp.add_argument("--build", action="store_true", help="初始化 pilot-host-relay 孤儿分支并生成主机一键安装包")
+    hb_grp.add_argument("--status", action="store_true", help="查看当前主机中继配置与傻瓜包状态")
+    p_hb.add_argument("--output", default=None, help="可选：自定义安装包输出目录（严禁指向 C 盘，默认 D:\\Orca-main\\主机代开卡一键安装包）")
+    p_hb.add_argument("--offline", action="store_true", help="仅本地生成安装包，跳过联网检查/初始化 GitHub 孤儿分支")
+    p_hb.add_argument("--json", action="store_true", help="输出 JSON")
+    p_hb.set_defaults(func=cmd_host_bundle)
 
     # stop
     p_stop = sub.add_parser("stop", help="一键退卡止损，释放指定或全部活跃 Colab 实例")

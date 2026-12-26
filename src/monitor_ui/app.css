@@ -1280,3 +1280,53 @@ body.drawer-open { overflow: hidden; }
 .files-list li { padding: 9px 12px; gap: 10px; }
 .files-list .file-name { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files-list .file-meta { font: 11px var(--mono); color: var(--muted-foreground); }
+
+/* V4 Host Chrome Relay Pill & Dual-Channel Watch Selector */
+.host-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px;
+  border-radius: 999px; font: 500 11.5px var(--sans); white-space: nowrap;
+  border: 1px solid var(--border); background: var(--muted); color: var(--soft-foreground);
+  transition: background-color 0.15s, border-color 0.15s;
+}
+.host-pill:hover { background: var(--accent); color: var(--foreground); }
+.host-pill.online {
+  border-color: color-mix(in oklab, var(--success) 42%, var(--border));
+  background: color-mix(in oklab, var(--success-soft) 85%, var(--card));
+  color: var(--success);
+}
+@media (max-width: 960px) { .host-pill { display: none; } }
+
+.channel-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.channel-card {
+  display: flex; flex-direction: column; gap: 4px; text-align: left; padding: 11px 13px;
+  border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card);
+  transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+}
+.channel-card:hover { border-color: var(--border-strong); background: color-mix(in oklab, var(--muted) 45%, var(--card)); }
+.channel-card[aria-checked="true"] {
+  border-color: var(--primary);
+  background: color-mix(in oklab, var(--success-soft) 45%, var(--card));
+  box-shadow: 0 0 0 1px var(--primary);
+}
+.channel-card-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.channel-name { font-weight: 650; font-size: 13px; color: var(--foreground); }
+.channel-badge {
+  display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; border: 1px solid var(--border);
+}
+.channel-badge.ok {
+  color: var(--success); background: var(--success-soft);
+  border-color: color-mix(in oklab, var(--success) 38%, var(--border));
+}
+.channel-badge.muted { color: var(--muted-foreground); background: var(--muted); }
+.channel-desc { font-size: 12px; color: var(--soft-foreground); line-height: 1.45; }
+
+.wm-host-extras { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.wm-host-offline-tip {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 9px 12px; border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in oklab, var(--warning) 35%, var(--border));
+  background: color-mix(in oklab, var(--warning-soft) 70%, var(--card));
+  font-size: 12px; color: var(--soft-foreground); line-height: 1.45;
+}
+.adopt-btn { font-weight: 600; }

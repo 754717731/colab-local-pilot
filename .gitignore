@@ -1,6 +1,12 @@
 # Isolated zero-C-drive runtime (venvs, caches, upstream clones, logs, auth tokens)
 _runtime/
 
+# Generated host Chrome bundles (contain real relay credentials — never commit)
+host_chrome_bundle/
+host_chrome_bundle*/
+主机代开卡一键安装包/
+*relay_config*.local*
+
 # Secrets, tokens, environment files & credentials (never commit)
 *.env
 .env

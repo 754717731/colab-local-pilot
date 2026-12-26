@@ -1,0 +1,756 @@
+"use strict";
+
+/**
+ * Colab Pilot V4 — Host Chrome MV3 Service Worker (background.js)
+ *
+ * Six Anti-Ban Iron Laws hardcoded:
+ *  1. Zero requests to Google when idle (no active acquire command => never open/poll Colab).
+ *  2. Poll GitHub private orphan branch command.json via If-None-Match ETag (HTTP 304 = 0 quota).
+ *  3. Refresh host_status.json heartbeat every 3 minutes (or immediately on state transitions) with 409 SHA retry.
+ *  4. Zero automation fingerprints: no chrome.debugger, no CDP, no webdriver hacks; single reused controlled tab.
+ *  5. Genuine random 120~180s retry intervals via chrome.alarms; strictly bounded by max_attempts.
+ *  6. Immediate circuit-breaker halt (needs_human_attention) on login redirect / CAPTCHA / terms gate.
+ */
+
+const STORAGE_KEY = "colab_pilot_host_state_v4";
+const ALARM_POLL = "pilot_poll";
+const ALARM_RETRY = "pilot_retry";
+const ALARM_T4_WARM = "pilot_t4_warm";
+
+const HEARTBEAT_INTERVAL_MS = 180 * 1000;
+const MIN_RETRY_FLOOR_SEC = 120;
+const MIN_RETRY_SPAN_SEC = 10;
+const HIGH_MEM_GPUS = new Set(["A100", "T4"]);
+const SUPPORTED_GPUS = new Set(["A100", "H100", "L4", "T4", "G4"]);
+const COLAB_CREATE_URL = "https://colab.research.google.com/?hl=en#create=true";
+const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
+
+let _cfgCache = null;
+let _opChain = Promise.resolve();
+
+function serialize(fn) {
+  const next = _opChain.then(fn, fn);
+  _opChain = next.catch(() => {});
+  return next;
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function shortChromeUa() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : "";
+  const m = ua.match(/Chrome\/([\d.]+)/);
+  const ver = m ? `Chrome/${m[1].split(".")[0]}` : "Chrome";
+  const plat = /Windows/i.test(ua) ? "Windows" : (/Mac/i.test(ua) ? "macOS" : "Desktop");
+  return `${ver} ${plat}`;
+}
+
+function redactSecrets(text, cfg) {
+  let out = String(text ?? "");
+  if (cfg?.token) out = out.split(cfg.token).join("***TOKEN***");
+  if (cfg?.relay_secret) out = out.split(cfg.relay_secret).join("***TOKEN***");
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, "***TOKEN***");
+  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "***TOKEN***");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}/gi, "$1***TOKEN***");
+  return out;
+}
+
+function defaultState() {
+  return {
+    relayOk: false,
+    relayError: null,
+    paused: false,
+    cmdEtag: null,
+    statusSha: null,
+    lastHeartbeatMs: 0,
+    lastHandledCmdId: null,
+    activeCmd: null,
+    controlledTabId: null,
+    t4Warmed: false,
+    state: "idle",
+    attempt: 0,
+    maxAttempts: 30,
+    targetGpu: null,
+    nextWaitSec: null,
+    nextAttemptAt: null,
+    lastMessage: "主机 Chrome 助手已就绪（闲时对 Google 零请求）",
+    events: [],
+  };
+}
+
+async function loadState() {
+  const raw = await chrome.storage.local.get(STORAGE_KEY);
+  return { ...defaultState(), ...(raw?.[STORAGE_KEY] || {}) };
+}
+
+async function saveState(st) {
+  await chrome.storage.local.set({ [STORAGE_KEY]: st });
+}
+
+function pushEvent(st, stateName, message, cfg) {
+  const safeMsg = redactSecrets(message, cfg);
+  st.state = stateName;
+  st.lastMessage = safeMsg;
+  const evs = Array.isArray(st.events) ? st.events.slice(-14) : [];
+  evs.push({
+    at: nowIso(),
+    state: stateName,
+    attempt: Number(st.attempt || 0),
+    message: safeMsg,
+  });
+  st.events = evs;
+}
+
+async function loadRelayConfig() {
+  if (_cfgCache) return _cfgCache;
+  try {
+    const url = chrome.runtime.getURL("relay_config.json");
+    const resp = await fetch(url, { cache: "no-store" });
+    if (!resp.ok) return null;
+    const cfg = await resp.json();
+    const repo = String(cfg?.repo || "").trim();
+    const branch = String(cfg?.branch || "pilot-host-relay").trim() || "pilot-host-relay";
+    const token = String(cfg?.token || "").trim();
+    const relaySecret = String(cfg?.relay_secret || "").trim();
+    const bad = (v) => !v || PLACEHOLDER_MARKERS.some((m) => v.includes(m));
+    if (bad(repo) || bad(token) || bad(relaySecret)) {
+      return null;
+    }
+    _cfgCache = { repo, branch, token, relay_secret: relaySecret };
+    return _cfgCache;
+  } catch {
+    return null;
+  }
+}
+
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function base64ToUtf8(b64) {
+  const bin = atob(String(b64 || "").replace(/\s+/g, ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+async function verifyCommandSignature(cmd, relaySecret) {
+  if (!relaySecret) return true;
+  const sig = String(cmd?.sig || "").trim().toLowerCase();
+  if (!sig) return false;
+  try {
+    const canonical = [
+      String(cmd?.cmd_id || ""),
+      String(cmd?.action || ""),
+      String(cmd?.gpu || ""),
+      String(cmd?.issued_at || ""),
+    ].join("|");
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(relaySecret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
+    const hex = Array.from(new Uint8Array(mac)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (hex.length !== sig.length) return false;
+    let diff = 0;
+    for (let i = 0; i < hex.length; i++) {
+      diff |= hex.charCodeAt(i) ^ sig.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+
+function ghHeaders(cfg, extra = {}) {
+  return {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${cfg.token}`,
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...extra,
+  };
+}
+
+async function fetchCommandWithEtag(cfg, etag) {
+  const url = `https://api.github.com/repos/${cfg.repo}/contents/command.json?ref=${encodeURIComponent(cfg.branch)}`;
+  const extra = {};
+  if (etag) extra["If-None-Match"] = etag;
+  const resp = await fetch(url, { method: "GET", headers: ghHeaders(cfg, extra), cache: "no-store" });
+  if (resp.status === 304) {
+    return { notModified: true, etag, data: null };
+  }
+  if (resp.status === 404) {
+    return { notModified: false, etag: null, data: null };
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} reading command.json`);
+  }
+  const payload = await resp.json();
+  const parsed = JSON.parse(base64ToUtf8(payload.content || ""));
+  const newEtag = resp.headers.get("etag") || etag || null;
+  return { notModified: false, etag: newEtag, data: parsed };
+}
+
+async function fetchFileSha(cfg, path) {
+  const url = `https://api.github.com/repos/${cfg.repo}/contents/${path}?ref=${encodeURIComponent(cfg.branch)}`;
+  const resp = await fetch(url, { method: "GET", headers: ghHeaders(cfg), cache: "no-store" });
+  if (resp.status === 404) return null;
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} reading ${path} sha`);
+  const payload = await resp.json();
+  return payload.sha || null;
+}
+
+function buildStatusPayload(st, cfg) {
+  return {
+    host_online: true,
+    heartbeat_at: nowIso(),
+    chrome_ua_short: shortChromeUa(),
+    active_cmd_id: st.activeCmd?.cmd_id || st.lastHandledCmdId || null,
+    state: st.paused ? "cancelled" : (st.state || "idle"),
+    attempt: Number(st.attempt || 0),
+    max_attempts: Number(st.maxAttempts || 30),
+    target_gpu: st.targetGpu || null,
+    next_wait_sec: st.nextWaitSec ?? null,
+    next_attempt_at: st.nextAttemptAt || null,
+    last_message: redactSecrets(st.lastMessage || "", cfg),
+    events: (st.events || []).slice(-15).map((ev) => ({
+      ...ev,
+      message: redactSecrets(ev.message || "", cfg),
+    })),
+  };
+}
+
+async function pushHostStatus(cfg, st, reason = "heartbeat") {
+  const url = `https://api.github.com/repos/${cfg.repo}/contents/host_status.json`;
+  const payload = buildStatusPayload(st, cfg);
+  const contentB64 = utf8ToBase64(JSON.stringify(payload, null, 2) + "\n");
+
+  for (let tries = 0; tries < 3; tries++) {
+    let sha = st.statusSha;
+    if (!sha) {
+      sha = await fetchFileSha(cfg, "host_status.json");
+    }
+    const body = {
+      message: `host-status: ${payload.state} (${reason})`,
+      content: contentB64,
+      branch: cfg.branch,
+    };
+    if (sha) body.sha = sha;
+
+    const resp = await fetch(url, {
+      method: "PUT",
+      headers: ghHeaders(cfg, { "Content-Type": "application/json; charset=utf-8" }),
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+    if (resp.ok) {
+      const resJson = await resp.json();
+      st.statusSha = resJson?.content?.sha || sha;
+      st.lastHeartbeatMs = Date.now();
+      st.relayOk = true;
+      st.relayError = null;
+      return true;
+    }
+    if ((resp.status === 409 || resp.status === 422) && tries < 2) {
+      st.statusSha = null;
+      continue;
+    }
+    throw new Error(`HTTP ${resp.status} writing host_status.json`);
+  }
+  return false;
+}
+
+async function clearTaskAlarms() {
+  await Promise.all([
+    chrome.alarms.clear(ALARM_RETRY),
+    chrome.alarms.clear(ALARM_T4_WARM),
+  ]);
+}
+
+function drawRandomWaitSec(cmd) {
+  const minSec = Math.max(MIN_RETRY_FLOOR_SEC, Number(cmd?.min_interval_sec) || MIN_RETRY_FLOOR_SEC);
+  const maxSec = Math.max(minSec + MIN_RETRY_SPAN_SEC, Number(cmd?.max_interval_sec) || 180);
+  const wait = minSec + Math.random() * (maxSec - minSec);
+  return { minSec, maxSec, waitSec: Math.round(wait * 10) / 10 };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 25000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab?.url && tab.url.includes("accounts.google.com")) {
+        return { tab, needsHuman: true };
+      }
+      if (tab?.status === "complete") {
+        return { tab, needsHuman: false };
+      }
+    } catch {
+      return { tab: null, needsHuman: false };
+    }
+    await sleep(600);
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return { tab, needsHuman: Boolean(tab?.url?.includes("accounts.google.com")) };
+  } catch {
+    return { tab: null, needsHuman: false };
+  }
+}
+
+async function ensureControlledColabTab(st) {
+  // Reuse existing single controlled tab whenever possible (NEVER spawn tab floods!)
+  if (typeof st.controlledTabId === "number") {
+    try {
+      const existing = await chrome.tabs.get(st.controlledTabId);
+      if (existing && existing.id != null) {
+        if (existing.url && existing.url.includes("accounts.google.com")) {
+          return { tabId: existing.id, needsHuman: true };
+        }
+        if (existing.url && existing.url.startsWith("https://colab.research.google.com/")) {
+          await chrome.tabs.update(existing.id, { active: true });
+          return { tabId: existing.id, needsHuman: false };
+        }
+        await chrome.tabs.update(existing.id, { url: COLAB_CREATE_URL, active: true });
+        const loaded = await waitForTabComplete(existing.id);
+        return { tabId: existing.id, needsHuman: loaded.needsHuman };
+      }
+    } catch {
+      st.controlledTabId = null;
+    }
+  }
+
+  const created = await chrome.tabs.create({ url: COLAB_CREATE_URL, active: true });
+  st.controlledTabId = created.id;
+  await saveState(st);
+  const loaded = await waitForTabComplete(created.id);
+  return { tabId: created.id, needsHuman: loaded.needsHuman };
+}
+
+async function sendMessageWithInjectFallback(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch {
+    // Content script may not have attached yet on freshly created tab; inject once safely.
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["colab_content.js"],
+    });
+    await sleep(800);
+    return await chrome.tabs.sendMessage(tabId, message);
+  }
+}
+
+async function scheduleRandomRetry(cfg, st, reasonMsg) {
+  const cmd = st.activeCmd;
+  if (!cmd) return;
+  if (st.attempt >= st.maxAttempts) {
+    await clearTaskAlarms();
+    st.nextWaitSec = null;
+    st.nextAttemptAt = null;
+    pushEvent(st, "exhausted", `已达最大尝试次数 ${st.maxAttempts}，未抢到 ${st.targetGpu}，安全收工。`, cfg);
+    await saveState(st);
+    await pushHostStatus(cfg, st, "exhausted");
+    return;
+  }
+
+  const { minSec, maxSec, waitSec } = drawRandomWaitSec(cmd);
+  const whenMs = Date.now() + Math.round(waitSec * 1000);
+  st.nextWaitSec = waitSec;
+  st.nextAttemptAt = new Date(whenMs).toISOString();
+  pushEvent(
+    st,
+    "waiting_random",
+    `${reasonMsg}；本轮随机等待 ${waitSec} 秒（${minSec}~${maxSec}s 区间）后进行第 ${st.attempt + 1}/${st.maxAttempts} 轮尝试`,
+    cfg
+  );
+  await saveState(st);
+  await chrome.alarms.create(ALARM_RETRY, { when: whenMs });
+  await pushHostStatus(cfg, st, "waiting_random");
+}
+
+async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
+  const cmd = st.activeCmd;
+  if (!cmd || cmd.action !== "acquire" || st.paused) {
+    return;
+  }
+  if (st.state === "needs_human_attention" || st.state === "connected" || st.state === "cancelled" || st.state === "exhausted") {
+    return;
+  }
+
+  const targetGpu = SUPPORTED_GPUS.has(String(cmd.gpu || "").toUpperCase())
+    ? String(cmd.gpu).toUpperCase()
+    : "A100";
+  const effectiveHighMem = HIGH_MEM_GPUS.has(targetGpu) && Boolean(cmd.high_mem);
+  const wantWarmT4 = Boolean(cmd.warm_t4_first) && targetGpu !== "T4";
+
+  st.targetGpu = targetGpu;
+  st.maxAttempts = Math.max(1, Math.min(200, Number(cmd.max_attempts) || 30));
+  st.nextWaitSec = null;
+  st.nextAttemptAt = null;
+
+  if (!fromWarmAlarm) {
+    st.attempt = Number(st.attempt || 0) + 1;
+  }
+
+  pushEvent(
+    st,
+    "opening_tab",
+    fromWarmAlarm
+      ? `T4 暖机完成，准备在原标签页热切至 ${targetGpu}${effectiveHighMem ? "（高内存）" : ""}...`
+      : `主机 Chrome 正在第 ${st.attempt}/${st.maxAttempts} 轮准备申请 ${targetGpu}${effectiveHighMem ? "（高内存）" : ""}...`,
+    cfg
+  );
+  await saveState(st);
+  await pushHostStatus(cfg, st, "opening_tab");
+
+  const tabInfo = await ensureControlledColabTab(st);
+  if (tabInfo.needsHuman) {
+    await clearTaskAlarms();
+    pushEvent(
+      st,
+      "needs_human_attention",
+      "检测到 Colab 跳转至 Google 登录页（accounts.google.com），已立即停机护号，请人工登录主机 Chrome 后重试！",
+      cfg
+    );
+    await saveState(st);
+    await pushHostStatus(cfg, st, "needs_human_attention");
+    return;
+  }
+
+  // Wait briefly for Colab shell & Shadow DOM components to settle naturally
+  await sleep(2200 + Math.floor(Math.random() * 1400));
+
+  // Optional Step 1: Warm T4 first, then hot-switch to target GPU after 35~50s random delay
+  if (wantWarmT4 && !st.t4Warmed && !fromWarmAlarm) {
+    pushEvent(st, "warming_t4", `第 ${st.attempt}/${st.maxAttempts} 轮：先连接 T4 暖机以提升热切 ${targetGpu} 命中率...`, cfg);
+    await saveState(st);
+    await pushHostStatus(cfg, st, "warming_t4");
+
+    let warmRes = null;
+    try {
+      warmRes = await sendMessageWithInjectFallback(tabInfo.tabId, {
+        type: "PILOT_SELECT_AND_CONNECT",
+        gpu: "T4",
+        highMem: false,
+        isWarmT4: true,
+        isHotSwitch: false,
+      });
+    } catch (err) {
+      warmRes = { ok: false, reason: "script_error", message: String(err?.message || err) };
+    }
+
+    if (warmRes?.reason === "needs_human_attention") {
+      await clearTaskAlarms();
+      pushEvent(st, "needs_human_attention", warmRes.message || "检测到验证或服务条款拦截，已立即停机护号！", cfg);
+      await saveState(st);
+      await pushHostStatus(cfg, st, "needs_human_attention");
+      return;
+    }
+
+    if (warmRes?.ok) {
+      st.t4Warmed = true;
+      const warmWaitSec = Math.round((35 + Math.random() * 15) * 10) / 10;
+      const whenMs = Date.now() + Math.round(warmWaitSec * 1000);
+      st.nextWaitSec = warmWaitSec;
+      st.nextAttemptAt = new Date(whenMs).toISOString();
+      pushEvent(st, "warming_t4", `已成功连上 T4 暖机，自然等待 ${warmWaitSec} 秒后热切至 ${targetGpu}...`, cfg);
+      await saveState(st);
+      await chrome.alarms.create(ALARM_T4_WARM, { when: whenMs });
+      await pushHostStatus(cfg, st, "warming_t4");
+      return;
+    }
+    // If T4 itself was unavailable, fall through and try target GPU directly in this round
+  }
+
+  pushEvent(
+    st,
+    "selecting_gpu",
+    `第 ${st.attempt}/${st.maxAttempts} 轮：正在选择 ${targetGpu}${effectiveHighMem ? " + High-RAM" : ""} 并点击连接...`,
+    cfg
+  );
+  await saveState(st);
+  await pushHostStatus(cfg, st, "selecting_gpu");
+
+  let res = null;
+  try {
+    res = await sendMessageWithInjectFallback(tabInfo.tabId, {
+      type: "PILOT_SELECT_AND_CONNECT",
+      gpu: targetGpu,
+      highMem: effectiveHighMem,
+      isWarmT4: false,
+      isHotSwitch: Boolean(st.t4Warmed),
+    });
+  } catch (err) {
+    res = { ok: false, reason: "script_error", message: String(err?.message || err) };
+  }
+
+  if (res?.reason === "needs_human_attention") {
+    await clearTaskAlarms();
+    pushEvent(st, "needs_human_attention", res.message || "检测到验证/未登录/服务条款拦截，已立即停机护号！", cfg);
+    await saveState(st);
+    await pushHostStatus(cfg, st, "needs_human_attention");
+    return;
+  }
+
+  if (res?.ok) {
+    await clearTaskAlarms();
+    st.nextWaitSec = null;
+    st.nextAttemptAt = null;
+    st.t4Warmed = false;
+    pushEvent(
+      st,
+      "connected",
+      `🎉 主机 Chrome 已成功连上 ${targetGpu}！等待本机 :8765 自动收编接管并核验真卡。`,
+      cfg
+    );
+    await saveState(st);
+    await pushHostStatus(cfg, st, "connected");
+    return;
+  }
+
+  const reason = res?.reason || "capacity_unavailable";
+  if (reason === "capacity_disabled_in_dialog") {
+    await scheduleRandomRetry(cfg, st, `${targetGpu} 在运行时弹窗中暂不可选（置灰缺卡）`);
+    return;
+  }
+  if (reason === "capacity_unavailable" || reason === "connect_timeout") {
+    await scheduleRandomRetry(cfg, st, res?.message || `${targetGpu} 当前云端缺卡（已点取消，绝未连无卡模式）`);
+    return;
+  }
+
+  // Non-fatal UI/network glitch -> retry safely within random 120~180s window
+  await scheduleRandomRetry(cfg, st, `本轮操作未完成（${res?.message || reason}），将按安全随机节奏重试`);
+}
+
+async function handleIncomingCommand(cfg, st, cmd) {
+  if (!cmd || !cmd.cmd_id) return;
+  if (cmd.cmd_id === st.lastHandledCmdId) return;
+
+  const validSig = await verifyCommandSignature(cmd, cfg.relay_secret);
+  if (!validSig) {
+    pushEvent(st, st.state || "idle", `安全拦截：忽略签名校验未通过的指令 (${cmd.cmd_id})`, cfg);
+    st.lastHandledCmdId = cmd.cmd_id;
+    await saveState(st);
+    await pushHostStatus(cfg, st, "sig_rejected");
+    return;
+  }
+
+  st.lastHandledCmdId = cmd.cmd_id;
+  const action = String(cmd.action || "idle").toLowerCase();
+
+  if (action === "idle") {
+    await saveState(st);
+    return;
+  }
+
+  if (action === "ping") {
+    pushEvent(st, st.state || "idle", "收到本机 :8765 心跳自检指令，主机真 Chrome 在线正常。", cfg);
+    await saveState(st);
+    await pushHostStatus(cfg, st, "ping");
+    return;
+  }
+
+  if (action === "cancel") {
+    await clearTaskAlarms();
+    st.activeCmd = null;
+    st.t4Warmed = false;
+    st.nextWaitSec = null;
+    st.nextAttemptAt = null;
+    pushEvent(st, "cancelled", "已收到取消指令，停止所有重试定时器（现有已连上的显卡不受影响）。", cfg);
+    await saveState(st);
+    await pushHostStatus(cfg, st, "cancelled");
+    return;
+  }
+
+  if (action === "close_tab") {
+    await clearTaskAlarms();
+    st.activeCmd = null;
+    st.t4Warmed = false;
+    st.nextWaitSec = null;
+    st.nextAttemptAt = null;
+    if (typeof st.controlledTabId === "number") {
+      try {
+        await chrome.tabs.remove(st.controlledTabId);
+      } catch {}
+      st.controlledTabId = null;
+    }
+    pushEvent(st, "idle", "已关闭受控空白 Colab 标签页，主机回到零请求待机状态。", cfg);
+    await saveState(st);
+    await pushHostStatus(cfg, st, "close_tab");
+    return;
+  }
+
+  if (action === "acquire") {
+    await clearTaskAlarms();
+    st.paused = false;
+    st.activeCmd = cmd;
+    st.attempt = 0;
+    st.t4Warmed = false;
+    st.targetGpu = String(cmd.gpu || "A100").toUpperCase();
+    st.maxAttempts = Math.max(1, Math.min(200, Number(cmd.max_attempts) || 30));
+    st.state = "opening_tab";
+    await saveState(st);
+    await executeAcquireStep(cfg, st, { fromWarmAlarm: false });
+  }
+}
+
+async function pollRelayOnce({ forceHeartbeat = false } = {}) {
+  const cfg = await loadRelayConfig();
+  const st = await loadState();
+  if (!cfg) {
+    st.relayOk = false;
+    st.relayError = "尚未注入有效 relay_config.json（请使用一键安装包生成）";
+    await saveState(st);
+    return st;
+  }
+
+  try {
+    const res = await fetchCommandWithEtag(cfg, st.cmdEtag);
+    st.relayOk = true;
+    st.relayError = null;
+    st.cmdEtag = res.etag;
+    await saveState(st);
+
+    if (!res.notModified && res.data) {
+      await handleIncomingCommand(cfg, st, res.data);
+    }
+
+    const elapsed = Date.now() - Number(st.lastHeartbeatMs || 0);
+    if (forceHeartbeat || elapsed >= HEARTBEAT_INTERVAL_MS) {
+      await pushHostStatus(cfg, st, forceHeartbeat ? "manual_ping" : "heartbeat");
+      await saveState(st);
+    }
+  } catch (err) {
+    st.relayOk = false;
+    st.relayError = redactSecrets(err?.message || String(err), cfg);
+    await saveState(st);
+  }
+  return st;
+}
+
+async function ensurePollAlarm() {
+  const existing = await chrome.alarms.get(ALARM_POLL);
+  if (!existing) {
+    await chrome.alarms.create(ALARM_POLL, { periodInMinutes: 0.5 });
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  serialize(async () => {
+    await ensurePollAlarm();
+    await pollRelayOnce({ forceHeartbeat: true });
+  });
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  serialize(async () => {
+    await ensurePollAlarm();
+    await pollRelayOnce({ forceHeartbeat: true });
+  });
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  serialize(async () => {
+    if (alarm.name === ALARM_POLL) {
+      await pollRelayOnce({ forceHeartbeat: false });
+      return;
+    }
+    const cfg = await loadRelayConfig();
+    const st = await loadState();
+    if (!cfg || st.paused) return;
+    if (alarm.name === ALARM_T4_WARM) {
+      await executeAcquireStep(cfg, st, { fromWarmAlarm: true });
+    } else if (alarm.name === ALARM_RETRY) {
+      await executeAcquireStep(cfg, st, { fromWarmAlarm: false });
+    }
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  serialize(async () => {
+    const st = await loadState();
+    if (st.controlledTabId === tabId) {
+      st.controlledTabId = null;
+      await saveState(st);
+    }
+  });
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || !msg.type) return false;
+  if (msg.type === "PILOT_POPUP_GET_STATE") {
+    serialize(async () => {
+      const cfg = await loadRelayConfig();
+      const st = await loadState();
+      return {
+        configured: Boolean(cfg),
+        repo: cfg?.repo || null,
+        branch: cfg?.branch || "pilot-host-relay",
+        relayOk: Boolean(st.relayOk),
+        relayError: st.relayError || null,
+        paused: Boolean(st.paused),
+        state: st.state || "idle",
+        attempt: Number(st.attempt || 0),
+        maxAttempts: Number(st.maxAttempts || 30),
+        targetGpu: st.targetGpu || null,
+        nextWaitSec: st.nextWaitSec ?? null,
+        nextAttemptAt: st.nextAttemptAt || null,
+        lastHeartbeatMs: st.lastHeartbeatMs || 0,
+        lastMessage: st.lastMessage || "",
+        events: (st.events || []).slice(-12),
+      };
+    }).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "PILOT_POPUP_PING_NOW") {
+    serialize(async () => {
+      const st = await pollRelayOnce({ forceHeartbeat: true });
+      return { ok: Boolean(st.relayOk), error: st.relayError || null, state: st.state };
+    }).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "PILOT_POPUP_TOGGLE_PAUSE") {
+    serialize(async () => {
+      const cfg = await loadRelayConfig();
+      const st = await loadState();
+      st.paused = !st.paused;
+      if (st.paused) {
+        await clearTaskAlarms();
+        st.nextWaitSec = null;
+        st.nextAttemptAt = null;
+        pushEvent(st, "cancelled", "已在主机扩展面板点击【紧急暂停】，已停止全部自动尝试。", cfg);
+      } else {
+        pushEvent(st, "idle", "已解除暂停，恢复监听私人加密信箱（闲时对 Google 零请求）。", cfg);
+      }
+      await saveState(st);
+      if (cfg) {
+        try {
+          await pushHostStatus(cfg, st, st.paused ? "manual_pause" : "manual_resume");
+          await saveState(st);
+        } catch {}
+      }
+      return { ok: true, paused: st.paused };
+    }).then(sendResponse);
+    return true;
+  }
+
+  return false;
+});

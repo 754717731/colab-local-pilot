@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Colab Pilot 主机代开卡助手",
+  "version": "4.0.0",
+  "description": "在主机原装已登录 Chrome 内按真人节奏安全代开 Colab GPU，闲时对 Google 零请求，遇验证立即停机护号。",
+  "permissions": [
+    "alarms",
+    "storage",
+    "tabs",
+    "scripting",
+    "background"
+  ],
+  "host_permissions": [
+    "https://api.github.com/*",
+    "https://colab.research.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Colab Pilot 主机代开卡助手",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://colab.research.google.com/*"
+      ],
+      "js": [
+        "colab_content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

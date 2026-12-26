@@ -314,6 +314,15 @@
     completed: ["蹲卡与执行已顺利结束", "ok"],
     completed_with_error: ["执行结束但脚本返回报错", "bad"],
     max_attempts_reached: ["已达最大尝试次数安全退出", "gone"],
+    dispatched: ["已下发至主机 Chrome 信箱", "busy"],
+    opening_tab: ["主机 Chrome 打开受控标签页", "busy"],
+    warming_t4: ["主机 Chrome 正在 T4 暖机", "busy"],
+    selecting_gpu: ["主机 Chrome 正在选卡连接", "busy"],
+    connecting: ["主机 Chrome 正在连接显卡", "busy"],
+    connected: ["主机已连上 · 正在自动收编", "ok"],
+    waiting_random: ["主机防封号 2~3 分钟随机等待", "warn"],
+    needs_human_attention: ["⚠️ 主机遇验证已停机护号", "bad"],
+    exhausted: ["主机已达最大尝试次数收工", "gone"],
   };
   const LIVE = new Set(["busy", "idle", "orphan", "stopping"]);
   const hardware = (s) => [s.accelerator === "NONE" ? "CPU" : s.accelerator, s.machine_shape === "HIGH_RAM" ? "高内存" : null].filter(Boolean).join(" · ");
@@ -433,8 +442,23 @@
       sleepPill.title = `关闭页面超过 ${thr} 秒且无蹲卡/自动断电巡逻/脱机任务时自动零流量休眠；已毫秒唤醒 ${ls.wake_count ?? 0} 次`;
     }
 
+    const hostPill = $("host-pill");
+    if (hostPill) {
+      const hr = pilot.host_relay ?? {};
+      const online = Boolean(hr.host_online);
+      hostPill.className = `host-pill ${online ? "online" : "offline"}`;
+      if (online) {
+        const hbRel = hr.heartbeat_at ? rel(Date.parse(hr.heartbeat_at)) : "刚刚";
+        hostPill.textContent = "🟢 主机 Chrome 助手在线";
+        hostPill.title = `主机真 Chrome 已连通私人加密信箱（${hr.chrome_ua_short || "Chrome"} · 最近心跳 ${hbRel}）· 点击发送自检`;
+      } else {
+        hostPill.textContent = "⚪ 主机助手待装载（点此查看傻瓜包路径）";
+        hostPill.title = `主机傻瓜安装包路径：${hr.bundle_dir || "D:\\Orca-main\\主机代开卡一键安装包"}（点击复制路径）`;
+      }
+    }
+
     for (const v of document.querySelectorAll(".app-version-only")) {
-      v.textContent = `Colab Local Pilot v${pilot.version ?? "0.3.0"} · 内核 v${state.version} · 全中文隔离版`;
+      v.textContent = `Colab Local Pilot v${pilot.version ?? "0.4.0"} · 内核 v${state.version} · 全中文隔离版`;
     }
   }
 
@@ -451,13 +475,52 @@
   const HIGH_MEM_NORMAL_HINT = "仅 A100 与 T4 区分高低内存档；若同时设置了 L4 备选卡，降级到 L4 时后台也会自动去勾防报错。";
   let selectedWatchGpu = store.get("watch_gpu") || "A100";
   if (!GPU_SIM_SPECS[selectedWatchGpu]) selectedWatchGpu = "A100";
+  let selectedWatchChannel = store.get("watch_channel") || "host_chrome";
+  if (!["host_chrome", "local_cli"].includes(selectedWatchChannel)) selectedWatchChannel = "host_chrome";
+  let a100HighMemUserTouched = false;
   let watchNotifyWeb = store.get("watch_notify_web") !== "0";
   let watchNotifyDesktop = store.get("watch_notify_desktop") !== "0";
   let seenAcquiredId = store.get("watch_seen_acquired_id") || null;
+  let seenHostHumanAlertId = null;
   let initialWatcherChecked = false;
   let watchActionBusy = false;
 
   const currentWatcher = () => state?.watcher ?? state?.pilot?.watcher ?? state?.pilot?.watch ?? null;
+  const currentHostRelay = () => state?.pilot?.host_relay ?? null;
+  const effectiveActiveJob = () => {
+    const hr = currentHostRelay();
+    if (hr?.active) {
+      return {
+        source: "host_chrome",
+        running: true,
+        pid: null,
+        state: hr.state || "dispatched",
+        requested_gpu: hr.target_gpu || "A100",
+        current_target_gpu: hr.target_gpu || "A100",
+        fallback_gpu: null,
+        high_mem: Boolean(hr.high_mem),
+        effective_high_mem: Boolean(hr.high_mem),
+        warm_t4_first: Boolean(hr.warm_t4_first),
+        min_interval_sec: hr.min_interval_sec ?? 120,
+        max_interval_sec: hr.max_interval_sec ?? 180,
+        attempt: hr.attempt ?? 0,
+        max_attempts: hr.max_attempts ?? 30,
+        next_wait_sec: hr.next_wait_sec,
+        next_attempt_at: hr.next_attempt_at,
+        last_message: hr.last_message,
+        assigned_gpu: hr.assigned_gpu || null,
+        session: hr.adopted_session || null,
+        nvidia_smi: hr.nvidia_smi || null,
+        acquired_event_id: hr.acquired_event_id || null,
+        acquired_at: hr.acquired_at || null,
+        updated_at: hr.heartbeat_at || null,
+        desktop_notify: hr.desktop_notify !== false,
+      };
+    }
+    const w = currentWatcher();
+    if (w) return { ...w, source: "local_cli" };
+    return null;
+  };
 
   function playAcquiredChime() {
     try {
@@ -505,7 +568,7 @@
     document.body.classList.toggle("modal-open", anyOpen);
   }
 
-  function syncHighMemControl(gpu) {
+  function syncHighMemControl(gpu, { applyA100Default = false } = {}) {
     const g = String(gpu || selectedWatchGpu || "A100").toUpperCase();
     const supported = HIGH_MEM_SUPPORTED_GPUS.has(g);
     const cb = $("watch-high-mem");
@@ -524,16 +587,48 @@
       }
     } else {
       cb.disabled = false;
+      if (applyA100Default && g === "A100" && !a100HighMemUserTouched) {
+        cb.checked = true;
+      }
       if (box) box.classList.remove("is-disabled");
-      if (sub) sub.textContent = "适合大数据集与大模型加载（仅 A100 / T4 可选）";
+      if (sub) sub.textContent = "适合大数据集与大模型加载（选 A100 时默认勾选；仅 A100 / T4 可选）";
       if (hint) {
         hint.textContent = HIGH_MEM_NORMAL_HINT;
         hint.classList.remove("is-guarded");
       }
     }
+    syncWarmT4Control(g);
   }
 
-  function selectWatchGpu(gpu) {
+  function syncWarmT4Control(gpu) {
+    const g = String(gpu || selectedWatchGpu || "A100").toUpperCase();
+    const cb = $("watch-warm-t4");
+    const sub = $("watch-warm-t4-sub");
+    if (!cb) return;
+    if (g === "T4") {
+      cb.checked = false;
+      cb.disabled = true;
+      if (sub) sub.textContent = "当前目标本身就是 T4，已自动跳过暖机步骤。";
+    } else {
+      cb.disabled = false;
+      if (sub) sub.textContent = `先在同标签页快速连接 T4 暖机 35～50 秒，再热切换至 ${g}（遇终止确认弹窗自动点确定）。`;
+    }
+  }
+
+  function selectWatchChannel(ch) {
+    selectedWatchChannel = ch === "local_cli" ? "local_cli" : "host_chrome";
+    store.set("watch_channel", selectedWatchChannel);
+    for (const card of document.querySelectorAll("#watch-channel-grid .channel-card")) {
+      card.setAttribute("aria-checked", String(card.dataset.channel === selectedWatchChannel));
+    }
+    const extras = $("wm-host-extras");
+    if (extras) extras.hidden = selectedWatchChannel !== "host_chrome";
+    const fb = $("watch-fallback");
+    if (fb) fb.disabled = selectedWatchChannel === "host_chrome";
+    renderWatchModalState(effectiveActiveJob());
+  }
+
+  function selectWatchGpu(gpu, { applyA100Default = true } = {}) {
     selectedWatchGpu = GPU_SIM_SPECS[gpu] ? gpu : "A100";
     store.set("watch_gpu", selectedWatchGpu);
     for (const card of document.querySelectorAll("#watch-gpu-grid .gpu-card")) {
@@ -541,32 +636,63 @@
     }
     const fb = $("watch-fallback");
     if (fb && fb.value === selectedWatchGpu) fb.value = "";
-    syncHighMemControl(selectedWatchGpu);
+    syncHighMemControl(selectedWatchGpu, { applyA100Default });
   }
 
   function renderWatchModalState(watcher) {
-    const running = Boolean(watcher?.running);
+    const hr = currentHostRelay();
+    const hostRunning = Boolean(hr?.active);
+    const localRunning = Boolean(currentWatcher()?.running);
+    const running = hostRunning || localRunning;
     const activeBox = $("watch-modal-active");
     activeBox.hidden = !running;
     if (running) {
-      const target = watcher.current_target_gpu || watcher.requested_gpu || "GPU";
-      const att = watcher.attempt ?? 0, maxAtt = watcher.max_attempts ?? 30;
-      $("wm-active-title").textContent = `⏳ 正在后台安全蹲守 ${target}（第 ${att}/${maxAtt} 轮）`;
-      $("wm-active-desc").textContent = watcher.last_message || "正在温和轮询中；停止仅结束等待循环，绝不影响云端在线显卡。";
+      const target = hostRunning
+        ? (hr.target_gpu || "A100")
+        : (watcher?.current_target_gpu || watcher?.requested_gpu || "GPU");
+      const att = hostRunning ? (hr.attempt ?? 0) : (watcher?.attempt ?? 0);
+      const maxAtt = hostRunning ? (hr.max_attempts ?? 30) : (watcher?.max_attempts ?? 30);
+      const prefix = hostRunning ? "🌟 主机真 Chrome 正在代开" : "⏳ 本机命令行正在蹲守";
+      $("wm-active-title").textContent = `${prefix} ${target}（第 ${att}/${maxAtt} 轮）`;
+      $("wm-active-desc").textContent = (hostRunning ? hr.last_message : watcher?.last_message)
+        || "正在温和轮询中；停止仅结束等待循环，绝不影响云端在线显卡。";
+    }
+    const offlineTip = $("wm-host-offline-tip");
+    if (offlineTip) {
+      offlineTip.hidden = selectedWatchChannel !== "host_chrome" || Boolean(hr?.host_online);
+    }
+    const badge = $("wm-host-channel-badge");
+    if (badge) {
+      badge.textContent = hr?.host_online
+        ? "🟢 主机在线 · 强烈推荐 · 0风控"
+        : "强烈推荐 · 0风控 · 绕过命令行503缺陷";
     }
     const submitBtn = $("watch-submit-btn");
     submitBtn.disabled = running || watchActionBusy;
-    submitBtn.textContent = running ? "后台已有蹲卡运行中" : (watchActionBusy ? "正在启动…" : "🎯 开始安全蹲卡");
+    if (running) {
+      submitBtn.textContent = hostRunning ? "主机 Chrome 正在代开中" : "后台已有蹲卡运行中";
+    } else if (watchActionBusy) {
+      submitBtn.textContent = "正在下发指令…";
+    } else {
+      submitBtn.textContent = selectedWatchChannel === "host_chrome"
+        ? "🌟 通知主机 Chrome 安全代开卡"
+        : "🎯 开始本机命令行蹲卡";
+    }
   }
 
   function openWatchModal() {
     hideTip();
     $("watch-form-error").hidden = true;
     $("watch-form-error").textContent = "";
-    selectWatchGpu(selectedWatchGpu);
+    const hr = currentHostRelay();
+    if (hr?.host_online) {
+      selectedWatchChannel = "host_chrome";
+    }
+    selectWatchChannel(selectedWatchChannel);
+    selectWatchGpu(selectedWatchGpu, { applyA100Default: true });
     $("watch-notify-web").checked = watchNotifyWeb;
     $("watch-notify-desktop").checked = watchNotifyDesktop;
-    renderWatchModalState(currentWatcher());
+    renderWatchModalState(effectiveActiveJob());
     $("watch-modal-scrim").hidden = false;
     $("watch-modal").hidden = false;
     syncBodyModalLock();
@@ -649,12 +775,16 @@
   }
 
   function updateWatchCountdown() {
-    const w = currentWatcher();
+    const w = effectiveActiveJob();
     const elNode = $("wlb-countdown");
     if (!elNode || !w || !w.running) return;
     if (w.next_attempt_at) {
       const waitNote = w.next_wait_sec != null ? `（本轮随机抽中 ${Number(w.next_wait_sec).toFixed(1)}s）` : "";
       elNode.textContent = `${formatCountdown(w.next_attempt_at)}${waitNote}`;
+    } else if (w.source === "host_chrome") {
+      elNode.textContent = w.state === "connected"
+        ? "主机已连上显卡，本机正在自动收编接管与核验…"
+        : `主机真 Chrome 执行中（${(WATCH_STATE[w.state] ?? [w.state])[0]}）…`;
     } else if (w.state === "verifying_gpu") {
       elNode.textContent = "正在通过 nvidia-smi 核验物理真卡…";
     } else if (w.state === "reconciling") {
@@ -668,8 +798,11 @@
   setInterval(updateWatchCountdown, 1000);
 
   function renderWatchUI(watcher) {
-    const running = Boolean(watcher?.running);
-    const target = watcher?.current_target_gpu || watcher?.requested_gpu || "GPU";
+    const hr = currentHostRelay();
+    const eff = effectiveActiveJob() || watcher;
+    const isHost = eff?.source === "host_chrome" && Boolean(hr?.active);
+    const running = Boolean(eff?.running);
+    const target = eff?.current_target_gpu || eff?.requested_gpu || "GPU";
 
     for (const btn of document.querySelectorAll("[data-watch-trigger]")) {
       if (btn.classList.contains("watch-cta")) {
@@ -677,7 +810,7 @@
         const textNode = btn.querySelector(".watch-cta-text");
         if (textNode) {
           textNode.textContent = running
-            ? `⏳ 正在蹲守 ${target}...（点击查看/停止）`
+            ? (isHost ? `🌟 主机 Chrome 正在代开 ${target}...` : `⏳ 正在蹲守 ${target}...（点击查看/停止）`)
             : "🎯 安全蹲卡 / 申请显卡";
         }
       }
@@ -687,38 +820,66 @@
     if (banner) {
       banner.hidden = !running;
       if (running) {
-        const [label, tone] = WATCH_STATE[watcher.state] ?? [watcher.state || "蹲卡中", "busy"];
-        const fbTxt = watcher.fallback_gpu ? ` · 备选 ${watcher.fallback_gpu}` : " · 非目标卡秒退";
-        const hmTxt = (watcher.effective_high_mem ?? watcher.high_mem) ? " · 高内存" : "";
-        const dryTxt = watcher.dry_run ? " · 干跑模式" : "";
-        $("wlb-title").textContent = `正在安全蹲守 ${target} 显卡${fbTxt}${hmTxt}${dryTxt}`;
-        $("wlb-sub").textContent = `PID ${watcher.pid ?? "–"} · ${watchIntervalRangeLabel(watcher)} · 停止仅结束本机等待循环，不影响云端显卡`;
+        const [label, tone] = WATCH_STATE[eff.state] ?? [eff.state || "蹲卡中", "busy"];
+        const fbTxt = isHost
+          ? (eff.warm_t4_first ? " · T4 暖机热切" : " · 主机真 Chrome 通道")
+          : (eff.fallback_gpu ? ` · 备选 ${eff.fallback_gpu}` : " · 非目标卡秒退");
+        const hmTxt = (eff.effective_high_mem ?? eff.high_mem) ? " · 高内存" : "";
+        const dryTxt = eff.dry_run ? " · 干跑模式" : "";
+        $("wlb-title").textContent = `${isHost ? "🌟 主机真 Chrome 代开" : "正在安全蹲守"} ${target} 显卡${fbTxt}${hmTxt}${dryTxt}`;
+        $("wlb-sub").textContent = isHost
+          ? `私人加密中继实时同步 · ${watchIntervalRangeLabel(eff)} · 成功后自动收编为本机受控会话`
+          : `PID ${eff.pid ?? "–"} · ${watchIntervalRangeLabel(eff)} · 停止仅结束本机等待循环，不影响云端显卡`;
         const b = $("wlb-badge");
         b.className = `status ${tone}`;
         b.replaceChildren(el("span", { className: "d" }), label);
-        const att = Number(watcher.attempt ?? 0);
-        const maxAtt = Math.max(1, Number(watcher.max_attempts ?? 30));
+        const att = Number(eff.attempt ?? 0);
+        const maxAtt = Math.max(1, Number(eff.max_attempts ?? 30));
         const pct = Math.min(100, Math.max(6, Math.round((att / maxAtt) * 100)));
-        $("wlb-attempt").textContent = `尝试进度：第 ${att} / ${maxAtt} 轮${watcher.consecutive_capacity_errors ? `（连续缺卡 ${watcher.consecutive_capacity_errors} 次）` : ""}`;
+        $("wlb-attempt").textContent = `尝试进度：第 ${att} / ${maxAtt} 轮${eff.consecutive_capacity_errors ? `（连续缺卡 ${eff.consecutive_capacity_errors} 次）` : ""}`;
         $("wlb-bar").setAttribute("aria-valuenow", String(pct));
         $("wlb-bar-fill").style.width = `${pct}%`;
-        $("wlb-log").textContent = watcher.last_message ? `最新日志：${watcher.last_message}` : "等待后台蹲卡进程汇报进度…";
+        $("wlb-log").textContent = eff.last_message ? `最新日志：${eff.last_message}` : "等待后台进程回报进度…";
         updateWatchCountdown();
       }
     }
 
     if (!$("watch-modal").hidden) {
-      renderWatchModalState(watcher);
+      renderWatchModalState(eff);
     }
 
-    // Detect brand-new real gpu_acquired event
-    if (watcher) {
-      const evId = watcher.acquired_event_id;
+    // Warn immediately if host Chrome triggered account-protection human gate
+    if (hr && hr.state === "needs_human_attention" && hr.active_cmd_id && hr.active_cmd_id !== seenHostHumanAlertId) {
+      seenHostHumanAlertId = hr.active_cmd_id;
+      toast("⚠️ 主机 Chrome 已停机护号（需人工处理）", {
+        tone: "error",
+        description: hr.last_message || "检测到 Google 登录页、人机验证或条款弹窗，扩展已立即停止操作保护账号！",
+        duration: 12000,
+      });
+    }
+
+    // Detect brand-new real gpu_acquired event (from EITHER local CLI watcher OR host Chrome auto-adoption!)
+    const acqCandidates = [
+      hr?.acquired_event_id ? {
+        acquired_event_id: hr.acquired_event_id,
+        acquired_at: hr.acquired_at,
+        state: hr.state,
+        assigned_gpu: hr.assigned_gpu || hr.target_gpu,
+        requested_gpu: hr.target_gpu,
+        session: hr.adopted_session,
+        nvidia_smi: hr.nvidia_smi,
+        desktop_notify: hr.desktop_notify,
+        last_message: hr.last_message,
+      } : null,
+      watcher?.acquired_event_id ? watcher : null,
+    ].filter(Boolean);
+
+    for (const cand of acqCandidates) {
+      const evId = cand.acquired_event_id;
       if (!initialWatcherChecked) {
-        initialWatcherChecked = true;
         if (evId && !seenAcquiredId) {
-          const acqMs = watcher.acquired_at ? Date.parse(watcher.acquired_at) : 0;
-          const isRecent = acqMs && (Date.now() - acqMs) < 120e3 && watcher.state === "gpu_acquired";
+          const acqMs = cand.acquired_at ? Date.parse(cand.acquired_at) : 0;
+          const isRecent = acqMs && (Date.now() - acqMs) < 120e3 && cand.state === "gpu_acquired";
           if (!isRecent) {
             seenAcquiredId = evId;
             store.set("watch_seen_acquired_id", evId);
@@ -729,16 +890,17 @@
         seenAcquiredId = evId;
         store.set("watch_seen_acquired_id", evId);
         if (watchNotifyWeb) {
-          openAcquiredModal(watcher, { simulated: false });
+          openAcquiredModal(cand, { simulated: false });
         } else {
-          toast(`🎉 已抢到真 ${watcher.assigned_gpu || watcher.requested_gpu} 显卡！`, {
+          toast(`🎉 已抢到真 ${cand.assigned_gpu || cand.requested_gpu} 显卡！`, {
             tone: "success",
-            description: watcher.last_message || undefined,
+            description: cand.last_message || undefined,
             duration: 10000,
           });
         }
       }
     }
+    initialWatcherChecked = true;
   }
 
   async function handleStartWatch() {
@@ -780,29 +942,50 @@
     }
 
     watchActionBusy = true;
-    renderWatchModalState(currentWatcher());
+    renderWatchModalState(effectiveActiveJob());
     try {
       const safeMin = Math.max(120, Math.round(rawMin));
       const safeMax = Math.max(safeMin + 10, Math.round(rawMax));
-      const payload = {
-        gpu: selectedWatchGpu,
-        fallback: $("watch-fallback").value || null,
-        fallback_after: 3,
-        high_mem: HIGH_MEM_SUPPORTED_GPUS.has(selectedWatchGpu) && $("watch-high-mem").checked,
-        min_interval_sec: safeMin,
-        max_interval_sec: safeMax,
-        max_attempts: Math.round(rawMaxAttempts),
-        desktop_notify: watchNotifyDesktop,
-      };
-      const res = await postJSON("/api/watch/start", payload);
-      closeWatchModal();
-      const lo = res.min_interval_sec ?? payload.min_interval_sec;
-      const hi = res.max_interval_sec ?? payload.max_interval_sec;
-      toast(`已启动安全蹲卡（目标 ${selectedWatchGpu}）`, {
-        tone: "success",
-        description: `每轮严格在 ${lo}～${hi} 秒内重新随机抽取等待时间（绝不固定），抢到真卡会第一时间弹窗提醒。`,
-        duration: 6000,
-      });
+      const highMemChecked = HIGH_MEM_SUPPORTED_GPUS.has(selectedWatchGpu) && $("watch-high-mem").checked;
+
+      if (selectedWatchChannel === "host_chrome") {
+        const payload = {
+          gpu: selectedWatchGpu,
+          high_mem: highMemChecked,
+          warm_t4_first: selectedWatchGpu !== "T4" && Boolean($("watch-warm-t4")?.checked),
+          min_interval_sec: safeMin,
+          max_interval_sec: safeMax,
+          max_attempts: Math.round(rawMaxAttempts),
+          desktop_notify: watchNotifyDesktop,
+        };
+        const res = await postJSON("/api/host/acquire", payload);
+        closeWatchModal();
+        toast(`🌟 已通知主机真 Chrome 代开 ${selectedWatchGpu}`, {
+          tone: "success",
+          description: `指令已加密写入孤儿中继分支（每轮 ${res.min_interval_sec ?? safeMin}～${res.max_interval_sec ?? safeMax}s 全随机），成功后将自动收编接管并弹窗报喜！`,
+          duration: 7000,
+        });
+      } else {
+        const payload = {
+          gpu: selectedWatchGpu,
+          fallback: $("watch-fallback").value || null,
+          fallback_after: 3,
+          high_mem: highMemChecked,
+          min_interval_sec: safeMin,
+          max_interval_sec: safeMax,
+          max_attempts: Math.round(rawMaxAttempts),
+          desktop_notify: watchNotifyDesktop,
+        };
+        const res = await postJSON("/api/watch/start", payload);
+        closeWatchModal();
+        const lo = res.min_interval_sec ?? payload.min_interval_sec;
+        const hi = res.max_interval_sec ?? payload.max_interval_sec;
+        toast(`已启动安全蹲卡（目标 ${selectedWatchGpu}）`, {
+          tone: "success",
+          description: `每轮严格在 ${lo}～${hi} 秒内重新随机抽取等待时间（绝不固定），抢到真卡会第一时间弹窗提醒。`,
+          duration: 6000,
+        });
+      }
       await refreshState();
       if (route !== "sessions") location.hash = "#/sessions";
     } catch (err) {
@@ -810,7 +993,7 @@
       errBox.hidden = false;
     } finally {
       watchActionBusy = false;
-      renderWatchModalState(currentWatcher());
+      renderWatchModalState(effectiveActiveJob());
     }
   }
 
@@ -818,20 +1001,73 @@
     if (watchActionBusy) return;
     watchActionBusy = true;
     try {
-      await postJSON("/api/watch/stop", {});
-      toast("已安全停止本机蹲卡任务", {
-        tone: "info",
-        description: "仅终止了本地排队等待进程，云端正在运行的显卡完全不受影响。",
-        duration: 5000,
-      });
+      const hr = currentHostRelay();
+      if (hr?.active) {
+        await postJSON("/api/host/cancel", {});
+        toast("已向主机 Chrome 发送停止指令", {
+          tone: "info",
+          description: "已停止后续自动重试，云端已开出的显卡完全不受影响。",
+          duration: 5000,
+        });
+      } else {
+        await postJSON("/api/watch/stop", {});
+        toast("已安全停止本机蹲卡任务", {
+          tone: "info",
+          description: "仅终止了本地排队等待进程，云端正在运行的显卡完全不受影响。",
+          duration: 5000,
+        });
+      }
       await refreshState();
     } catch (err) {
       toast("停止蹲卡失败", { tone: "error", description: err.message });
     } finally {
       watchActionBusy = false;
-      if (!$("watch-modal").hidden) renderWatchModalState(currentWatcher());
+      if (!$("watch-modal").hidden) renderWatchModalState(effectiveActiveJob());
     }
   }
+
+  async function copyHostBundlePath() {
+    const dir = currentHostRelay()?.bundle_dir || "D:\\Orca-main\\主机代开卡一键安装包";
+    try {
+      await navigator.clipboard.writeText(dir);
+      toast("已复制主机傻瓜安装包路径", {
+        tone: "success",
+        description: `${dir}（拷到主机双击「一键安装主机代开卡助手.cmd」即可 10 秒完成！）`,
+        duration: 7000,
+      });
+    } catch {
+      toast("主机傻瓜安装包路径", {
+        tone: "info",
+        description: dir,
+        duration: 8000,
+      });
+    }
+  }
+
+  $("host-pill")?.addEventListener("click", async () => {
+    const hr = currentHostRelay();
+    if (hr?.host_online) {
+      try {
+        await postJSON("/api/host/ping", {});
+        toast("🟢 主机真 Chrome 助手在线", {
+          tone: "success",
+          description: `已发送心跳自检指令（仓库 ${hr.repo || ""} · ${hr.chrome_ua_short || "Chrome"}）。`,
+        });
+      } catch {
+        openWatchModal();
+      }
+    } else {
+      await copyHostBundlePath();
+    }
+  });
+  $("wm-copy-bundle-btn")?.addEventListener("click", copyHostBundlePath);
+  $("watch-channel-grid")?.addEventListener("click", (e) => {
+    const card = e.target.closest(".channel-card");
+    if (card) selectWatchChannel(card.dataset.channel);
+  });
+  $("watch-high-mem")?.addEventListener("change", () => {
+    if (selectedWatchGpu === "A100") a100HighMemUserTouched = true;
+  });
 
   // Bind Watch modal & banner events
   document.addEventListener("click", (e) => {
@@ -1312,23 +1548,30 @@
 
   function renderWatchCard(watch, watcher) {
     const card = $("watch-card");
-    const effective = watcher?.running ? watcher : (watch || (watcher && watcher.state && watcher.state !== "idle" ? watcher : null));
+    const hr = currentHostRelay();
+    const effective = hr?.active
+      ? effectiveActiveJob()
+      : (watcher?.running ? watcher : (hr && hr.state && hr.state !== "idle" ? effectiveActiveJob() || hr : (watch || (watcher && watcher.state && watcher.state !== "idle" ? watcher : null))));
     if (!effective) {
       card.hidden = true;
       return;
     }
     card.hidden = false;
+    const isHost = effective.source === "host_chrome" || Boolean(hr?.active);
     const [label, tone] = WATCH_STATE[effective.state] ?? [effective.state || "未知", "gone"];
     const badge = $("watch-badge");
     badge.className = `status ${tone}`;
     badge.replaceChildren(el("span", { className: "d" }), label);
-    $("ov-watch-stop-btn").hidden = !watcher?.running;
+    $("ov-watch-stop-btn").hidden = !(watcher?.running || hr?.active);
 
     const updated = effective.updated_at ? rel(Date.parse(effective.updated_at)) : "–";
-    const gpuTxt = effective.fallback_gpu ? `${effective.requested_gpu}（备选 ${effective.fallback_gpu}）` : (effective.requested_gpu || "–");
+    const reqGpu = effective.requested_gpu || effective.target_gpu || "–";
+    const gpuTxt = isHost
+      ? `${reqGpu}（主机真 Chrome 通道）`
+      : (effective.fallback_gpu ? `${reqGpu}（备选 ${effective.fallback_gpu}）` : reqGpu);
     const attemptTxt = effective.max_attempts ? `第 ${effective.attempt ?? 0} / ${effective.max_attempts} 轮` : "–";
     const cells = [
-      ["目标显卡", gpuTxt],
+      ["目标显卡 / 通道", gpuTxt],
       ["防封号随机等待", watchIntervalRangeLabel(effective)],
       ["已分配真卡 / 进度", effective.assigned_gpu ? `${effective.assigned_gpu}（已核验）` : attemptTxt],
       ["最近更新时间", updated],
@@ -1896,6 +2139,29 @@
     }, 120);
   });
 
+  let adoptingEndpoints = new Set();
+
+  async function handleAdoptOrphan(endpoint, gpu) {
+    if (!endpoint || adoptingEndpoints.has(endpoint)) return;
+    adoptingEndpoints.add(endpoint);
+    if (route === "sessions") renderSessions();
+    try {
+      const res = await postJSON("/api/sessions/adopt", { endpoint, gpu });
+      const info = res.adopted ?? {};
+      toast(`⚡ 已成功收编接管：${info.session || endpoint}`, {
+        tone: "success",
+        description: `该 ${info.accelerator || "GPU"} 已正式纳入本机全功能托管，现在可直接测显存、投递脱机训练、转存云盘与安全退卡！`,
+        duration: 7000,
+      });
+      await refreshState();
+    } catch (err) {
+      toast("收编孤儿实例失败", { tone: "error", description: err.message, duration: 7000 });
+    } finally {
+      adoptingEndpoints.delete(endpoint);
+      if (route === "sessions") renderSessions();
+    }
+  }
+
   /* ---------- 云端显卡页 ---------- */
   function renderSessions() {
     const pilot = state.pilot ?? {};
@@ -1917,6 +2183,17 @@
 
       const actionWrap = el("div", { className: "sess-actions" });
       if (isLive && targetKey) {
+        if (s.status === "orphan" && s.endpoint) {
+          const busyAdopt = adoptingEndpoints.has(s.endpoint);
+          const adoptBtn = el("button", {
+            className: "btn sm primary adopt-btn",
+            type: "button",
+            disabled: busyAdopt,
+            textContent: busyAdopt ? "正在收编…" : "⚡ 一键收编接管",
+          });
+          adoptBtn.addEventListener("click", (e) => { e.stopPropagation(); handleAdoptOrphan(s.endpoint, s.accelerator); });
+          actionWrap.append(adoptBtn);
+        }
         const probeBtn = el("button", { className: "btn sm", type: "button", textContent: "🔍 测显存/利用率" });
         probeBtn.addEventListener("click", (e) => { e.stopPropagation(); handleProbeSession(targetKey); });
         const filesBtn = el("button", { className: "btn sm", type: "button", textContent: "📂 云端文件 & 转存云盘" });
@@ -2336,7 +2613,11 @@
       el("dl", { className: "d-facts" }, ...facts.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })])),
     ];
     if (m.uptime_s == null && s.status === "orphan") {
-      parts.push(el("p", { className: "d-note", textContent: "该孤儿机不在本机历史记录中，因此无法统计其已运行时长与累计消耗。" }));
+      const adoptDrawerBtn = el("button", { className: "btn primary", type: "button", textContent: "⚡ 一键收编为本机受控会话" });
+      adoptDrawerBtn.addEventListener("click", () => handleAdoptOrphan(s.endpoint, s.accelerator));
+      parts.push(section("一键收编接管（V4 新能力）",
+        el("p", { className: "d-note", textContent: "该实例为网页端或主机 Chrome 开启的孤儿机，点击下方按钮立即收编写入本机 sessions.json，随后即可直接测显存、投递脱机训练、转存共享云盘并自动续鲜代理 Token：" }),
+        adoptDrawerBtn));
     }
     if (s.command) {
       parts.push(section(s.status === "orphan" ? "释放孤儿机器" : "一键停机退卡",

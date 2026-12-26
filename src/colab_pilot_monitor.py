@@ -297,24 +297,29 @@ class AutoRefreshColabBridge:
                 "assignments_count": info.assignments_count,
             }
 
-    def fetch_assignments(self) -> list[dict[str, Any]]:
+    def fetch_listed_assignments(self) -> list[Any]:
+        """Return full ``ListedAssignment`` objects (including ``runtime_proxy_info``) for adoption & token refresh."""
         with self._lock:
             client = self._ensure_ready()
             try:
-                items = client.list_assignments()
+                items = list(client.list_assignments() or [])
             except Exception as exc:
                 self._classify_runtime_error(exc)
                 raise
             self._persist_if_rotated()
-            return [
-                {
-                    "endpoint": a.endpoint,
-                    "accelerator": _enum_name(a.accelerator),
-                    "variant": _enum_name(a.variant),
-                    "machine_shape": _enum_name(a.machine_shape),
-                }
-                for a in items
-            ]
+            return items
+
+    def fetch_assignments(self) -> list[dict[str, Any]]:
+        items = self.fetch_listed_assignments()
+        return [
+            {
+                "endpoint": a.endpoint,
+                "accelerator": _enum_name(a.accelerator),
+                "variant": _enum_name(a.variant),
+                "machine_shape": _enum_name(a.machine_shape),
+            }
+            for a in items
+        ]
 
     def _classify_runtime_error(self, exc: Exception) -> None:
         msg = str(exc).lower()
@@ -1268,8 +1273,455 @@ class WatchProcessManager:
         }
 
 
+class HostRelayController:
+    """Thread-safe controller bridging local :8765 console <-> GitHub orphan relay <-> host Chrome."""
+
+    def __init__(
+        self,
+        *,
+        root_dir: Path | None = None,
+        relay_client: Any | None = None,
+        list_assignments_fn: Callable[[], list[Any]] | None = None,
+        adopt_fn: Callable[..., dict[str, Any]] | None = None,
+        probe_fn: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
+        notify_fn: Callable[[str, str], Any] | None = None,
+        force_refresh_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        self._lock = threading.Lock()
+        self._relay_client = relay_client
+        self._list_assignments_fn = list_assignments_fn
+        self._adopt_fn = adopt_fn
+        self._probe_fn = probe_fn
+        self._notify_fn = notify_fn
+        self._force_refresh_fn = force_refresh_fn
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_poll_mono: float = 0.0
+        self._pre_endpoints: set[str] = set()
+        self._notified_human_cmd_id: str | None = None
+
+        self._state_data: dict[str, Any] = {
+            "active": False,
+            "active_cmd_id": None,
+            "state": "idle",
+            "attempt": 0,
+            "max_attempts": 30,
+            "target_gpu": None,
+            "high_mem": False,
+            "warm_t4_first": False,
+            "min_interval_sec": 120,
+            "max_interval_sec": 180,
+            "next_wait_sec": None,
+            "next_attempt_at": None,
+            "host_online": False,
+            "heartbeat_at": None,
+            "chrome_ua_short": None,
+            "last_message": "等待主机 Chrome 助手上线心跳（闲时对 Google 零请求）。",
+            "events": [],
+            "adopted_session": None,
+            "adopted_endpoint": None,
+            "nvidia_smi": None,
+            "acquired_event_id": None,
+            "acquired_at": None,
+            "desktop_notify": True,
+            "last_error": None,
+        }
+
+    def _get_client(self, *, auto_init: bool = False) -> Any | None:
+        from colab_pilot_relay import GitHubRelayClient, load_or_init_relay_config, load_relay_config
+
+        with self._lock:
+            if self._relay_client is not None:
+                return self._relay_client
+        cfg = load_or_init_relay_config(root_dir=self.root_dir) if auto_init else load_relay_config(self.root_dir)
+        if cfg is None:
+            return None
+        client = GitHubRelayClient.from_config(cfg)
+        with self._lock:
+            if self._relay_client is None:
+                self._relay_client = client
+            return self._relay_client
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return bool(self._state_data.get("active"))
+
+    def start_background_thread(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            t = threading.Thread(target=self._run_loop, name="pilot-host-relay", daemon=True)
+            self._thread = t
+            t.start()
+
+    def stop_background_thread(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            active = self.is_active()
+            interval = 6.0 if active else 30.0
+            try:
+                if self._get_client(auto_init=False) is not None:
+                    self.poll_once()
+            except Exception:
+                pass
+            self._wake_event.wait(timeout=interval)
+            self._wake_event.clear()
+
+    def _list_assignments_safe(self) -> list[Any]:
+        if self._list_assignments_fn is not None:
+            try:
+                return list(self._list_assignments_fn() or [])
+            except Exception:
+                return []
+        return []
+
+    def acquire(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        from colab_pilot import (
+            SUPPORTED_GPUS,
+            resolve_watch_interval_window,
+            supports_high_mem,
+        )
+
+        if not isinstance(params, dict):
+            return 400, {"ok": False, "error": "请求体必须为 JSON 对象。"}
+
+        gpu = str(params.get("gpu") or "").strip().upper()
+        if gpu not in SUPPORTED_GPUS:
+            return 400, {"ok": False, "error": f"不支持的目标显卡型号「{gpu or '空'}」。"}
+
+        req_high_mem = bool(params.get("high_mem", gpu == "A100"))
+        high_mem = bool(req_high_mem and supports_high_mem(gpu))
+        high_mem_clamped = bool(req_high_mem and not high_mem)
+        warm_t4_first = bool(params.get("warm_t4_first", False)) and gpu != "T4"
+        desktop_notify = bool(params.get("desktop_notify", True))
+
+        def _opt_int(val: Any) -> int | None:
+            if val is None or str(val).strip() == "":
+                return None
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+
+        lo, hi, interval_clamped = resolve_watch_interval_window(
+            min_interval_sec=_opt_int(params.get("min_interval_sec")),
+            max_interval_sec=_opt_int(params.get("max_interval_sec")),
+            interval_sec=_opt_int(params.get("interval_sec")),
+        )
+        try:
+            max_attempts = max(1, min(200, int(params.get("max_attempts", 30))))
+        except (TypeError, ValueError):
+            max_attempts = 30
+
+        try:
+            client = self._get_client(auto_init=True)
+            if client is None:
+                return 400, {"ok": False, "error": "尚未初始化主机中继配置，请先运行 colab-pilot host-bundle --build。"}
+            client.ensure_orphan_branch()
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"连接私人加密中继分支失败：{_redact(str(exc))}"}
+
+        # Snapshot pre-existing cloud endpoints so auto-adoption ONLY adopts brand-new GPUs
+        pre_eps: set[str] = set()
+        for item in self._list_assignments_safe():
+            ep = item.get("endpoint") if isinstance(item, dict) else getattr(item, "endpoint", None)
+            if ep:
+                pre_eps.add(str(ep))
+
+        try:
+            cmd = client.write_command(
+                "acquire",
+                gpu=gpu,
+                high_mem=high_mem,
+                warm_t4_first=warm_t4_first,
+                min_interval_sec=lo,
+                max_interval_sec=hi,
+                max_attempts=max_attempts,
+            )
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"向主机 Chrome 下发开卡指令失败：{_redact(str(exc))}"}
+
+        now = _now_iso()
+        msg = (
+            f"已通过私人加密信箱通知主机真 Chrome 代开 {gpu}"
+            f"{'（高内存）' if high_mem else ''}"
+            f"{'（先连 T4 暖机再热切）' if warm_t4_first else ''}，等待主机响应（最多 30 秒内接单）..."
+        )
+        with self._lock:
+            self._pre_endpoints = pre_eps
+            self._state_data.update(
+                {
+                    "active": True,
+                    "active_cmd_id": cmd["cmd_id"],
+                    "state": "dispatched",
+                    "attempt": 0,
+                    "max_attempts": max_attempts,
+                    "target_gpu": gpu,
+                    "high_mem": high_mem,
+                    "warm_t4_first": warm_t4_first,
+                    "min_interval_sec": lo,
+                    "max_interval_sec": hi,
+                    "next_wait_sec": None,
+                    "next_attempt_at": None,
+                    "last_message": msg,
+                    "adopted_session": None,
+                    "adopted_endpoint": None,
+                    "nvidia_smi": None,
+                    "desktop_notify": desktop_notify,
+                    "last_error": None,
+                    "events": [{"at": now, "state": "dispatched", "attempt": 0, "message": msg}],
+                }
+            )
+        self._wake_event.set()
+        return 200, {
+            "ok": True,
+            "cmd_id": cmd["cmd_id"],
+            "gpu": gpu,
+            "high_mem": high_mem,
+            "high_mem_clamped": high_mem_clamped,
+            "warm_t4_first": warm_t4_first,
+            "min_interval_sec": lo,
+            "max_interval_sec": hi,
+            "interval_clamped": interval_clamped,
+            "host_relay": self.snapshot(),
+        }
+
+    def cancel(self, *, close_tab: bool = False) -> tuple[int, dict[str, Any]]:
+        client = self._get_client(auto_init=False)
+        action = "close_tab" if close_tab else "cancel"
+        if client is not None:
+            try:
+                client.write_command(action, gpu=self._state_data.get("target_gpu") or "A100")
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"发送取消指令失败：{_redact(str(exc))}"}
+
+        now = _now_iso()
+        msg = "已向主机 Chrome 发送停止/取消指令（已开启的云端显卡完全不受影响）。"
+        with self._lock:
+            self._state_data["active"] = False
+            self._state_data["state"] = "cancelled"
+            self._state_data["next_wait_sec"] = None
+            self._state_data["next_attempt_at"] = None
+            self._state_data["last_message"] = msg
+            evs = list(self._state_data.get("events") or [])[-14:]
+            evs.append({"at": now, "state": "cancelled", "attempt": int(self._state_data.get("attempt") or 0), "message": msg})
+            self._state_data["events"] = evs
+        self._wake_event.set()
+        return 200, {"ok": True, "host_relay": self.snapshot()}
+
+    def ping(self) -> tuple[int, dict[str, Any]]:
+        client = self._get_client(auto_init=False)
+        if client is None:
+            return 400, {"ok": False, "error": "尚未初始化主机中继配置。"}
+        try:
+            cmd = client.write_command("ping", gpu=self._state_data.get("target_gpu") or "A100")
+            self.poll_once(force=True)
+            return 200, {"ok": True, "cmd_id": cmd["cmd_id"], "host_relay": self.snapshot()}
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"发送心跳自检失败：{_redact(str(exc))}"}
+
+    def _try_auto_adopt_new_gpu(self, target_gpu: str, *, host_reports_connected: bool) -> dict[str, Any] | None:
+        from colab_pilot import _extract_assignment_meta
+
+        assignments = self._list_assignments_safe()
+        if not assignments:
+            return None
+        with self._lock:
+            pre_eps = set(self._pre_endpoints)
+
+        new_candidates: list[dict[str, Any]] = []
+        for item in assignments:
+            meta = _extract_assignment_meta(item)
+            ep = meta["endpoint"]
+            if ep and ep not in pre_eps:
+                new_candidates.append(meta)
+
+        if not new_candidates:
+            return None
+
+        chosen = None
+        for meta in new_candidates:
+            if meta["accelerator"] == target_gpu.upper():
+                chosen = meta
+                break
+        if chosen is None and host_reports_connected:
+            # Prefer any GPU candidate if host explicitly reported connected
+            for meta in new_candidates:
+                if meta["accelerator"] != "NONE":
+                    chosen = meta
+                    break
+        if chosen is None:
+            return None
+
+        ep = chosen["endpoint"]
+        if self._adopt_fn is None:
+            return None
+
+        adopted = self._adopt_fn(endpoint=ep, gpu=chosen["accelerator"])
+        sess_name = adopted.get("session")
+        smi_info: dict[str, Any] | None = None
+        if sess_name and self._probe_fn is not None:
+            try:
+                code, probe_res = self._probe_fn(sess_name)
+                if code == 200 and isinstance(probe_res.get("probe"), dict):
+                    p = probe_res["probe"]
+                    smi_info = {
+                        "gpu_name": p.get("gpu_name"),
+                        "memory_mib": p.get("memory_total_mib"),
+                        "memory_used_mib": p.get("memory_used_mib"),
+                        "utilization_gpu": p.get("utilization_gpu"),
+                        "raw": p.get("raw"),
+                    }
+            except Exception:
+                smi_info = None
+
+        acq_id = f"host-acq-{int(time.time())}-{ep[-6:]}"
+        acq_at = _now_iso()
+        acc = adopted.get("accelerator") or target_gpu
+        msg = f"🎉 主机真 Chrome 成功开出 {acc} 并已自动收编接管为本机受控会话「{sess_name}」！"
+
+        with self._lock:
+            desktop_notify = bool(self._state_data.get("desktop_notify", True))
+            self._state_data.update(
+                {
+                    "active": False,
+                    "state": "gpu_acquired",
+                    "assigned_gpu": acc,
+                    "adopted_session": sess_name,
+                    "adopted_endpoint": ep,
+                    "nvidia_smi": smi_info,
+                    "acquired_event_id": acq_id,
+                    "acquired_at": acq_at,
+                    "next_wait_sec": None,
+                    "next_attempt_at": None,
+                    "last_message": msg,
+                }
+            )
+            evs = list(self._state_data.get("events") or [])[-14:]
+            evs.append({"at": acq_at, "state": "gpu_acquired", "attempt": int(self._state_data.get("attempt") or 1), "message": msg})
+            self._state_data["events"] = evs
+
+        if self._force_refresh_fn is not None:
+            try:
+                self._force_refresh_fn()
+            except Exception:
+                pass
+        if desktop_notify and self._notify_fn is not None:
+            gpu_label = (smi_info or {}).get("gpu_name") or acc
+            try:
+                self._notify_fn(
+                    f"✅ 主机 Chrome 抢卡成功并已自动收编（{acc}）",
+                    f"主机真 Chrome 已成功开出 {acc}（{gpu_label}），并已自动收编为本机受控会话：{sess_name}！\n"
+                    "现在可以直接在 http://127.0.0.1:8765/ 测显存、投递脱机训练或安全退卡。",
+                )
+            except Exception:
+                pass
+        return adopted
+
+    def poll_once(self, *, force: bool = False) -> dict[str, Any]:
+        client = self._get_client(auto_init=False)
+        if client is None:
+            return self.snapshot()
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_poll_mono) < 2.5:
+            return self.snapshot()
+        self._last_poll_mono = now_m
+
+        try:
+            hs, _ = client.read_host_status(use_etag=not force)
+        except Exception as exc:
+            with self._lock:
+                self._state_data["last_error"] = _redact(str(exc))
+            return self.snapshot()
+
+        with self._lock:
+            self._state_data["host_online"] = bool(hs.get("host_online"))
+            self._state_data["heartbeat_at"] = hs.get("heartbeat_at")
+            self._state_data["chrome_ua_short"] = hs.get("chrome_ua_short")
+            self._state_data["last_error"] = None
+
+            active = bool(self._state_data.get("active"))
+            active_cmd_id = self._state_data.get("active_cmd_id")
+            target_gpu = str(self._state_data.get("target_gpu") or hs.get("target_gpu") or "A100").upper()
+            hs_cmd_id = hs.get("active_cmd_id")
+            hs_state = str(hs.get("state") or "idle")
+            desktop_notify = bool(self._state_data.get("desktop_notify", True))
+
+            if active and hs_cmd_id == active_cmd_id:
+                self._state_data["state"] = hs_state
+                self._state_data["attempt"] = int(hs.get("attempt") or 0)
+                if hs.get("max_attempts"):
+                    self._state_data["max_attempts"] = int(hs["max_attempts"])
+                self._state_data["next_wait_sec"] = hs.get("next_wait_sec")
+                self._state_data["next_attempt_at"] = hs.get("next_attempt_at")
+                if hs.get("last_message"):
+                    self._state_data["last_message"] = hs["last_message"]
+                if isinstance(hs.get("events"), list) and hs["events"]:
+                    self._state_data["events"] = hs["events"][-15:]
+
+                if hs_state in ("needs_human_attention", "cancelled", "exhausted", "error"):
+                    self._state_data["active"] = False
+            elif not active:
+                if hs_state in ("idle", "needs_human_attention") and self._state_data.get("state") != "gpu_acquired":
+                    self._state_data["state"] = hs_state
+                    if hs.get("last_message"):
+                        self._state_data["last_message"] = hs["last_message"]
+
+        # Alert user immediately if host Chrome hit login/CAPTCHA gate
+        if active and hs_cmd_id == active_cmd_id and hs_state == "needs_human_attention":
+            if self._notified_human_cmd_id != active_cmd_id:
+                self._notified_human_cmd_id = active_cmd_id
+                if desktop_notify and self._notify_fn is not None:
+                    try:
+                        self._notify_fn(
+                            "⚠️ 主机 Chrome 助手已停机护号（需人工处理）",
+                            str(hs.get("last_message") or "主机 Chrome 检测到未登录、人机验证或服务条款拦截，已立即停机护号，请登录主机查看！"),
+                        )
+                    except Exception:
+                        pass
+
+        # Auto-adopt newly allocated GPU as soon as host reports connected OR new matching assignment appears
+        if active:
+            host_connected = (hs_cmd_id == active_cmd_id and hs_state == "connected")
+            try:
+                self._try_auto_adopt_new_gpu(target_gpu, host_reports_connected=host_connected)
+            except Exception as exc:
+                with self._lock:
+                    self._state_data["last_error"] = _redact(f"自动收编新卡异常：{exc}")
+
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        from colab_pilot_relay import DEFAULT_HOST_BUNDLE_DIR, DEFAULT_RELAY_BRANCH, load_relay_config
+
+        cfg = load_relay_config(self.root_dir)
+        bundle_dir = DEFAULT_HOST_BUNDLE_DIR.resolve()
+        bundle_ready = (
+            (bundle_dir / "chrome_extension" / "relay_config.json").is_file()
+            and (bundle_dir / "一键安装主机代开卡助手.cmd").is_file()
+        )
+        with self._lock:
+            st = dict(self._state_data)
+        return _redact_obj(
+            {
+                **st,
+                "configured": cfg is not None or self._relay_client is not None,
+                "repo": (cfg["repo"] if cfg else getattr(self._relay_client, "repo", None)),
+                "branch": (cfg["branch"] if cfg else getattr(self._relay_client, "branch", DEFAULT_RELAY_BRANCH)),
+                "bundle_dir": str(bundle_dir),
+                "bundle_ready": bundle_ready,
+            }
+        )
+
+
 class PilotDashboard(Dashboard):
-    """Localized Dashboard enriching ``/api/state`` with Pilot V3 ops console, jobs, queue & guard."""
+    """Localized Dashboard enriching ``/api/state`` with Pilot V4 host Chrome relay, orphan adoption, jobs, queue & guard."""
 
     def __init__(
         self,
@@ -1282,6 +1734,7 @@ class PilotDashboard(Dashboard):
         guard_manager: IdleGuardManager | None = None,
         job_manager: Any | None = None,
         queue_manager: Any | None = None,
+        host_relay: HostRelayController | None = None,
         runner_fn: Callable[..., Any] | None = None,
         root_dir: Path | None = None,
         **kwargs: Any,
@@ -1306,12 +1759,97 @@ class PilotDashboard(Dashboard):
         self._probe_lock = threading.Lock()
         self._probe_cache: dict[str, dict[str, Any]] = {}
         self._last_seen_acquired_event_id: str | None = None
+        self.host_relay = host_relay or HostRelayController(
+            root_dir=self.root_dir,
+            list_assignments_fn=self._list_live_assignments_for_adoption,
+            adopt_fn=self._adopt_internal,
+            probe_fn=self.probe_session,
+            notify_fn=self._desktop_notify_safe,
+            force_refresh_fn=self._force_poller_refresh_safe,
+        )
+
+    def _desktop_notify_safe(self, title: str, body: str) -> None:
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("COLAB_PILOT_NO_DESKTOP_NOTIFY"):
+            return
+        try:
+            from colab_pilot import trigger_windows_topmost_alert
+
+            trigger_windows_topmost_alert(title, body)
+        except Exception:
+            pass
+
+    def _force_poller_refresh_safe(self) -> None:
+        if self.poller is not None and hasattr(self.poller, "force_refresh_soon"):
+            self.poller.force_refresh_soon()
+
+    def _list_live_assignments_for_adoption(self) -> list[Any]:
+        if self.bridge is not None:
+            try:
+                return self.bridge.fetch_listed_assignments()
+            except Exception:
+                pass
+        from colab_pilot import _fetch_live_listed_assignments
+
+        return _fetch_live_listed_assignments(root_dir=self.root_dir)
+
+    def _adopt_internal(
+        self,
+        *,
+        endpoint: str | None = None,
+        gpu: str | None = None,
+        session_name: str | None = None,
+    ) -> dict[str, Any]:
+        from colab_pilot import adopt_orphan_session
+
+        return adopt_orphan_session(
+            endpoint=endpoint,
+            gpu=gpu,
+            session_name=session_name,
+            root_dir=self.root_dir,
+            list_assignments_fn=self._list_live_assignments_for_adoption,
+        )
+
+    def _refresh_proxy_token_best_effort(self, target: str) -> None:
+        from colab_pilot import default_subprocess_runner, refresh_session_proxy_token
+
+        if self.runner_fn is not default_subprocess_runner and self.bridge is None:
+            return
+        try:
+            refresh_session_proxy_token(
+                target,
+                root_dir=self.root_dir,
+                list_assignments_fn=self._list_live_assignments_for_adoption,
+            )
+        except Exception:
+            pass
+
+    def adopt_session(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return 400, {"ok": False, "error": "请求体必须为 JSON 对象。"}
+        ep = str(payload.get("endpoint") or "").strip() or None
+        gpu = str(payload.get("gpu") or "").strip().upper() or None
+        name = str(payload.get("name") or payload.get("session") or "").strip() or None
+        try:
+            info = self._adopt_internal(endpoint=ep, gpu=gpu, session_name=name)
+        except LookupError as exc:
+            return 404, {"ok": False, "error": str(exc)}
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"收编孤儿实例失败：{_redact(str(exc))}"}
+        self._force_poller_refresh_safe()
+        return 200, {"ok": True, "adopted": info}
 
     def should_stay_awake(self) -> bool:
-        """Used by Lazy Sleep Mode: stay awake only if watcher, auto-stop guard, or offline job is active."""
+        """Used by Lazy Sleep Mode: stay awake only if watcher, host Chrome acquire, auto-stop guard, or offline job is active."""
         try:
             watching, _ = self.watch_manager.is_running()
             if watching:
+                return True
+        except Exception:
+            pass
+        try:
+            if self.host_relay.is_active():
                 return True
         except Exception:
             pass
@@ -1366,6 +1904,7 @@ class PilotDashboard(Dashboard):
         target = self._validate_session_id(session)
         if not target:
             return 400, {"ok": False, "error": "无效的会话名称或 endpoint。"}
+        self._refresh_proxy_token_best_effort(target)
         colab_exe, env = self._colab_env_and_exe()
         res = self.runner_fn(
             [colab_exe, "exec", "-s", target, "--timeout", "25"],
@@ -1396,6 +1935,7 @@ class PilotDashboard(Dashboard):
         if ".." in clean_path.split("/"):
             return 400, {"ok": False, "error": "路径不能包含 '..'。"}
 
+        self._refresh_proxy_token_best_effort(target)
         colab_exe, env = self._colab_env_and_exe()
         code = (
             "import json, os, pathlib\n"
@@ -1459,6 +1999,7 @@ class PilotDashboard(Dashboard):
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}
 
+        self._refresh_proxy_token_best_effort(target)
         colab_exe, env = self._colab_env_and_exe()
         code = (
             "import json, os, pathlib, shutil, zipfile\n"
@@ -1586,6 +2127,14 @@ class PilotDashboard(Dashboard):
             return 200, {"ok": True, "woke": woke}
         if path == "/api/sessions/probe":
             return self.probe_session(str(payload.get("session") or ""))
+        if path == "/api/sessions/adopt":
+            return self.adopt_session(payload)
+        if path == "/api/host/acquire":
+            return self.host_relay.acquire(payload)
+        if path == "/api/host/cancel":
+            return self.host_relay.cancel(close_tab=bool(payload.get("close_tab", False)))
+        if path == "/api/host/ping":
+            return self.host_relay.ping()
         if path == "/api/sessions/transfer-drive":
             return self.transfer_to_shared_drive(
                 str(payload.get("session") or ""),
@@ -1699,6 +2248,7 @@ class PilotDashboard(Dashboard):
             "probes": probes_copy,
             "jobs": self.job_manager.list_jobs()[:20],
             "queue": self.queue_manager.list_items(include_done=False)[:20],
+            "host_relay": self.host_relay.snapshot(),
         }
         return payload
 
@@ -2020,6 +2570,7 @@ def main(argv: list[str] | None = None) -> int:
             target=lambda: (stop.wait(min(3.0, args.interval)), poller.run(stop)),
             daemon=True,
         ).start()
+        app.host_relay.start_background_thread()
 
     shown_host = "127.0.0.1" if _is_loopback(args.host) else args.host
     url = f"http://{shown_host}:{server.server_address[1]}/"
@@ -2032,6 +2583,7 @@ def main(argv: list[str] | None = None) -> int:
         _err("监控服务已停止。")
     finally:
         stop.set()
+        app.host_relay.stop_background_thread()
         server.server_close()
     return 0
 

@@ -1,0 +1,6 @@
+{
+  "repo": "OWNER/PRIVATE_REPO",
+  "branch": "pilot-host-relay",
+  "token": "REPLACE_BY_HOST_BUNDLE_BUILDER",
+  "relay_secret": "REPLACE_BY_HOST_BUNDLE_BUILDER"
+}

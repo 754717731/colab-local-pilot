@@ -70,7 +70,7 @@ def test_cli_doctor_and_all_subcommand_helps() -> None:
     assert res.returncode == 0, res.stderr
     assert "Colab Local Pilot" in res.stdout
 
-    for subcmd in ("doctor", "login", "status", "watch", "monitor", "stop", "colab", "autostart", "job", "queue"):
+    for subcmd in ("doctor", "login", "status", "watch", "monitor", "stop", "colab", "autostart", "job", "queue", "adopt", "host-bundle"):
         h = _run_cmd(subcmd, "--help")
         assert h.returncode == 0, f"{subcmd} --help failed: {h.stderr}"
 
@@ -1996,4 +1996,361 @@ def test_windows_ntfs_multithreaded_concurrent_atomic_write_and_read_stress(tmp_
     assert isinstance(final_data, dict)
     assert final_data["seq"] == total_writes - 1
     assert list(target.parent.glob("*.tmp")) == [], "Zero residual .tmp files allowed after concurrent stress test"
+
+
+# ---------------------------------------------------------------------------
+# 6. V4 Host Chrome Relay, Orphan Adoption, Proxy Token Refresh & Bundle Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v4_relay_orphan_branch_etag_304_409_retry_and_redaction() -> None:
+    import base64 as _b64
+    import colab_pilot_relay as relay
+
+    fake_pat = "github_pat_11FAKEVALUE0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    fake_secret = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6"
+
+    branch_created = {"ok": False}
+    commit_payloads: list[dict] = []
+    tree_payloads: list[dict] = []
+    seen_etags: list[str | None] = []
+    files_db: dict[str, dict] = {}
+    conflict_once = {"done": False}
+
+    def fake_request(method, url, headers, body=None, *, timeout=20.0, proxy_url=None):
+        req_json = json.loads(body.decode("utf-8")) if body else None
+        # Never allow touching main/master!
+        assert "/heads/main" not in url and "/heads/master" not in url
+        if method == "GET" and url.endswith("/git/ref/heads/pilot-host-relay"):
+            if not branch_created["ok"]:
+                return relay.RelayHttpResponse(404, {}, b'{"message":"Not Found"}')
+            return relay.RelayHttpResponse(200, {}, json.dumps({"object": {"sha": "commit-sha-1"}}).encode())
+        if method == "POST" and url.endswith("/git/blobs"):
+            return relay.RelayHttpResponse(201, {}, json.dumps({"sha": f"blob-{len(files_db)+1}"}).encode())
+        if method == "POST" and url.endswith("/git/trees"):
+            tree_payloads.append(req_json)
+            return relay.RelayHttpResponse(201, {}, b'{"sha":"tree-sha-1"}')
+        if method == "POST" and url.endswith("/git/commits"):
+            commit_payloads.append(req_json)
+            return relay.RelayHttpResponse(201, {}, b'{"sha":"commit-sha-1"}')
+        if method == "POST" and url.endswith("/git/refs"):
+            assert req_json["ref"] == "refs/heads/pilot-host-relay"
+            branch_created["ok"] = True
+            files_db["command.json"] = {
+                "sha": "sha-cmd-1",
+                "etag": '"etag-cmd-1"',
+                "content": json.dumps({"cmd_id": "cmd-init", "action": "idle"}),
+            }
+            return relay.RelayHttpResponse(201, {}, b'{"ref":"refs/heads/pilot-host-relay"}')
+        if method == "GET" and "/contents/" in url:
+            fname = url.split("/contents/", 1)[1].split("?", 1)[0]
+            inm = headers.get("If-None-Match")
+            seen_etags.append(inm)
+            entry = files_db.get(fname)
+            if not entry:
+                return relay.RelayHttpResponse(404, {}, b'{"message":"Not Found"}')
+            if inm and inm == entry["etag"]:
+                return relay.RelayHttpResponse(304, {"etag": entry["etag"]}, b"")
+            enc = _b64.b64encode(entry["content"].encode("utf-8")).decode("ascii")
+            return relay.RelayHttpResponse(
+                200,
+                {"etag": entry["etag"]},
+                json.dumps({"sha": entry["sha"], "content": enc}).encode("utf-8"),
+            )
+        if method == "PUT" and "/contents/" in url:
+            fname = url.split("/contents/", 1)[1].split("?", 1)[0]
+            if not conflict_once["done"]:
+                conflict_once["done"] = True
+                # Simulate external writer advancing sha -> 409 Conflict
+                files_db[fname]["sha"] = "sha-cmd-2"
+                files_db[fname]["etag"] = '"etag-cmd-2"'
+                return relay.RelayHttpResponse(
+                    409,
+                    {},
+                    json.dumps({"message": f"sha mismatch token={fake_pat}"}).encode("utf-8"),
+                )
+            assert req_json["branch"] == "pilot-host-relay"
+            assert req_json["sha"] == "sha-cmd-2"
+            decoded = _b64.b64decode(req_json["content"]).decode("utf-8")
+            files_db[fname] = {"sha": "sha-cmd-3", "etag": '"etag-cmd-3"', "content": decoded}
+            return relay.RelayHttpResponse(
+                200,
+                {"etag": '"etag-cmd-3"'},
+                json.dumps({"content": {"sha": "sha-cmd-3"}}).encode("utf-8"),
+            )
+        return relay.RelayHttpResponse(500, {}, f"unexpected {method} {url} {fake_pat}".encode())
+
+    client = relay.GitHubRelayClient(
+        repo="754717731/neumann-a100-sync",
+        token=fake_pat,
+        relay_secret=fake_secret,
+        request_fn=fake_request,
+    )
+    br = client.ensure_orphan_branch()
+    assert br["ok"] is True and br["created"] is True
+    assert tree_payloads and "base_tree" not in tree_payloads[0], "Orphan tree MUST NOT set base_tree"
+    assert commit_payloads and commit_payloads[0]["parents"] == [], "Orphan commit MUST have parents=[]"
+
+    # First read populates ETag cache; second read sends If-None-Match and hits HTTP 304
+    data1, sha1, not_mod1 = client.read_json_file("command.json", use_etag=True)
+    assert data1["cmd_id"] == "cmd-init" and sha1 == "sha-cmd-1" and not_mod1 is False
+    data2, sha2, not_mod2 = client.read_json_file("command.json", use_etag=True)
+    assert data2["cmd_id"] == "cmd-init" and sha2 == "sha-cmd-1" and not_mod2 is True
+    assert seen_etags[-1] == '"etag-cmd-1"'
+
+    # Write hits 409 Conflict once, automatically re-fetches sha-cmd-2, and succeeds on attempt 2!
+    cmd = client.write_command("acquire", gpu="H100", high_mem=True, min_interval_sec=45, max_interval_sec=180)
+    assert cmd["high_mem"] is False, "H100 MUST auto-guard high_mem=False"
+    assert cmd["min_interval_sec"] == 120 and cmd["max_interval_sec"] == 180
+    assert relay.verify_relay_command(cmd, fake_secret) is True
+    assert relay.verify_relay_command({**cmd, "gpu": "T4"}, fake_secret) is False
+
+    # Verify token redaction in RelayError
+    err_client = relay.GitHubRelayClient(
+        repo="754717731/neumann-a100-sync",
+        token=fake_pat,
+        relay_secret=fake_secret,
+        request_fn=lambda *a, **kw: relay.RelayHttpResponse(401, {}, f"Bad creds {fake_pat}".encode()),
+    )
+    with pytest.raises(relay.RelayError) as exc_info:
+        err_client.read_json_file("command.json")
+    assert fake_pat not in str(exc_info.value)
+    assert "***TOKEN***" in str(exc_info.value)
+
+
+def test_v4_adopt_orphan_session_and_proxy_token_refresh(tmp_path: Path) -> None:
+    import datetime as _dt
+    from types import SimpleNamespace
+    from colab_cli.state import StateStore
+
+    root = _make_isolated_tmp_root(tmp_path)
+    paths = cp.ensure_runtime_dirs(root)
+
+    class FakeProxy:
+        def __init__(self, tok: str, url: str, ttl: int = 3600) -> None:
+            self.token = tok
+            self.url = url
+            self.token_expires_in_seconds = ttl
+
+        def expires_at(self):
+            return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=self.token_expires_in_seconds)
+
+    live_assignments = [
+        SimpleNamespace(
+            endpoint="m-s-abc123456",
+            accelerator=SimpleNamespace(name="A100", value="A100"),
+            variant=SimpleNamespace(name="GPU", value=1),
+            machine_shape=SimpleNamespace(name="HIGH_RAM", value=1),
+            runtime_proxy_info=FakeProxy("proxy-tok-initial-999", "https://proxy-1.colab.example", ttl=3600),
+        )
+    ]
+
+    adopted = cp.adopt_orphan_session(
+        endpoint="m-s-abc123456",
+        root_dir=root,
+        list_assignments_fn=lambda: live_assignments,
+    )
+    assert adopted["ok"] is True
+    assert adopted["already_tracked"] is False
+    assert adopted["session"].startswith("host-a100-")
+    assert adopted["accelerator"] == "A100"
+    assert adopted["machine_shape"] == "HIGH_RAM"
+    assert "proxy-tok-initial-999" not in json.dumps(adopted)
+
+    store = StateStore(str(paths["colab_sessions"]))
+    saved = store.get(adopted["session"])
+    assert saved is not None
+    assert saved.endpoint == "m-s-abc123456"
+    assert saved.token == "proxy-tok-initial-999"
+    assert saved.url == "https://proxy-1.colab.example"
+
+    # Simulate Google rotating runtimeProxyInfo token after ~1 hour
+    live_assignments[0].runtime_proxy_info = FakeProxy("proxy-tok-rotated-777", "https://proxy-2.colab.example", ttl=3600)
+    ref = cp.refresh_session_proxy_token(
+        adopted["session"],
+        root_dir=root,
+        list_assignments_fn=lambda: live_assignments,
+    )
+    assert ref["refreshed"] is True
+    assert "proxy-tok-rotated-777" not in json.dumps(ref)
+
+    saved2 = store.get(adopted["session"])
+    assert saved2 is not None
+    assert saved2.token == "proxy-tok-rotated-777"
+    assert saved2.url == "https://proxy-2.colab.example"
+
+
+def test_v4_monitor_host_acquire_auto_adopt_and_adopt_api(tmp_path: Path) -> None:
+    import datetime as _dt
+    from types import SimpleNamespace
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    paths = cp.ensure_runtime_dirs(root)
+    sent_commands: list[dict] = []
+    remote_status = {
+        "host_online": True,
+        "heartbeat_at": cp.now_iso(),
+        "chrome_ua_short": "Chrome/132 Windows",
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "max_attempts": 30,
+        "target_gpu": None,
+        "next_wait_sec": None,
+        "next_attempt_at": None,
+        "last_message": "主机待命中",
+        "events": [],
+    }
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-test-{len(sent_commands)+1}", "action": action, **kwargs}
+            sent_commands.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_status), False
+
+    class FakeProxy:
+        def __init__(self, tok: str, url: str) -> None:
+            self.token = tok
+            self.url = url
+
+        def expires_at(self):
+            return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=3600)
+
+    cloud_list: list[SimpleNamespace] = []
+    notified: list[tuple[str, str]] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        if "exec" in cmd:
+            return cp.CmdResult(0, "NVIDIA A100-SXM4-40GB, 412 MiB, 40960 MiB, 0 %, 35", "")
+        return cp.CmdResult(0, "", "")
+
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(paths["colab_sessions"]),
+        history_dir=str(paths["colab_history"]),
+        log_files=[],
+        log_dirs=[str(paths["logs"])],
+        usage_log=None,
+        auth=None,
+        root_dir=root,
+        runner_fn=fake_runner,
+    )
+    app.host_relay._relay_client = FakeRelayClient()
+    app.host_relay._list_assignments_fn = lambda: list(cloud_list)
+    app.host_relay._notify_fn = lambda t, b: notified.append((t, b))
+    # Also wire dashboard's _adopt_internal to read cloud_list
+    app._list_live_assignments_for_adoption = lambda: list(cloud_list)
+
+    # 1. Trigger POST /api/host/acquire for A100 + High-RAM + warm_t4_first
+    code, res = app.handle_post(
+        "/api/host/acquire",
+        {"gpu": "A100", "high_mem": True, "warm_t4_first": True, "min_interval_sec": 60, "max_interval_sec": 180},
+    )
+    assert code == 200 and res["ok"] is True
+    assert res["min_interval_sec"] == 120 and res["interval_clamped"] is True
+    assert res["high_mem"] is True and res["warm_t4_first"] is True
+    assert app.should_stay_awake() is True
+    cmd_id = res["cmd_id"]
+
+    # 2. Simulate host Chrome connecting A100 and new cloud assignment appearing
+    remote_status["active_cmd_id"] = cmd_id
+    remote_status["state"] = "connected"
+    remote_status["attempt"] = 2
+    remote_status["target_gpu"] = "A100"
+    cloud_list.append(
+        SimpleNamespace(
+            endpoint="m-s-hosta10099",
+            accelerator=SimpleNamespace(name="A100", value="A100"),
+            variant=SimpleNamespace(name="GPU", value=1),
+            machine_shape=SimpleNamespace(name="HIGH_RAM", value=1),
+            runtime_proxy_info=FakeProxy("tok-host-a100", "https://host-a100.colab.example"),
+        )
+    )
+
+    snap = app.host_relay.poll_once(force=True)
+    assert snap["state"] == "gpu_acquired"
+    assert snap["active"] is False
+    assert snap["adopted_session"] and snap["adopted_session"].startswith("host-a100-")
+    assert snap["nvidia_smi"] and "A100" in snap["nvidia_smi"]["gpu_name"]
+    assert snap["acquired_event_id"] is not None
+    assert len(notified) == 1
+
+    # 3. Verify manual POST /api/sessions/adopt endpoint on another orphan GPU
+    cloud_list.append(
+        SimpleNamespace(
+            endpoint="m-s-orphanl488",
+            accelerator=SimpleNamespace(name="L4", value="L4"),
+            variant=SimpleNamespace(name="GPU", value=1),
+            machine_shape=SimpleNamespace(name="STANDARD", value=0),
+            runtime_proxy_info=FakeProxy("tok-l4-88", "https://l4.colab.example"),
+        )
+    )
+    c2, r2 = app.handle_post("/api/sessions/adopt", {"endpoint": "m-s-orphanl488", "name": "my-l4"})
+    assert c2 == 200 and r2["ok"] is True
+    assert r2["adopted"]["session"] == "my-l4"
+
+    # 4. Verify POST /api/host/cancel
+    c3, r3 = app.handle_post("/api/host/cancel", {})
+    assert c3 == 200 and r3["ok"] is True
+    assert sent_commands[-1]["action"] == "cancel"
+
+
+def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None:
+    import colab_pilot_relay as relay
+
+    root = _make_isolated_tmp_root(tmp_path)
+    # Copy clean git-tracked extension template into isolated sandbox
+    import shutil as _shutil
+
+    _shutil.copytree(PROJECT_ROOT / "host_chrome_extension", root / "host_chrome_extension")
+    fake_env = root / "sync_test.env"
+    fake_pat = "github_pat_11TESTBUNDLE0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    fake_env.write_text(
+        f"NEUMANN_GH_REPO=754717731/neumann-a100-sync\nNEUMANN_GH_TOKEN={fake_pat}\n",
+        encoding="utf-8",
+    )
+    out_dir = root / "host_bundle_out"
+
+    res = relay.build_host_bundle(
+        root_dir=root,
+        output_dir=out_dir,
+        init_github=False,
+        env_candidates=[fake_env],
+    )
+    assert res["ok"] is True
+    assert (out_dir / "一键安装主机代开卡助手.cmd").is_file()
+    assert (out_dir / "使用说明_只需做一次.txt").is_file()
+    assert (out_dir / "chrome_extension" / "manifest.json").is_file()
+    assert (out_dir / "chrome_extension" / "background.js").is_file()
+    assert (out_dir / "chrome_extension" / "colab_content.js").is_file()
+
+    # Bundle copy has injected credentials; return payload MUST NOT expose raw token
+    assert fake_pat not in json.dumps(cp.redact_obj(res))
+    bundle_cfg = json.loads((out_dir / "chrome_extension" / "relay_config.json").read_text(encoding="utf-8"))
+    assert bundle_cfg["repo"] == "754717731/neumann-a100-sync"
+    assert bundle_cfg["token"] == fake_pat
+    assert len(bundle_cfg["relay_secret"]) >= 32
+
+    cmd_txt = (out_dir / "一键安装主机代开卡助手.cmd").read_text(encoding="utf-8")
+    assert "powercfg /change standby-timeout-ac 0" in cmd_txt
+    assert "ColabPilotHostChrome" in cmd_txt
+    assert "chrome://extensions/" in cmd_txt
+
+    # CRITICAL: Real Git-tracked template in PROJECT_ROOT MUST remain 100% clean placeholder!
+    tpl_cfg = json.loads((PROJECT_ROOT / "host_chrome_extension" / "relay_config.json").read_text(encoding="utf-8"))
+    assert "REPLACE_BY_" in tpl_cfg["token"]
+    assert "REPLACE_BY_" in tpl_cfg["relay_secret"]
+    assert "github_pat_" not in json.dumps(tpl_cfg)
+    assert "ghp_" not in json.dumps(tpl_cfg)
+
 
