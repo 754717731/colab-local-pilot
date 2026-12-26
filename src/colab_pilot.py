@@ -5,7 +5,7 @@ Wraps Google's official ``google-colab-cli`` and community ``colab-monitor``
 dashboard inside a 100% non-system-drive isolated runtime (``_runtime/``) with:
   - Cross-device remote OAuth2 copy-paste login (never uses local default browser)
   - Isolated file-backed keyring under ``_runtime/auth/`` (zero writes to C:\\)
-  - Hard anti-ban rate limiting (120~180s per-round random interval, random 503 backoff, 403 abort)
+  - Hard anti-ban rate limiting (120~180s per-round random interval on routine 503, 429 rate-limit backoff, 403 abort)
   - Zero hidden retries (COLAB_CLI_ASSIGN_RETRIES=0) + timeout server-side reconciliation
   - Physical GPU verification via ``nvidia-smi`` + anti-downgrade instant release
   - Auto-execution with log streaming into ``colab-monitor`` + ``--auto-stop`` guard
@@ -51,16 +51,10 @@ DEFAULT_WATCH_MIN_INTERVAL_SEC = 120
 DEFAULT_WATCH_MAX_INTERVAL_SEC = 180
 DEFAULT_WATCH_INTERVAL_SEC = 150
 MIN_RANDOM_WINDOW_SPAN_SEC = 10
-# Random backoff windows for consecutive 503 / capacity failures (never fixed robotic intervals):
-#   1st miss -> base random window (default 120~180s, i.e., 2~3 minutes)
-#   2nd consecutive 503 -> 150~210s
-#   3rd consecutive 503 -> 210~290s
-#   4th+ consecutive 503 -> 290~380s
-CAPACITY_BACKOFF_WINDOWS: tuple[tuple[int, int], ...] = (
-    (150, 210),
-    (210, 290),
-    (290, 380),
-)
+# Rate-limit backoff window used ONLY when Google explicitly returns HTTP 429 Too Many Requests.
+# Routine HTTP 503 capacity misses, timeouts, and transient network drops NEVER expand past
+# the configured [min_interval_sec, max_interval_sec] random window (default 120~180s, i.e. 2~3 min).
+RATE_LIMIT_BACKOFF_WINDOW: tuple[int, int] = (240, 300)
 COLAB_ASSIGN_SUBPROCESS_TIMEOUT_SEC = 150.0
 COLAB_ASSIGN_REQUEST_TIMEOUT_SEC = "75"
 DEFAULT_PROXY_HOST = "127.0.0.1"
@@ -140,6 +134,12 @@ _RISK_CONTROL_PATTERNS = (
     re.compile(r"\bBANNED\b", re.IGNORECASE),
     re.compile(r"\bSUSPENDED\b", re.IGNORECASE),
     re.compile(r"ABUSE", re.IGNORECASE),
+)
+
+_RATE_LIMIT_PATTERNS = (
+    re.compile(r"\b429\b"),
+    re.compile(r"TOO MANY REQUESTS", re.IGNORECASE),
+    re.compile(r"RATE[\s_-]*LIMIT", re.IGNORECASE),
 )
 
 _CAPACITY_PATTERNS = (
@@ -447,25 +447,28 @@ def resolve_watch_interval_window(
 def compute_random_wait_seconds(
     min_interval_sec: int,
     max_interval_sec: int,
-    consecutive_capacity_errors: int,
+    consecutive_capacity_errors: int = 0,
     *,
+    rate_limited: bool = False,
     uniform_fn: Callable[[float, float], float] = random.uniform,
 ) -> tuple[int, int, float]:
     """Return ``(window_min, window_max, random_wait_sec)`` using fresh per-round random sampling.
 
-    - 1st miss (``consecutive_capacity_errors <= 1``): samples uniformly in ``[min, max]`` (default 120~180s).
-    - 2nd consecutive 503/capacity miss: expands to random window ``(150~210)s``.
-    - 3rd consecutive 503/capacity miss: expands to random window ``(210~290)s``.
-    - 4th+ consecutive 503/capacity miss: expands to random window ``(290~380)s``.
+    - Routine 503 capacity misses, timeouts, and transient network drops (whether 1st, 10th, or 20th
+      consecutive miss): ALWAYS sample freshly and uniformly inside ``[min_interval_sec, max_interval_sec]``
+      (default ``120~180s``, i.e. 2~3 minutes). ``consecutive_capacity_errors`` is kept solely for
+      fallback switching and UI statistics, never to inflate routine 503 waits to 5+ minutes.
+    - Genuine HTTP ``429 Too Many Requests`` (``rate_limited=True``): applies the dedicated rate-limit
+      backoff window ``RATE_LIMIT_BACKOFF_WINDOW`` (default ``240~300s``).
     """
+    _ = consecutive_capacity_errors
     base_min, base_max, _ = resolve_watch_interval_window(
         min_interval_sec=min_interval_sec, max_interval_sec=max_interval_sec
     )
-    if consecutive_capacity_errors >= 2:
-        idx = min(consecutive_capacity_errors - 2, len(CAPACITY_BACKOFF_WINDOWS) - 1)
-        ladder_lo, ladder_hi = CAPACITY_BACKOFF_WINDOWS[idx]
-        win_lo = max(base_min, ladder_lo)
-        win_hi = max(base_max, ladder_hi, win_lo + MIN_RANDOM_WINDOW_SPAN_SEC)
+    if rate_limited:
+        rl_lo, rl_hi = RATE_LIMIT_BACKOFF_WINDOW
+        win_lo = max(base_min, rl_lo)
+        win_hi = max(base_max, rl_hi, win_lo + MIN_RANDOM_WINDOW_SPAN_SEC)
     else:
         win_lo, win_hi = base_min, base_max
 
@@ -476,13 +479,20 @@ def compute_random_wait_seconds(
 
 def compute_backoff_seconds(
     base_interval_sec: int,
-    consecutive_capacity_errors: int,
+    consecutive_capacity_errors: int = 0,
     *,
+    rate_limited: bool = False,
     uniform_fn: Callable[[float, float], float] = random.uniform,
 ) -> tuple[int, int, float]:
     """Legacy-compatible wrapper around ``compute_random_wait_seconds``."""
     lo, hi, _ = resolve_watch_interval_window(interval_sec=base_interval_sec)
-    return compute_random_wait_seconds(lo, hi, consecutive_capacity_errors, uniform_fn=uniform_fn)
+    return compute_random_wait_seconds(
+        lo,
+        hi,
+        consecutive_capacity_errors,
+        rate_limited=rate_limited,
+        uniform_fn=uniform_fn,
+    )
 
 
 _SESSION_LINE_RE = re.compile(
@@ -519,7 +529,7 @@ def parse_colab_sessions_output(stdout_text: str) -> list[dict[str, Any]]:
 
 
 def classify_assign_error(stderr_text: str, stdout_text: str = "") -> str:
-    """Classify ``colab new`` failure into risk_control / auth / network / capacity / entitlement / unknown."""
+    """Classify ``colab new`` failure into risk_control / auth / rate_limit / network / capacity / entitlement / unknown."""
     combined = f"{stderr_text}\n{stdout_text}"
     for pat in _RISK_CONTROL_PATTERNS:
         if pat.search(combined):
@@ -527,6 +537,9 @@ def classify_assign_error(stderr_text: str, stdout_text: str = "") -> str:
     for pat in _AUTH_ERROR_PATTERNS:
         if pat.search(combined):
             return "auth"
+    for pat in _RATE_LIMIT_PATTERNS:
+        if pat.search(combined):
+            return "rate_limit"
     for pat in _NETWORK_ERROR_PATTERNS:
         if pat.search(combined):
             return "network"
@@ -1224,16 +1237,17 @@ class WatchRunner:
             )
 
         if self.dry_run:
+            rl_lo, rl_hi = RATE_LIMIT_BACKOFF_WINDOW
             self._update_status(
                 "dry_run_ok",
                 f"干跑自检通过：目标 {self.gpu}（备选 {self.fallback or '无'}），"
-                f"每次随机等待 {self.min_interval_sec}~{self.max_interval_sec}s（绝不固定死秒数），"
-                f"连续缺卡随机退避 {list(CAPACITY_BACKOFF_WINDOWS)}s，COLAB_CLI_ASSIGN_RETRIES=0。",
+                f"每轮严格在 {self.min_interval_sec}～{self.max_interval_sec} 秒内重新随机抽取等待时间（常规 503 缺卡不拉长），"
+                f"仅 HTTP 429 限流退避 {rl_lo}~{rl_hi}s，403 即刻熔断，COLAB_CLI_ASSIGN_RETRIES=0。",
             )
             self._emit(
                 f"[colab-pilot] Dry-run 自检完成：目标 GPU={self.gpu}，备选={self.fallback or '无'}，"
-                f"随机等待区间={self.min_interval_sec}~{self.max_interval_sec}s，"
-                f"连续 503 随机退避={list(CAPACITY_BACKOFF_WINDOWS)}s，COLAB_CLI_ASSIGN_RETRIES=0。"
+                f"每轮严格随机等待区间={self.min_interval_sec}~{self.max_interval_sec}s（常规 503 不拉长），"
+                f"仅 HTTP 429 限流退避={rl_lo}~{rl_hi}s，COLAB_CLI_ASSIGN_RETRIES=0。"
             )
             return EXIT_OK
 
@@ -1252,6 +1266,7 @@ class WatchRunner:
         primary_capacity_misses = 0
 
         for attempt in range(1, self.max_attempts + 1):
+            round_rate_limited = False
             use_fallback = bool(self.fallback and primary_capacity_misses >= self.fallback_after)
             target_gpu = self.fallback if use_fallback and self.fallback else self.gpu
 
@@ -1430,7 +1445,22 @@ class WatchRunner:
                     )
                     return EXIT_ERROR
 
-                if kind == "entitlement":
+                if kind == "rate_limit":
+                    round_rate_limited = True
+                    consecutive_capacity += 1
+                    rl_lo, rl_hi = RATE_LIMIT_BACKOFF_WINDOW
+                    rl_msg = (
+                        f"[频率限流 429] 收到 Google HTTP 429 频率限流响应（{snippet}），"
+                        f"本轮将启用 {rl_lo}~{rl_hi} 秒限流退避保护账号安全..."
+                    )
+                    self._emit(f"[colab-pilot] {rl_msg}")
+                    self._update_status(
+                        "rate_limited",
+                        rl_msg,
+                        last_error_kind="rate_limit",
+                        consecutive_capacity_errors=consecutive_capacity,
+                    )
+                elif kind == "entitlement":
                     self._emit(
                         f"[账号权限不足] 后端拒绝了 {target_gpu}（{snippet}）。"
                         "当前账号可能未开通该卡型权限。"
@@ -1478,16 +1508,20 @@ class WatchRunner:
                 self.min_interval_sec,
                 self.max_interval_sec,
                 consecutive_capacity,
+                rate_limited=round_rate_limited,
                 uniform_fn=self.uniform_fn,
             )
             next_at = (
                 datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=total_wait)
             ).isoformat()
-            range_desc = (
-                f"{win_lo // 60}~{win_hi // 60} 分钟随机区间 · {win_lo}~{win_hi}s"
-                if (win_lo % 60 == 0 and win_hi % 60 == 0)
-                else f"{win_lo}~{win_hi} 秒随机退避区间"
-            )
+            if round_rate_limited:
+                range_desc = f"HTTP 429 限流退避区间 · {win_lo}~{win_hi}s"
+            elif win_lo == 120 and win_hi == 180:
+                range_desc = "2～3 分钟随机区间 · 120~180s"
+            elif win_lo % 60 == 0 and win_hi % 60 == 0:
+                range_desc = f"{win_lo // 60}～{win_hi // 60} 分钟随机区间 · {win_lo}~{win_hi}s"
+            else:
+                range_desc = f"{win_lo}~{win_hi} 秒随机区间"
             wait_msg = (
                 f"本轮随机等待 {total_wait:.1f} 秒（{range_desc}）后进行第 {attempt + 1}/{self.max_attempts} 次尝试"
             )

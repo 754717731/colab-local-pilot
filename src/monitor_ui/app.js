@@ -302,6 +302,7 @@
     executing: ["云端执行脚本中", "busy"],
     stopping: ["自动退卡中", "stopping"],
     waiting_backoff: ["防封号随机等待中", "warn"],
+    rate_limited: ["429 限流退避中", "warn"],
     capacity_unavailable: ["目标显卡暂缺", "warn"],
     downgrade_rejected: ["检测到降级卡已秒退", "warn"],
     entitlement_fallback: ["权限不足切换备选卡", "warn"],
@@ -643,8 +644,8 @@
   function watchIntervalRangeLabel(w) {
     const lo = Number(w?.min_interval_sec ?? 120);
     const hi = Number(w?.max_interval_sec ?? 180);
-    if (lo === 120 && hi === 180) return "每次 2～3 分钟随机（120～180s）";
-    return `每次 ${lo}～${hi} 秒随机`;
+    if (lo === 120 && hi === 180) return "每轮严格在 2～3 分钟（120～180 秒）内重新随机抽取等待时间";
+    return `每轮严格在 ${lo}～${hi} 秒内重新随机抽取等待时间`;
   }
 
   function updateWatchCountdown() {
@@ -799,7 +800,7 @@
       const hi = res.max_interval_sec ?? payload.max_interval_sec;
       toast(`已启动安全蹲卡（目标 ${selectedWatchGpu}）`, {
         tone: "success",
-        description: `每轮在 ${lo}～${hi} 秒内重新随机等待（绝不固定），抢到真卡会第一时间弹窗提醒。`,
+        description: `每轮严格在 ${lo}～${hi} 秒内重新随机抽取等待时间（绝不固定），抢到真卡会第一时间弹窗提醒。`,
         duration: 6000,
       });
       await refreshState();

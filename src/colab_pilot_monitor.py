@@ -900,7 +900,7 @@ class WatchProcessManager:
         raw_state = status.get("state")
         if running and raw_state in (None, "idle", "cancelled", "dry_run_ok", "completed", "max_attempts_reached", "error"):
             effective_state = "initializing"
-        elif not running and raw_state in ("initializing", "watching", "requesting", "verifying_gpu", "reconciling", "waiting_backoff"):
+        elif not running and raw_state in ("initializing", "watching", "requesting", "verifying_gpu", "reconciling", "waiting_backoff", "rate_limited"):
             # Guard against stale in-progress state if a watcher exited unexpectedly.
             effective_state = "error"
         else:
@@ -1101,7 +1101,7 @@ class WatchProcessManager:
                     }
                 )
             init_msg = (
-                f"正在启动安全蹲卡进程（目标 {gpu}，备选 {fallback or '无'}，每次随机等待 {safe_min}~{safe_max}s"
+                f"正在启动安全蹲卡进程（目标 {gpu}，备选 {fallback or '无'}，每轮严格在 {safe_min}～{safe_max} 秒内重新随机抽取等待时间"
                 f"{'，已自动抬升至安全下限区间' if interval_clamped else ''}"
                 f"{'，已自动关闭 ' + gpu + ' 不支持的高内存参数防 400 误报' if high_mem_clamped else ''}）..."
             )

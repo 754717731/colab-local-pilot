@@ -6,10 +6,10 @@ Verifies:
      and uses ``IsolatedFileKeyring`` (never C:\\ or Windows Credential Vault).
   3. Real ``colab-monitor`` local web server starts via ``colab-pilot.cmd monitor``,
      serves HTTP 200 on ``/`` and ``/api/state``, and exits cleanly without orphans.
-  4. Anti-ban rate limit (>=180s clamping), exponential backoff (5->8->12 min),
-     403/DENYLISTED immediate circuit-breaker abort, nvidia-smi physical GPU check,
-     anti-downgrade instant release, fallback switching, auto-exec + auto-stop,
-     secret redaction (``***TOKEN***``), and zero-C:\\ write enforcement.
+  4. Anti-ban rate limit (>=120s floor, strict 120~180s per-round random wait on routine 503),
+     HTTP 429 rate-limit backoff (240~300s), 403/DENYLISTED immediate circuit-breaker abort,
+     nvidia-smi physical GPU check, anti-downgrade instant release, fallback switching,
+     auto-exec + auto-stop, secret redaction (``***TOKEN***``), and zero-C:\\ write enforcement.
 """
 
 from __future__ import annotations
@@ -277,14 +277,17 @@ def test_watch_interval_clamped_to_120s_and_random_backoff_windows(tmp_path: Pat
         assert e.get("COLAB_CLI_REQUEST_TIMEOUT") == "75"
     assert all(t == 150.0 for t in seen_timeouts)
 
-    # 5 attempts -> 4 waits in windows: [120,180] -> [150,210] -> [210,290] -> [290,380]
-    assert sleeps == [153.4, 183.4, 253.4, 338.4]
+    # 5 consecutive 503 attempts -> all 4 waits MUST stay strictly inside [120, 180] (no 5-min inflation)
+    assert sleeps == [153.4, 153.4, 153.4, 153.4]
+    assert all(120.0 <= s <= 180.0 for s in sleeps)
 
     ws = json.loads(runner.status_file.read_text(encoding="utf-8"))
     assert ws["state"] == "max_attempts_reached"
     assert ws["min_interval_sec"] == 120
     assert ws["max_interval_sec"] == 180
     assert ws["interval_clamped"] is True
+    assert ws["consecutive_capacity_errors"] == 5
+    assert ws["next_wait_window"] == [120, 180]
 
 
 def test_watch_risk_control_403_denylisted_immediate_abort(tmp_path: Path) -> None:
@@ -1684,13 +1687,81 @@ def test_watch_true_random_intervals_vary_per_round_and_legacy_interval_compat()
     assert all(120.0 <= s <= 180.0 for s in samples)
     assert len(set(samples)) >= 5, f"Expected true per-round random intervals, got {samples}"
 
-    # Consecutive 503 random backoff windows
-    w2 = cp.compute_random_wait_seconds(120, 180, 2)
-    w3 = cp.compute_random_wait_seconds(120, 180, 3)
-    w4 = cp.compute_random_wait_seconds(120, 180, 4)
-    assert (w2[0], w2[1]) == (150, 210) and 150.0 <= w2[2] <= 210.0
-    assert (w3[0], w3[1]) == (210, 290) and 210.0 <= w3[2] <= 290.0
-    assert (w4[0], w4[1]) == (290, 380) and 290.0 <= w4[2] <= 380.0
+    # Even after 2, 3, 4, 10, 20 consecutive routine 503 misses, wait window MUST stay strictly [120, 180]
+    for misses in (1, 2, 3, 4, 10, 20):
+        win_lo, win_hi, wait_s = cp.compute_random_wait_seconds(120, 180, misses)
+        assert (win_lo, win_hi) == (120, 180)
+        assert 120.0 <= wait_s <= 180.0
+
+    # Only genuine HTTP 429 rate_limited=True expands to RATE_LIMIT_BACKOFF_WINDOW (240~300s)
+    rl_lo, rl_hi, rl_wait = cp.compute_random_wait_seconds(120, 180, 1, rate_limited=True)
+    assert (rl_lo, rl_hi) == cp.RATE_LIMIT_BACKOFF_WINDOW == (240, 300)
+    assert 240.0 <= rl_wait <= 300.0
+
+
+def test_watch_consecutive_503_always_samples_120_to_180_and_429_rate_limit_and_403_abort(tmp_path: Path) -> None:
+    # Part A: 10 consecutive HTTP 503 Service Unavailable -> all 9 waits strictly in [120, 180] and non-constant
+    root_503 = _make_isolated_tmp_root(tmp_path) / "case_503"
+    sleeps_503: list[float] = []
+
+    def runner_503(cmd, *, env, input_text=None, timeout=None):
+        return cp.CmdResult(
+            returncode=1,
+            stdout="",
+            stderr="[colab] HTTP 503 Service Unavailable: capacity temporarily unavailable for A100",
+        )
+
+    w503 = cp.WatchRunner(
+        gpu="A100",
+        min_interval_sec=120,
+        max_interval_sec=180,
+        max_attempts=10,
+        desktop_notify=False,
+        root_dir=root_503,
+        runner_fn=runner_503,
+        sleep_fn=sleeps_503.append,
+        log_fn=lambda _: None,
+    )
+    assert w503.run() == cp.EXIT_MAX_ATTEMPTS
+    assert len(sleeps_503) == 9
+    assert all(120.0 <= s <= 180.0 for s in sleeps_503), f"503 wait leaked outside 120~180s: {sleeps_503}"
+    assert len(set(sleeps_503)) >= 5, f"Expected fresh random wait each round, got {sleeps_503}"
+    ws_503 = json.loads(w503.status_file.read_text(encoding="utf-8"))
+    assert ws_503["consecutive_capacity_errors"] == 10
+    assert ws_503["next_wait_window"] == [120, 180]
+
+    # Part B: HTTP 429 triggers 240~300s backoff -> next 503 returns to 120~180s -> HTTP 403 aborts immediately
+    root_rl = _make_isolated_tmp_root(tmp_path) / "case_429_403"
+    sleeps_rl: list[float] = []
+    calls_rl = [0]
+
+    def runner_429_503_403(cmd, *, env, input_text=None, timeout=None):
+        calls_rl[0] += 1
+        if calls_rl[0] == 1:
+            return cp.CmdResult(returncode=1, stdout="", stderr="HTTP 429 Too Many Requests: rate limit exceeded")
+        if calls_rl[0] == 2:
+            return cp.CmdResult(returncode=1, stdout="", stderr="HTTP 503 Service Unavailable: capacity full")
+        return cp.CmdResult(returncode=1, stdout="", stderr="HTTP 403 Forbidden: DENYLISTED")
+
+    wrl = cp.WatchRunner(
+        gpu="A100",
+        min_interval_sec=120,
+        max_interval_sec=180,
+        max_attempts=5,
+        desktop_notify=False,
+        root_dir=root_rl,
+        runner_fn=runner_429_503_403,
+        sleep_fn=sleeps_rl.append,
+        log_fn=lambda _: None,
+    )
+    assert wrl.run() == cp.EXIT_RISK_ABORT
+    assert calls_rl[0] == 3
+    assert len(sleeps_rl) == 2
+    assert 240.0 <= sleeps_rl[0] <= 300.0, f"429 must use 240~300s rate-limit backoff, got {sleeps_rl[0]}"
+    assert 120.0 <= sleeps_rl[1] <= 180.0, f"Routine 503 after 429 must return to 120~180s, got {sleeps_rl[1]}"
+    ws_rl = json.loads(wrl.status_file.read_text(encoding="utf-8"))
+    assert ws_rl["state"] == "risk_control_aborted"
+    assert ws_rl["last_error_kind"] == "risk_control"
 
 
 def test_watch_unexpected_exception_sets_error_state_never_stuck_requesting(tmp_path: Path) -> None:

@@ -572,7 +572,7 @@
             <span class="unit">秒</span>
           </div>
         </div>
-        <span class="wm-hint">默认 2～3 分钟（120～180 秒每次重新随机，防封号不固定），下限锁死 ≥120 秒。</span>
+        <span class="wm-hint">每轮严格在 2～3 分钟（120～180 秒）内重新随机抽取等待时间（常规 503 缺卡不拉长，下限锁死 ≥120 秒）。</span>
       </div>
       <label class="wm-field">
         <span class="wm-label">最大尝试次数</span>
@@ -586,7 +586,7 @@
 
     <div class="safety-shield" role="note">
       <span class="safety-badge">🛡️ 已焊死防封号保护</span>
-      <span class="safety-text">每次 2～3 分钟（120～180s）真随机间隔 + 禁用隐藏连发重试 + 超时服务端对账 + 503 随机退避 + 风控熔断 + 假卡 2 秒秒退</span>
+      <span class="safety-text">每轮严格在 2～3 分钟（120～180 秒）内重新随机抽取等待时间 + 禁用隐藏连发重试 + 超时服务端对账 + 429 限流退避 + 403 风控熔断 + 假卡 2 秒秒退</span>
     </div>
 
     <div class="wm-sec">
