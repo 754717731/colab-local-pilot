@@ -295,17 +295,20 @@
     dry_run_ok: ["干跑自检通过", "ok"],
     watching: ["正在温和蹲卡", "busy"],
     requesting: ["正在尝试申请显卡", "busy"],
+    reconciling: ["超时核验服务端状态中", "warn"],
+    timeout_retry: ["单次响应超时将重试", "warn"],
     verifying_gpu: ["正在核验物理显卡型号", "busy"],
     gpu_acquired: ["已拿到真卡", "ok"],
     executing: ["云端执行脚本中", "busy"],
     stopping: ["自动退卡中", "stopping"],
-    waiting_backoff: ["防封号退避等待中", "warn"],
+    waiting_backoff: ["防封号随机等待中", "warn"],
     capacity_unavailable: ["目标显卡暂缺", "warn"],
     downgrade_rejected: ["检测到降级卡已秒退", "warn"],
     entitlement_fallback: ["权限不足切换备选卡", "warn"],
     entitlement_aborted: ["账号无该卡型权限", "bad"],
     risk_control_aborted: ["触发风控熔断已停机", "bad"],
     auth_error: ["授权失效已停机", "bad"],
+    error: ["蹲卡异常退出", "bad"],
     cancelled: ["已手动停止蹲卡", "gone"],
     completed: ["蹲卡与执行已顺利结束", "ok"],
     completed_with_error: ["执行结束但脚本返回报错", "bad"],
@@ -597,7 +600,7 @@
     $("acquired-session").textContent = sess;
 
     const cmds = [
-      [`colab-pilot colab exec -s ${sess} -- nvidia-smi`, "复制核验命令"],
+      [`colab-pilot status -s ${sess}`, "复制状态核验命令"],
       [`colab-pilot colab exec -s ${sess} -f train.py`, "复制运行脚本命令"],
     ];
     $("acquired-cmd-list").replaceChildren(
@@ -637,18 +640,28 @@
     syncBodyModalLock();
   }
 
+  function watchIntervalRangeLabel(w) {
+    const lo = Number(w?.min_interval_sec ?? 120);
+    const hi = Number(w?.max_interval_sec ?? 180);
+    if (lo === 120 && hi === 180) return "每次 2～3 分钟随机（120～180s）";
+    return `每次 ${lo}～${hi} 秒随机`;
+  }
+
   function updateWatchCountdown() {
     const w = currentWatcher();
     const elNode = $("wlb-countdown");
     if (!elNode || !w || !w.running) return;
     if (w.next_attempt_at) {
-      elNode.textContent = formatCountdown(w.next_attempt_at);
+      const waitNote = w.next_wait_sec != null ? `（本轮随机抽中 ${Number(w.next_wait_sec).toFixed(1)}s）` : "";
+      elNode.textContent = `${formatCountdown(w.next_attempt_at)}${waitNote}`;
     } else if (w.state === "verifying_gpu") {
       elNode.textContent = "正在通过 nvidia-smi 核验物理真卡…";
+    } else if (w.state === "reconciling") {
+      elNode.textContent = "单次响应超时，正在核验服务端是否已分配新实例…";
     } else if (w.state === "requesting") {
-      elNode.textContent = `正在温和询问 Google 分配 ${w.current_target_gpu || w.requested_gpu || "GPU"}…`;
+      elNode.textContent = `正在温和询问 Google 分配 ${w.current_target_gpu || w.requested_gpu || "GPU"}（单次干净请求）…`;
     } else {
-      elNode.textContent = w.interval_sec ? `防封号安全间隔 ${w.interval_sec}s + 随机抖动` : "准备中…";
+      elNode.textContent = watchIntervalRangeLabel(w);
     }
   }
   setInterval(updateWatchCountdown, 1000);
@@ -678,7 +691,7 @@
         const hmTxt = (watcher.effective_high_mem ?? watcher.high_mem) ? " · 高内存" : "";
         const dryTxt = watcher.dry_run ? " · 干跑模式" : "";
         $("wlb-title").textContent = `正在安全蹲守 ${target} 显卡${fbTxt}${hmTxt}${dryTxt}`;
-        $("wlb-sub").textContent = `PID ${watcher.pid ?? "–"} · 防封号间隔 ${watcher.interval_sec ?? 240} 秒 + 随机抖动 · 停止仅结束本机等待循环，不影响云端显卡`;
+        $("wlb-sub").textContent = `PID ${watcher.pid ?? "–"} · ${watchIntervalRangeLabel(watcher)} · 停止仅结束本机等待循环，不影响云端显卡`;
         const b = $("wlb-badge");
         b.className = `status ${tone}`;
         b.replaceChildren(el("span", { className: "d" }), label);
@@ -731,16 +744,26 @@
     if (watchActionBusy) return;
     const errBox = $("watch-form-error");
     errBox.hidden = true;
-    const rawInterval = Number($("watch-interval").value);
-    const rawMax = Number($("watch-max-attempts").value);
-    if (!Number.isFinite(rawInterval) || rawInterval < 180) {
-      $("watch-interval").value = "180";
-      errBox.textContent = "防封号安全红线：轮询间隔不能低于 180 秒（3 分钟），已自动调整为 180 秒，请确认后再次点击开始。";
+    const rawMin = Number($("watch-interval-min").value);
+    const rawMax = Number($("watch-interval-max").value);
+    const rawMaxAttempts = Number($("watch-max-attempts").value);
+    if (!Number.isFinite(rawMin) || rawMin < 120) {
+      $("watch-interval-min").value = "120";
+      if (!Number.isFinite(rawMax) || rawMax < 130) $("watch-interval-max").value = "180";
+      errBox.textContent = "防封号安全红线：最短随机等待不能低于 120 秒（2 分钟），已自动调整为 120 秒，请确认后再次点击开始。";
       errBox.hidden = false;
-      $("watch-interval").focus();
+      $("watch-interval-min").focus();
       return;
     }
-    if (!Number.isFinite(rawMax) || rawMax < 1 || rawMax > 200) {
+    if (!Number.isFinite(rawMax) || rawMax < rawMin + 10) {
+      const fixedMax = Math.max(180, Math.round(rawMin) + 10);
+      $("watch-interval-max").value = String(fixedMax);
+      errBox.textContent = `最长等待秒数需至少比最短大 10 秒以保持真随机节奏，已自动调整为 ${fixedMax} 秒，请确认后再次点击开始。`;
+      errBox.hidden = false;
+      $("watch-interval-max").focus();
+      return;
+    }
+    if (!Number.isFinite(rawMaxAttempts) || rawMaxAttempts < 1 || rawMaxAttempts > 200) {
       errBox.textContent = "最大尝试次数需在 1 ~ 200 之间。";
       errBox.hidden = false;
       $("watch-max-attempts").focus();
@@ -758,20 +781,25 @@
     watchActionBusy = true;
     renderWatchModalState(currentWatcher());
     try {
+      const safeMin = Math.max(120, Math.round(rawMin));
+      const safeMax = Math.max(safeMin + 10, Math.round(rawMax));
       const payload = {
         gpu: selectedWatchGpu,
         fallback: $("watch-fallback").value || null,
         fallback_after: 3,
         high_mem: HIGH_MEM_SUPPORTED_GPUS.has(selectedWatchGpu) && $("watch-high-mem").checked,
-        interval_sec: Math.max(180, Math.round(rawInterval)),
-        max_attempts: Math.round(rawMax),
+        min_interval_sec: safeMin,
+        max_interval_sec: safeMax,
+        max_attempts: Math.round(rawMaxAttempts),
         desktop_notify: watchNotifyDesktop,
       };
       const res = await postJSON("/api/watch/start", payload);
       closeWatchModal();
+      const lo = res.min_interval_sec ?? payload.min_interval_sec;
+      const hi = res.max_interval_sec ?? payload.max_interval_sec;
       toast(`已启动安全蹲卡（目标 ${selectedWatchGpu}）`, {
         tone: "success",
-        description: `防封号间隔 ${res.interval_sec ?? payload.interval_sec} 秒 + 随机抖动，抢到真卡会第一时间弹窗提醒。`,
+        description: `每轮在 ${lo}～${hi} 秒内重新随机等待（绝不固定），抢到真卡会第一时间弹窗提醒。`,
         duration: 6000,
       });
       await refreshState();
@@ -815,9 +843,18 @@
   });
   $("watch-gpu-grid").addEventListener("change", () => syncHighMemControl(selectedWatchGpu));
   $("watch-fallback").addEventListener("change", () => syncHighMemControl(selectedWatchGpu));
-  $("watch-interval").addEventListener("blur", () => {
-    const v = Number($("watch-interval").value);
-    if (!Number.isFinite(v) || v < 180) $("watch-interval").value = "180";
+  $("watch-interval-min").addEventListener("blur", () => {
+    let lo = Number($("watch-interval-min").value);
+    if (!Number.isFinite(lo) || lo < 120) lo = 120;
+    $("watch-interval-min").value = String(Math.round(lo));
+    const hi = Number($("watch-interval-max").value);
+    if (!Number.isFinite(hi) || hi < lo + 10) $("watch-interval-max").value = String(Math.max(180, Math.round(lo) + 10));
+  });
+  $("watch-interval-max").addEventListener("blur", () => {
+    const lo = Math.max(120, Number($("watch-interval-min").value) || 120);
+    let hi = Number($("watch-interval-max").value);
+    if (!Number.isFinite(hi) || hi < lo + 10) hi = Math.max(180, lo + 10);
+    $("watch-interval-max").value = String(Math.round(hi));
   });
   $("watch-notify-web").addEventListener("change", (e) => {
     watchNotifyWeb = e.target.checked;
@@ -1291,7 +1328,7 @@
     const attemptTxt = effective.max_attempts ? `第 ${effective.attempt ?? 0} / ${effective.max_attempts} 轮` : "–";
     const cells = [
       ["目标显卡", gpuTxt],
-      ["防封号安全间隔", effective.interval_sec ? `${effective.interval_sec} 秒 + 随机抖动` : "–"],
+      ["防封号随机等待", watchIntervalRangeLabel(effective)],
       ["已分配真卡 / 进度", effective.assigned_gpu ? `${effective.assigned_gpu}（已核验）` : attemptTxt],
       ["最近更新时间", updated],
     ];

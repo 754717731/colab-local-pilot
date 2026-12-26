@@ -237,12 +237,16 @@ def _make_isolated_tmp_root(tmp_path: Path) -> Path:
     return root
 
 
-def test_watch_interval_clamped_to_180s_and_backoff_ladder(tmp_path: Path) -> None:
+def test_watch_interval_clamped_to_120s_and_random_backoff_windows(tmp_path: Path) -> None:
     root = _make_isolated_tmp_root(tmp_path)
     sleeps: list[float] = []
     logs: list[str] = []
+    seen_envs: list[dict[str, str]] = []
+    seen_timeouts: list[float | None] = []
 
     def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        seen_envs.append(dict(env))
+        seen_timeouts.append(timeout)
         return cp.CmdResult(
             returncode=1,
             stdout="",
@@ -251,25 +255,35 @@ def test_watch_interval_clamped_to_180s_and_backoff_ladder(tmp_path: Path) -> No
 
     runner = cp.WatchRunner(
         gpu="A100",
-        interval_sec=30,  # Below 180s red line!
-        max_attempts=4,
+        min_interval_sec=30,  # Below 120s red line!
+        max_interval_sec=180,
+        max_attempts=5,
         root_dir=root,
         runner_fn=fake_runner,
         sleep_fn=sleeps.append,
-        jitter_fn=lambda lo, hi: 20,  # Deterministic +20s jitter
+        uniform_fn=lambda lo, hi: (lo + hi) / 2.0 + 3.4,  # Deterministic mid-window float
         log_fn=logs.append,
     )
     rc = runner.run()
     assert rc == cp.EXIT_MAX_ATTEMPTS
     assert runner.interval_clamped is True
-    assert runner.interval_sec == 180
+    assert runner.min_interval_sec == 120
+    assert runner.max_interval_sec == 180
     assert any("防封号保护" in line for line in logs)
-    # 4 attempts -> 3 waits following 5m(300) -> 8m(480) -> 12m(720), each + 20s jitter
-    assert sleeps == [320, 500, 740]
+    # Every colab new invocation MUST disable hidden retries & cap request/subprocess timeout
+    assert len(seen_envs) == 5
+    for e in seen_envs:
+        assert e.get("COLAB_CLI_ASSIGN_RETRIES") == "0"
+        assert e.get("COLAB_CLI_REQUEST_TIMEOUT") == "75"
+    assert all(t == 150.0 for t in seen_timeouts)
+
+    # 5 attempts -> 4 waits in windows: [120,180] -> [150,210] -> [210,290] -> [290,380]
+    assert sleeps == [153.4, 183.4, 253.4, 338.4]
 
     ws = json.loads(runner.status_file.read_text(encoding="utf-8"))
     assert ws["state"] == "max_attempts_reached"
-    assert ws["interval_sec"] == 180
+    assert ws["min_interval_sec"] == 120
+    assert ws["max_interval_sec"] == 180
     assert ws["interval_clamped"] is True
 
 
@@ -341,21 +355,22 @@ def test_watch_downgrade_instant_stop_then_true_a100_exec_and_autostop(tmp_path:
     runner = cp.WatchRunner(
         gpu="A100",
         session_name="unit-a100",
-        interval_sec=240,
+        min_interval_sec=120,
+        max_interval_sec=180,
         max_attempts=5,
         exec_script=str(script),
         auto_stop=True,
         root_dir=root,
         runner_fn=fake_runner,
         sleep_fn=sleeps.append,
-        jitter_fn=lambda lo, hi: 25,
+        uniform_fn=lambda lo, hi: 146.5,
         log_fn=logs.append,
     )
     rc = runner.run()
     assert rc == cp.EXIT_OK
     # Sequence: new(1) -> exec(nvidia-smi T4) -> stop(downgrade!) -> sleep -> new(2) -> exec(nvidia-smi A100) -> exec(script) -> stop(auto-stop)
     assert actions == ["new", "exec", "stop", "new", "exec", "exec", "stop"]
-    assert len(sleeps) == 1 and sleeps[0] == 325  # 300s backoff + 25s jitter
+    assert len(sleeps) == 1 and sleeps[0] == 146.5
 
     # Check watch_status.json and exec log for secret redaction
     ws_text = runner.status_file.read_text(encoding="utf-8")
@@ -675,14 +690,15 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
             opener.open(opt_req, timeout=5.0)
         assert opt_exc.value.code == 403
 
-        # 4) Valid local POST with interval_sec=45 (<180s) & dry_run=True -> clamped to 180s and completes cleanly
+        # 4) Valid local POST with min_interval_sec=45 (<120s) & dry_run=True -> clamped to 120~180s and completes cleanly
         st_ok, d_ok = _http_post_json(
             f"{base}/api/watch/start",
             {
                 "gpu": "A100",
                 "fallback": "L4",
                 "high_mem": True,
-                "interval_sec": 45,
+                "min_interval_sec": 45,
+                "max_interval_sec": 180,
                 "max_attempts": 10,
                 "desktop_notify": False,
                 "dry_run": True,
@@ -691,7 +707,8 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
         )
         assert st_ok == 200, d_ok
         assert d_ok["ok"] is True
-        assert d_ok["interval_sec"] == 180
+        assert d_ok["min_interval_sec"] == 120
+        assert d_ok["max_interval_sec"] == 180
         assert d_ok["interval_clamped"] is True
         assert d_ok["dry_run"] is True
 
@@ -708,7 +725,8 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
         assert state_data["watcher"]["state"] == "dry_run_ok"
         assert state_data["watcher"]["requested_gpu"] == "A100"
         assert state_data["watcher"]["fallback_gpu"] == "L4"
-        assert state_data["watcher"]["interval_sec"] == 180
+        assert state_data["watcher"]["min_interval_sec"] == 120
+        assert state_data["watcher"]["max_interval_sec"] == 180
         assert state_data["watcher"]["interval_clamped"] is True
         assert state_data["watcher"]["running"] is False
 
@@ -1533,3 +1551,204 @@ def test_job_submit_high_mem_guard_on_primary_and_fallback(tmp_path: Path) -> No
     assert rec_fb["gpu"] == "L4"
     assert rec_fb["high_mem"] is False
     assert rec_fb["high_mem_clamped"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Timeout Crash Fix, Server Reconciliation, True 120~180s Random Interval Tests
+# ---------------------------------------------------------------------------
+
+
+def test_default_subprocess_runner_catches_timeout_cleanly() -> None:
+    paths = cp.ensure_runtime_dirs(PROJECT_ROOT)
+    env = cp.build_isolated_env(PROJECT_ROOT)
+    res = cp.default_subprocess_runner(
+        [str(paths["venv_python"]), "-c", "import time; time.sleep(10)"],
+        env=env,
+        timeout=0.6,
+    )
+    assert res.timed_out is True
+    assert res.returncode == 124
+    assert "timed out" in res.stderr.lower()
+
+
+def test_watch_timeout_no_server_instance_retries_smoothly_without_crashing(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+    sleeps: list[float] = []
+    logs: list[str] = []
+    attempts = [0]
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            attempts[0] += 1
+            assert env.get("COLAB_CLI_ASSIGN_RETRIES") == "0"
+            assert env.get("COLAB_CLI_REQUEST_TIMEOUT") == "75"
+            assert timeout == 150.0
+            if attempts[0] == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=150.0)
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "sessions":
+            return cp.CmdResult(returncode=0, stdout="[colab] No active sessions found on server.\n", stderr="")
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(returncode=0, stdout="NVIDIA A100-SXM4-40GB, 40960 MiB\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    runner = cp.WatchRunner(
+        gpu="A100",
+        session_name="timeout-retry-a100",
+        max_attempts=3,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=sleeps.append,
+        log_fn=logs.append,
+    )
+    rc = runner.run()
+    assert rc == cp.EXIT_OK
+    assert attempts[0] == 2
+    assert len(sleeps) == 1
+    assert 120.0 <= sleeps[0] <= 180.0
+    assert any("[单次响应超时] Google 后端响应超时且核验未产生新实例" in line for line in logs)
+    ws = json.loads(runner.status_file.read_text(encoding="utf-8"))
+    assert ws["state"] == "completed"
+    assert ws["assigned_gpu"] == "A100"
+
+
+def test_watch_timeout_reconciles_newly_allocated_gpu_and_rejects_downgrade(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+    logs: list[str] = []
+    stopped_targets: list[str] = []
+    round_num = [0]
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            round_num[0] += 1
+            return cp.CmdResult(returncode=124, stdout="", stderr="timed out after 150.0s", timed_out=True)
+        if sub == "sessions":
+            if round_num[0] == 1:
+                # Server actually allocated a downgraded T4 right as local timed out!
+                return cp.CmdResult(
+                    returncode=0,
+                    stdout="[?] gpu-t4-s-late001 | Hardware: T4 | Shape: Standard | Variant: GPU\n",
+                    stderr="",
+                )
+            # Round 2: Server allocated genuine A100 right as local timed out!
+            return cp.CmdResult(
+                returncode=0,
+                stdout="[?] gpu-a100-s-late002 | Hardware: A100 | Shape: Standard | Variant: GPU\n",
+                stderr="",
+            )
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            if round_num[0] == 1:
+                return cp.CmdResult(returncode=0, stdout="Tesla T4, 15360 MiB\n", stderr="")
+            return cp.CmdResult(returncode=0, stdout="NVIDIA A100-SXM4-40GB, 40960 MiB\n", stderr="")
+        if sub == "stop":
+            stopped_targets.append(cmd[cmd.index("-s") + 1])
+            return cp.CmdResult(returncode=0, stdout="[colab] Session terminated.\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    runner = cp.WatchRunner(
+        gpu="A100",
+        session_name="reconcile-a100",
+        max_attempts=3,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        log_fn=logs.append,
+    )
+    rc = runner.run()
+    assert rc == cp.EXIT_OK
+    assert round_num[0] == 2
+    assert len(stopped_targets) == 1
+    assert any("[超时对账成功]" in line for line in logs)
+    assert any("[防降级秒退]" in line for line in logs)
+    ws = json.loads(runner.status_file.read_text(encoding="utf-8"))
+    assert ws["state"] == "completed"
+    assert ws["assigned_gpu"] == "A100"
+
+
+def test_watch_true_random_intervals_vary_per_round_and_legacy_interval_compat() -> None:
+    # Default window: 120~180s
+    assert cp.resolve_watch_interval_window() == (120, 180, False)
+    # Narrow max auto-expanded to min + 10
+    assert cp.resolve_watch_interval_window(min_interval_sec=120, max_interval_sec=122) == (120, 130, True)
+    # Legacy custom interval_sec=240 -> [210, 270]
+    assert cp.resolve_watch_interval_window(interval_sec=240) == (210, 270, False)
+    # Legacy under-floor interval_sec=60 -> clamped to [120, 150]
+    assert cp.resolve_watch_interval_window(interval_sec=60) == (120, 150, True)
+
+    # Fresh random draws across 10 rounds must all be in [120, 180] and NOT fixed to one constant
+    samples = [cp.compute_random_wait_seconds(120, 180, 1)[2] for _ in range(10)]
+    assert all(120.0 <= s <= 180.0 for s in samples)
+    assert len(set(samples)) >= 5, f"Expected true per-round random intervals, got {samples}"
+
+    # Consecutive 503 random backoff windows
+    w2 = cp.compute_random_wait_seconds(120, 180, 2)
+    w3 = cp.compute_random_wait_seconds(120, 180, 3)
+    w4 = cp.compute_random_wait_seconds(120, 180, 4)
+    assert (w2[0], w2[1]) == (150, 210) and 150.0 <= w2[2] <= 210.0
+    assert (w3[0], w3[1]) == (210, 290) and 210.0 <= w3[2] <= 290.0
+    assert (w4[0], w4[1]) == (290, 380) and 290.0 <= w4[2] <= 380.0
+
+
+def test_watch_unexpected_exception_sets_error_state_never_stuck_requesting(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+
+    def exploding_runner(cmd, *, env, input_text=None, timeout=None):
+        raise RuntimeError("simulated unexpected boom with Bearer ya29.SecretToken1234567890")
+
+    runner = cp.WatchRunner(
+        gpu="A100",
+        max_attempts=3,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=exploding_runner,
+        sleep_fn=lambda _: None,
+        log_fn=lambda _: None,
+    )
+    rc = runner.run()
+    assert rc == cp.EXIT_ERROR
+    ws_text = runner.status_file.read_text(encoding="utf-8")
+    assert "ya29.SecretToken1234567890" not in ws_text
+    ws = json.loads(ws_text)
+    assert ws["state"] == "error"
+    assert ws["last_error_kind"] == "unexpected_error"
+    assert "未预料异常" in ws["last_message"]
+
+
+def test_watch_ssl_eof_network_drop_reconciles_and_retries_cleanly(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+    logs: list[str] = []
+    attempts = [0]
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            attempts[0] += 1
+            if attempts[0] == 1:
+                return cp.CmdResult(
+                    returncode=1,
+                    stdout="",
+                    stderr="SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol",
+                )
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "sessions":
+            return cp.CmdResult(returncode=0, stdout="[colab] No active sessions found on server.\n", stderr="")
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(returncode=0, stdout="NVIDIA L4, 23034 MiB\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    runner = cp.WatchRunner(
+        gpu="L4",
+        max_attempts=3,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        log_fn=logs.append,
+    )
+    assert runner.run() == cp.EXIT_OK
+    assert attempts[0] == 2
+    assert any("[代理/网络抖动]" in line for line in logs)

@@ -165,7 +165,7 @@
         <div class="card-head">
           <div>
             <h2>本机防封号蹲卡状态</h2>
-            <p class="card-desc">实时读取本机安全蹲卡日志（watch_status.json），内置 180 秒安全限速、5→8→12 分钟退避与防降级秒退保护。</p>
+            <p class="card-desc">实时读取本机安全蹲卡日志（watch_status.json），内置每次 2～3 分钟（120～180 秒）全随机间隔、禁用隐藏连发重试、超时服务端对账与防降级秒退保护。</p>
           </div>
           <div class="watch-head-right">
             <span class="status" id="watch-badge"></span>
@@ -559,14 +559,21 @@
     </div>
 
     <div class="wm-sec wm-two-col">
-      <label class="wm-field">
-        <span class="wm-label">4. 防封号轮询间隔</span>
-        <div class="field-input">
-          <input type="number" id="watch-interval" min="180" max="3600" step="10" value="240" inputmode="numeric">
-          <span class="unit">秒（≥180s）</span>
+      <div class="wm-field">
+        <span class="wm-label">4. 每次随机等待区间（防封号不固定）</span>
+        <div class="interval-range-row">
+          <div class="field-input">
+            <input type="number" id="watch-interval-min" min="120" max="3600" step="10" value="120" inputmode="numeric" aria-label="最短随机等待秒数">
+            <span class="unit">秒</span>
+          </div>
+          <span class="range-sep">～</span>
+          <div class="field-input">
+            <input type="number" id="watch-interval-max" min="130" max="3600" step="10" value="180" inputmode="numeric" aria-label="最长随机等待秒数">
+            <span class="unit">秒</span>
+          </div>
         </div>
-        <span class="wm-hint">默认 240 秒（4 分钟），前后端双重锁死最低 180 秒。</span>
-      </label>
+        <span class="wm-hint">默认 2～3 分钟（120～180 秒每次重新随机，防封号不固定），下限锁死 ≥120 秒。</span>
+      </div>
       <label class="wm-field">
         <span class="wm-label">最大尝试次数</span>
         <div class="field-input">
@@ -579,7 +586,7 @@
 
     <div class="safety-shield" role="note">
       <span class="safety-badge">🛡️ 已焊死防封号保护</span>
-      <span class="safety-text">最低 3 分钟温和询问 + 15~45s 随机抖动 + 503 自动退避 + 风控即刻停机 + 拿到假卡 2 秒秒退</span>
+      <span class="safety-text">每次 2～3 分钟（120～180s）真随机间隔 + 禁用隐藏连发重试 + 超时服务端对账 + 503 随机退避 + 风控熔断 + 假卡 2 秒秒退</span>
     </div>
 
     <div class="wm-sec">

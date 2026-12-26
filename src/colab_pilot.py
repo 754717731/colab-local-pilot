@@ -5,7 +5,8 @@ Wraps Google's official ``google-colab-cli`` and community ``colab-monitor``
 dashboard inside a 100% non-system-drive isolated runtime (``_runtime/``) with:
   - Cross-device remote OAuth2 copy-paste login (never uses local default browser)
   - Isolated file-backed keyring under ``_runtime/auth/`` (zero writes to C:\\)
-  - Hard anti-ban rate limiting (>=180s interval, jitter, 5->8->12m backoff, 403 abort)
+  - Hard anti-ban rate limiting (120~180s per-round random interval, random 503 backoff, 403 abort)
+  - Zero hidden retries (COLAB_CLI_ASSIGN_RETRIES=0) + timeout server-side reconciliation
   - Physical GPU verification via ``nvidia-smi`` + anti-downgrade instant release
   - Auto-execution with log streaming into ``colab-monitor`` + ``--auto-stop`` guard
 """
@@ -44,12 +45,24 @@ PILOT_VERSION = "0.3.0"
 AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
-# Hard anti-ban rate limit & backoff constants
-MIN_WATCH_INTERVAL_SEC = 180
-DEFAULT_WATCH_INTERVAL_SEC = 240
-JITTER_MIN_SEC = 15
-JITTER_MAX_SEC = 45
-CAPACITY_BACKOFF_LADDER = (300, 480, 720)  # 5 min -> 8 min -> 12 min
+# Hard anti-ban rate limit & random backoff constants
+MIN_WATCH_INTERVAL_SEC = 120
+DEFAULT_WATCH_MIN_INTERVAL_SEC = 120
+DEFAULT_WATCH_MAX_INTERVAL_SEC = 180
+DEFAULT_WATCH_INTERVAL_SEC = 150
+MIN_RANDOM_WINDOW_SPAN_SEC = 10
+# Random backoff windows for consecutive 503 / capacity failures (never fixed robotic intervals):
+#   1st miss -> base random window (default 120~180s, i.e., 2~3 minutes)
+#   2nd consecutive 503 -> 150~210s
+#   3rd consecutive 503 -> 210~290s
+#   4th+ consecutive 503 -> 290~380s
+CAPACITY_BACKOFF_WINDOWS: tuple[tuple[int, int], ...] = (
+    (150, 210),
+    (210, 290),
+    (290, 380),
+)
+COLAB_ASSIGN_SUBPROCESS_TIMEOUT_SEC = 150.0
+COLAB_ASSIGN_REQUEST_TIMEOUT_SEC = "75"
 DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 7897
 DEFAULT_MONITOR_PORT = 8765
@@ -150,6 +163,17 @@ _ENTITLEMENT_PATTERNS = (
     re.compile(r"\b400\b"),
     re.compile(r"REJECTED ACCELERATOR", re.IGNORECASE),
     re.compile(r"ENTITLEMENT", re.IGNORECASE),
+)
+
+_NETWORK_ERROR_PATTERNS = (
+    re.compile(r"SSLError", re.IGNORECASE),
+    re.compile(r"UNEXPECTED_EOF", re.IGNORECASE),
+    re.compile(r"ProxyError", re.IGNORECASE),
+    re.compile(r"ConnectionError", re.IGNORECASE),
+    re.compile(r"ConnectionResetError", re.IGNORECASE),
+    re.compile(r"RemoteDisconnected", re.IGNORECASE),
+    re.compile(r"MaxRetryError", re.IGNORECASE),
+    re.compile(r"Failed to establish a new connection", re.IGNORECASE),
 )
 
 _GPU_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -368,33 +392,134 @@ def now_iso() -> str:
 
 
 def clamp_watch_interval(interval_sec: int) -> tuple[int, bool]:
-    """Enforce >= 180s polling interval to prevent Google Colab anti-abuse flags."""
+    """Enforce >= 120s minimum polling floor to prevent Google Colab anti-abuse flags."""
     if interval_sec < MIN_WATCH_INTERVAL_SEC:
         return MIN_WATCH_INTERVAL_SEC, True
     return int(interval_sec), False
+
+
+def resolve_watch_interval_window(
+    min_interval_sec: int | None = None,
+    max_interval_sec: int | None = None,
+    interval_sec: int | None = None,
+) -> tuple[int, int, bool]:
+    """Resolve a true per-round random waiting window ``(min_sec, max_sec, clamped)``.
+
+    Rules:
+      - Default (no args or legacy default): ``[120, 180]`` (2~3 minutes, drawn fresh each round).
+      - Explicit ``min_interval_sec`` / ``max_interval_sec``: enforces ``min >= 120`` and
+        ``max >= min + 10`` so the interval is NEVER a fixed constant.
+      - Legacy ``interval_sec=X``: maps to ``[max(120, X - 30), max(150, X + 30)]`` so even legacy
+        callers always draw from a genuine random window.
+    """
+    if min_interval_sec is None and max_interval_sec is None:
+        if interval_sec is None or int(interval_sec) == DEFAULT_WATCH_INTERVAL_SEC:
+            return DEFAULT_WATCH_MIN_INTERVAL_SEC, DEFAULT_WATCH_MAX_INTERVAL_SEC, False
+        x = int(interval_sec)
+        clamped = x < MIN_WATCH_INTERVAL_SEC
+        eff_min = max(MIN_WATCH_INTERVAL_SEC, x - 30)
+        eff_max = max(150, x + 30)
+        if eff_max < eff_min + MIN_RANDOM_WINDOW_SPAN_SEC:
+            eff_max = eff_min + MIN_RANDOM_WINDOW_SPAN_SEC
+        return eff_min, eff_max, clamped
+
+    req_min = DEFAULT_WATCH_MIN_INTERVAL_SEC if min_interval_sec is None else int(min_interval_sec)
+    clamped = req_min < MIN_WATCH_INTERVAL_SEC
+    eff_min = max(MIN_WATCH_INTERVAL_SEC, req_min)
+
+    if max_interval_sec is None:
+        eff_max = (
+            DEFAULT_WATCH_MAX_INTERVAL_SEC
+            if eff_min <= DEFAULT_WATCH_MIN_INTERVAL_SEC
+            else max(DEFAULT_WATCH_MAX_INTERVAL_SEC, eff_min + 60)
+        )
+    else:
+        req_max = int(max_interval_sec)
+        if req_max < eff_min + MIN_RANDOM_WINDOW_SPAN_SEC:
+            eff_max = eff_min + MIN_RANDOM_WINDOW_SPAN_SEC
+            clamped = True
+        else:
+            eff_max = req_max
+
+    return eff_min, eff_max, clamped
+
+
+def compute_random_wait_seconds(
+    min_interval_sec: int,
+    max_interval_sec: int,
+    consecutive_capacity_errors: int,
+    *,
+    uniform_fn: Callable[[float, float], float] = random.uniform,
+) -> tuple[int, int, float]:
+    """Return ``(window_min, window_max, random_wait_sec)`` using fresh per-round random sampling.
+
+    - 1st miss (``consecutive_capacity_errors <= 1``): samples uniformly in ``[min, max]`` (default 120~180s).
+    - 2nd consecutive 503/capacity miss: expands to random window ``(150~210)s``.
+    - 3rd consecutive 503/capacity miss: expands to random window ``(210~290)s``.
+    - 4th+ consecutive 503/capacity miss: expands to random window ``(290~380)s``.
+    """
+    base_min, base_max, _ = resolve_watch_interval_window(
+        min_interval_sec=min_interval_sec, max_interval_sec=max_interval_sec
+    )
+    if consecutive_capacity_errors >= 2:
+        idx = min(consecutive_capacity_errors - 2, len(CAPACITY_BACKOFF_WINDOWS) - 1)
+        ladder_lo, ladder_hi = CAPACITY_BACKOFF_WINDOWS[idx]
+        win_lo = max(base_min, ladder_lo)
+        win_hi = max(base_max, ladder_hi, win_lo + MIN_RANDOM_WINDOW_SPAN_SEC)
+    else:
+        win_lo, win_hi = base_min, base_max
+
+    raw_wait = float(uniform_fn(float(win_lo), float(win_hi)))
+    clamped_wait = max(float(win_lo), min(float(win_hi), raw_wait))
+    return win_lo, win_hi, round(clamped_wait, 1)
 
 
 def compute_backoff_seconds(
     base_interval_sec: int,
     consecutive_capacity_errors: int,
     *,
-    jitter_fn: Callable[[int, int], int] = random.randint,
-) -> tuple[int, int, int]:
-    """Return ``(base_wait, jitter, total_wait)`` with 5->8->12m capacity backoff."""
-    safe_base, _ = clamp_watch_interval(base_interval_sec)
-    if consecutive_capacity_errors > 0:
-        idx = min(consecutive_capacity_errors - 1, len(CAPACITY_BACKOFF_LADDER) - 1)
-        ladder_wait = CAPACITY_BACKOFF_LADDER[idx]
-        wait_base = max(safe_base, ladder_wait)
-    else:
-        wait_base = safe_base
-    jitter = int(jitter_fn(JITTER_MIN_SEC, JITTER_MAX_SEC))
-    jitter = max(JITTER_MIN_SEC, min(JITTER_MAX_SEC, jitter))
-    return wait_base, jitter, wait_base + jitter
+    uniform_fn: Callable[[float, float], float] = random.uniform,
+) -> tuple[int, int, float]:
+    """Legacy-compatible wrapper around ``compute_random_wait_seconds``."""
+    lo, hi, _ = resolve_watch_interval_window(interval_sec=base_interval_sec)
+    return compute_random_wait_seconds(lo, hi, consecutive_capacity_errors, uniform_fn=uniform_fn)
+
+
+_SESSION_LINE_RE = re.compile(
+    r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s*\|\s*Hardware:\s*(?P<hardware>[^|]+?)"
+    r"(?:\s*\|\s*Shape:\s*(?P<shape>[^|]+?))?"
+    r"(?:\s*\|\s*Variant:\s*(?P<variant>[^|]+?))?\s*$"
+)
+
+
+def parse_colab_sessions_output(stdout_text: str) -> list[dict[str, Any]]:
+    """Parse stdout from ``colab sessions`` into structured assignment records."""
+    items: list[dict[str, Any]] = []
+    for raw_line in (stdout_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _SESSION_LINE_RE.match(line)
+        if not m:
+            continue
+        name = m.group("name").strip()
+        hw = m.group("hardware").strip().upper()
+        shape = (m.group("shape") or "Standard").strip()
+        variant = (m.group("variant") or "GPU").strip()
+        items.append(
+            {
+                "name": None if name == "?" else name,
+                "endpoint": m.group("endpoint").strip(),
+                "accelerator": "NONE" if hw == "CPU" else hw,
+                "machine_shape": "HIGH_RAM" if "high" in shape.lower() else "STANDARD",
+                "variant": variant,
+            }
+        )
+    return items
 
 
 def classify_assign_error(stderr_text: str, stdout_text: str = "") -> str:
-    """Classify ``colab new`` failure into risk_control / capacity / auth / entitlement / unknown."""
+    """Classify ``colab new`` failure into risk_control / auth / network / capacity / entitlement / unknown."""
     combined = f"{stderr_text}\n{stdout_text}"
     for pat in _RISK_CONTROL_PATTERNS:
         if pat.search(combined):
@@ -402,6 +527,9 @@ def classify_assign_error(stderr_text: str, stdout_text: str = "") -> str:
     for pat in _AUTH_ERROR_PATTERNS:
         if pat.search(combined):
             return "auth"
+    for pat in _NETWORK_ERROR_PATTERNS:
+        if pat.search(combined):
+            return "network"
     for pat in _CAPACITY_PATTERNS:
         if pat.search(combined):
             return "capacity"
@@ -459,6 +587,28 @@ class CmdResult:
     returncode: int
     stdout: str
     stderr: str
+    timed_out: bool = False
+
+
+def _terminate_subprocess_tree(pid: int) -> None:
+    """Force-terminate a timed-out local subprocess tree cleanly (zero orphan children)."""
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
 
 
 def default_subprocess_runner(
@@ -468,17 +618,45 @@ def default_subprocess_runner(
     input_text: str | None = None,
     timeout: float | None = None,
 ) -> CmdResult:
-    proc = subprocess.run(
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    proc = subprocess.Popen(
         list(cmd),
-        input=input_text,
-        capture_output=True,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=env,
-        timeout=timeout,
+        creationflags=creationflags,
     )
-    return CmdResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        return CmdResult(
+            returncode=proc.returncode,
+            stdout=stdout or "",
+            stderr=stderr or "",
+            timed_out=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        _terminate_subprocess_tree(proc.pid)
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            tail_out, tail_err = proc.communicate(timeout=5.0)
+        except Exception:
+            tail_out, tail_err = "", ""
+        raw_out = exc.output.decode("utf-8", errors="replace") if isinstance(exc.output, bytes) else (exc.output or "")
+        raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        out_str = tail_out or raw_out
+        err_parts = [
+            tail_err or raw_err,
+            f"[colab-pilot] Subprocess timed out after {timeout}s and was terminated cleanly.",
+        ]
+        err_str = "\n".join(p.strip() for p in err_parts if p and p.strip())
+        return CmdResult(returncode=124, stdout=out_str, stderr=err_str, timed_out=True)
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +729,9 @@ class WatchRunner:
         fallback_after: int = 3,
         high_mem: bool = False,
         session_name: str | None = None,
-        interval_sec: int = DEFAULT_WATCH_INTERVAL_SEC,
+        min_interval_sec: int | None = None,
+        max_interval_sec: int | None = None,
+        interval_sec: int | None = None,
         max_attempts: int = 30,
         exec_script: str | None = None,
         exec_timeout: float = 86400.0,
@@ -564,7 +744,9 @@ class WatchRunner:
         env: dict[str, str] | None = None,
         runner_fn: Callable[..., CmdResult] = default_subprocess_runner,
         sleep_fn: Callable[[float], None] = time.sleep,
-        jitter_fn: Callable[[int, int], int] = random.randint,
+        uniform_fn: Callable[[float, float], float] = random.uniform,
+        jitter_fn: Callable[[int, int], int] | None = None,
+        list_assignments_fn: Callable[[], list[dict[str, Any]]] | None = None,
         log_fn: Callable[[str], None] = print,
         desktop_notify_fn: Callable[[str, str], Any] | None = None,
     ) -> None:
@@ -577,8 +759,15 @@ class WatchRunner:
             str((env or os.environ).get("COLAB_PILOT_HIGH_MEM_CLAMPED", "")).strip() == "1"
         )
         self.session_name = session_name or f"pilot-{self.gpu.lower()}-{uuid.uuid4().hex[:6]}"
-        self.requested_interval_sec = int(interval_sec)
-        self.interval_sec, clamped_here = clamp_watch_interval(interval_sec)
+        self.requested_min_interval_sec = min_interval_sec
+        self.requested_max_interval_sec = max_interval_sec
+        self.requested_interval_sec = interval_sec
+        self.min_interval_sec, self.max_interval_sec, clamped_here = resolve_watch_interval_window(
+            min_interval_sec=min_interval_sec,
+            max_interval_sec=max_interval_sec,
+            interval_sec=interval_sec,
+        )
+        self.interval_sec = int(round((self.min_interval_sec + self.max_interval_sec) / 2))
         self.interval_clamped = clamped_here or (
             str((env or os.environ).get("COLAB_PILOT_INTERVAL_CLAMPED", "")).strip() == "1"
         )
@@ -594,9 +783,12 @@ class WatchRunner:
         self.env = env if env is not None else build_isolated_env(root_dir)
         self.runner_fn = runner_fn
         self.sleep_fn = sleep_fn
+        self.uniform_fn = uniform_fn
         self.jitter_fn = jitter_fn
+        self.list_assignments_fn = list_assignments_fn
         self.log_fn = log_fn
         self.desktop_notify_fn = desktop_notify_fn
+        self._reconciled_endpoint: str | None = None
 
         override_status = watch_status_path
         if override_status is None:
@@ -621,6 +813,8 @@ class WatchRunner:
             "high_mem": self.effective_high_mem,
             "effective_high_mem": self.effective_high_mem,
             "high_mem_clamped": self.high_mem_clamped,
+            "min_interval_sec": self.min_interval_sec,
+            "max_interval_sec": self.max_interval_sec,
             "interval_sec": self.interval_sec,
             "interval_clamped": self.interval_clamped,
             "max_attempts": self.max_attempts,
@@ -636,6 +830,7 @@ class WatchRunner:
             "last_error_kind": None,
             "last_message": None,
             "next_wait_sec": None,
+            "next_wait_window": [self.min_interval_sec, self.max_interval_sec],
             "next_attempt_at": None,
             "acquired_event_id": None,
             "acquired_at": None,
@@ -670,7 +865,13 @@ class WatchRunner:
         return trigger_windows_topmost_alert(title, body, env=self.env, python_exe=py_exe)
 
     def _emit(self, message: str) -> None:
-        self.log_fn(redact_secrets(message))
+        safe = redact_secrets(message)
+        self.log_fn(safe)
+        if self.log_fn is print and sys.stdout is not None:
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
 
     def _update_status(self, state: str, message: str, **extra: Any) -> None:
         safe_msg = redact_secrets(message)
@@ -695,15 +896,186 @@ class WatchRunner:
     def _colab_cmd(self, *args: str) -> list[str]:
         return [str(self.paths["colab_exe"]), *args]
 
-    def _stop_session(self, reason: str) -> CmdResult:
-        self._emit(f"[colab-pilot] 正在立即释放实例 '{self.session_name}'（原因：{reason}）...")
-        res = self.runner_fn(
-            self._colab_cmd("stop", "-s", self.session_name),
+    def _safe_run(
+        self,
+        cmd: Sequence[str],
+        *,
+        env: dict[str, str] | None = None,
+        input_text: str | None = None,
+        timeout: float | None = None,
+    ) -> CmdResult:
+        """Invoke ``self.runner_fn`` while guaranteeing ``TimeoutExpired`` never crashes WatchRunner."""
+        try:
+            return self.runner_fn(
+                list(cmd),
+                env=self.env if env is None else env,
+                input_text=input_text,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_raw = exc.output.decode("utf-8", errors="replace") if isinstance(exc.output, bytes) else (exc.output or "")
+            err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            msg = err_raw.strip() or f"Command timed out after {timeout}s"
+            return CmdResult(returncode=124, stdout=out_raw, stderr=msg, timed_out=True)
+
+    def _read_local_tracked_endpoints(self) -> set[str]:
+        sess_file = self.paths["colab_sessions"]
+        if not sess_file.exists():
+            return set()
+        try:
+            data = json.loads(sess_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    str(v.get("endpoint")).strip()
+                    for v in data.values()
+                    if isinstance(v, dict) and v.get("endpoint")
+                }
+        except Exception:
+            pass
+        return set()
+
+    def _list_server_assignments_direct(self) -> list[dict[str, Any]] | None:
+        """Query Google Colab active assignments directly with proxy credentials for adoption."""
+        saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR")}
+        try:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR"):
+                if k in self.env:
+                    os.environ[k] = self.env[k]
+            creds, _, _ = ensure_fresh_credentials(self.paths["auth"], min_ttl_seconds=120)
+            if creds is None:
+                return None
+            from colab_cli.client import Client, Prod
+            from google.auth.transport import requests as google_requests
+
+            session = google_requests.AuthorizedSession(creds)
+            client = Client(Prod(), session)
+            raw_items = client.list_assignments()
+            local_by_ep: dict[str, str] = {}
+            sess_file = self.paths["colab_sessions"]
+            if sess_file.exists():
+                try:
+                    raw_local = json.loads(sess_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_local, dict):
+                        for s_name, s_val in raw_local.items():
+                            if isinstance(s_val, dict) and s_val.get("endpoint"):
+                                local_by_ep[str(s_val["endpoint"])] = str(s_name)
+                except Exception:
+                    pass
+            results: list[dict[str, Any]] = []
+            for a in raw_items:
+                acc = getattr(a.accelerator, "value", str(a.accelerator)).upper()
+                var = getattr(a.variant, "name", str(a.variant))
+                shp = getattr(a.machine_shape, "name", str(a.machine_shape))
+                results.append(
+                    {
+                        "name": local_by_ep.get(a.endpoint),
+                        "endpoint": a.endpoint,
+                        "accelerator": acc,
+                        "variant": var,
+                        "machine_shape": shp,
+                        "runtime_proxy_info": a.runtime_proxy_info,
+                    }
+                )
+            return results
+        except Exception:
+            return None
+        finally:
+            for k, prev in saved.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+
+    def _list_live_assignments(self) -> list[dict[str, Any]]:
+        if self.list_assignments_fn is not None:
+            try:
+                return list(self.list_assignments_fn() or [])
+            except Exception:
+                return []
+        if self.runner_fn is default_subprocess_runner:
+            direct = self._list_server_assignments_direct()
+            if direct is not None:
+                return direct
+        res = self._safe_run(self._colab_cmd("sessions"), env=self.env, timeout=30.0)
+        if res.returncode != 0:
+            return []
+        return parse_colab_sessions_output(res.stdout)
+
+    def _adopt_reconciled_assignment(self, item: dict[str, Any]) -> None:
+        """Persist a server-side reconciled assignment into local ``sessions.json`` if proxy info exists."""
+        self._reconciled_endpoint = str(item.get("endpoint") or "") or None
+        proxy_info = item.get("runtime_proxy_info")
+        if proxy_info is None:
+            return
+        try:
+            from colab_cli.state import SessionState, StateStore
+
+            store = StateStore(str(self.paths["colab_sessions"]))
+            s_state = SessionState(
+                name=self.session_name,
+                token=proxy_info.token,
+                url=proxy_info.url,
+                endpoint=str(item["endpoint"]),
+                token_expires_at=proxy_info.expires_at() if hasattr(proxy_info, "expires_at") else None,
+                variant=str(item.get("variant") or "GPU"),
+                accelerator=str(item.get("accelerator") or self.gpu),
+                machine_shape=str(item.get("machine_shape") or "STANDARD"),
+            )
+            store.add(s_state)
+        except Exception:
+            pass
+
+    def _reconcile_after_timeout(
+        self, target_gpu: str, pre_endpoints: set[str]
+    ) -> dict[str, Any] | None:
+        """Check server assignments after a timed-out ``colab new`` to prevent missed/orphan GPUs."""
+        self._update_status(
+            "reconciling",
+            f"单次申请 {target_gpu} 响应超时，正在核验 Google 服务端是否已分配新实例...",
+            last_error_kind="timeout",
+        )
+        live = self._list_live_assignments()
+        # 1. Exact session name match (in case colab.exe persisted sessions.json right before timeout)
+        for item in live:
+            if item.get("name") == self.session_name:
+                self._adopt_reconciled_assignment(item)
+                return item
+        # 2. Brand-new untracked endpoint not present before this attempt
+        candidates = [
+            item
+            for item in live
+            if item.get("endpoint")
+            and str(item["endpoint"]) not in pre_endpoints
+            and not item.get("name")
+        ]
+        if not candidates:
+            return None
+        # Prefer one matching target_gpu if multiple appeared
+        for item in candidates:
+            if str(item.get("accelerator") or "").upper() == target_gpu.upper():
+                self._adopt_reconciled_assignment(item)
+                return item
+        chosen = candidates[0]
+        self._adopt_reconciled_assignment(chosen)
+        return chosen
+
+    def _stop_session(self, reason: str, target_override: str | None = None) -> CmdResult:
+        stop_target = target_override or self.session_name
+        self._emit(f"[colab-pilot] 正在立即释放实例 '{stop_target}'（原因：{reason}）...")
+        res = self._safe_run(
+            self._colab_cmd("stop", "-s", stop_target),
             env=self.env,
             timeout=60.0,
         )
+        if res.returncode != 0 and self._reconciled_endpoint and stop_target != self._reconciled_endpoint:
+            # Fallback to stopping by endpoint directly if session wasn't persisted locally
+            res = self._safe_run(
+                self._colab_cmd("stop", "-s", self._reconciled_endpoint),
+                env=self.env,
+                timeout=60.0,
+            )
         if res.returncode == 0:
-            self._emit(f"[colab-pilot] 实例 '{self.session_name}' 已成功释放止损。")
+            self._emit(f"[colab-pilot] 实例 '{stop_target}' 已成功释放止损。")
         else:
             self._emit(
                 f"[colab-pilot] 警告：释放实例返回退出码 {res.returncode}："
@@ -716,7 +1088,7 @@ class WatchRunner:
             "verifying_gpu",
             f"已申请到会话 {self.session_name}，正在通过 nvidia-smi 核验物理显卡型号（期望 {expected_gpu}）...",
         )
-        res = self.runner_fn(
+        res = self._safe_run(
             self._colab_cmd("exec", "-s", self.session_name, "--timeout", "45"),
             env=self.env,
             input_text=NVIDIA_SMI_PROBE_CODE,
@@ -804,10 +1176,40 @@ class WatchRunner:
         return res.returncode
 
     def run(self) -> int:
+        try:
+            return self._run_inner()
+        except KeyboardInterrupt:
+            self._emit("[colab-pilot] 收到中断信号，已安全停止蹲卡。")
+            try:
+                self._update_status(
+                    "cancelled",
+                    "已手动中断停止蹲卡（现有在线云端显卡不受影响）。",
+                    next_wait_sec=None,
+                    next_attempt_at=None,
+                )
+            except Exception:
+                pass
+            return EXIT_OK
+        except Exception as exc:
+            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}")
+            self._emit(f"[colab-pilot] 蹲卡进程遇到未预料异常并已安全退出：{safe_err}")
+            try:
+                self._update_status(
+                    "error",
+                    f"蹲卡进程遇到未预料异常已安全退出：{safe_err}",
+                    last_error_kind="unexpected_error",
+                    next_wait_sec=None,
+                    next_attempt_at=None,
+                )
+            except Exception:
+                pass
+            return EXIT_ERROR
+
+    def _run_inner(self) -> int:
         if self.interval_clamped:
             self._emit(
-                f"[防封号保护] 你传入的轮询间隔 {self.requested_interval_sec} 秒低于安全红线，"
-                f"已自动抬升至 {MIN_WATCH_INTERVAL_SEC} 秒（并附带 {JITTER_MIN_SEC}~{JITTER_MAX_SEC} 秒随机抖动）！"
+                f"[防封号保护] 你传入的轮询间隔低于安全红线或区间过窄，"
+                f"已自动修正为每次 {self.min_interval_sec}~{self.max_interval_sec} 秒全随机等待！"
             )
 
         if self.high_mem_clamped and (self.dry_run or not self.high_mem):
@@ -825,23 +1227,25 @@ class WatchRunner:
             self._update_status(
                 "dry_run_ok",
                 f"干跑自检通过：目标 {self.gpu}（备选 {self.fallback or '无'}），"
-                f"生效间隔 {self.interval_sec}s + {JITTER_MIN_SEC}~{JITTER_MAX_SEC}s 抖动，"
-                f"退避阶梯 {CAPACITY_BACKOFF_LADDER}s。",
+                f"每次随机等待 {self.min_interval_sec}~{self.max_interval_sec}s（绝不固定死秒数），"
+                f"连续缺卡随机退避 {list(CAPACITY_BACKOFF_WINDOWS)}s，COLAB_CLI_ASSIGN_RETRIES=0。",
             )
             self._emit(
                 f"[colab-pilot] Dry-run 自检完成：目标 GPU={self.gpu}，备选={self.fallback or '无'}，"
-                f"安全间隔={self.interval_sec}s（+{JITTER_MIN_SEC}~{JITTER_MAX_SEC}s 抖动），"
-                f"容量不足退避={list(CAPACITY_BACKOFF_LADDER)}s。"
+                f"随机等待区间={self.min_interval_sec}~{self.max_interval_sec}s，"
+                f"连续 503 随机退避={list(CAPACITY_BACKOFF_WINDOWS)}s，COLAB_CLI_ASSIGN_RETRIES=0。"
             )
             return EXIT_OK
 
         self._update_status(
             "watching",
-            f"开始温和蹲卡：主目标 {self.gpu}，备选 {self.fallback or '无'}，间隔 {self.interval_sec}s，最多 {self.max_attempts} 次。",
+            f"开始温和蹲卡：主目标 {self.gpu}，备选 {self.fallback or '无'}，"
+            f"每次 {self.min_interval_sec}~{self.max_interval_sec}s 全随机间隔，最多 {self.max_attempts} 次。",
         )
         self._emit(
             f"[colab-pilot] 启动防封号温和蹲卡：主目标={self.gpu}，备选={self.fallback or '无'}，"
-            f"会话名={self.session_name}，基准间隔={self.interval_sec}s，最大尝试={self.max_attempts}。"
+            f"会话名={self.session_name}，每次随机区间={self.min_interval_sec}~{self.max_interval_sec}s，"
+            f"最大尝试={self.max_attempts}（已禁用 colab_cli 隐藏重试 COLAB_CLI_ASSIGN_RETRIES=0）。"
         )
 
         consecutive_capacity = 0
@@ -878,12 +1282,76 @@ class WatchRunner:
             )
             self._emit(f"[colab-pilot] 第 {attempt}/{self.max_attempts} 次申请 {target_gpu}...")
 
+            # Snapshot pre-existing endpoints so timeout reconciliation never adopts an existing orphan GPU.
+            pre_endpoints = self._read_local_tracked_endpoints()
+            if self.runner_fn is default_subprocess_runner and self.list_assignments_fn is None:
+                direct_pre = self._list_server_assignments_direct()
+                if direct_pre:
+                    for item in direct_pre:
+                        if item.get("endpoint"):
+                            pre_endpoints.add(str(item["endpoint"]))
+
             cmd = self._colab_cmd("new", "-s", self.session_name, "--gpu", target_gpu)
             if effective_high_mem:
                 cmd.append("--high-mem")
 
-            res = self.runner_fn(cmd, env=self.env, timeout=180.0)
-            if res.returncode == 0:
+            # Disable hidden multi-retry bursts inside google-colab-cli (single clean attempt per round).
+            assign_env = dict(self.env)
+            assign_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+            assign_env["COLAB_CLI_REQUEST_TIMEOUT"] = COLAB_ASSIGN_REQUEST_TIMEOUT_SEC
+
+            self._reconciled_endpoint = None
+            res = self._safe_run(cmd, env=assign_env, timeout=COLAB_ASSIGN_SUBPROCESS_TIMEOUT_SEC)
+
+            is_timeout = bool(
+                res.timed_out
+                or res.returncode == 124
+                or (
+                    res.returncode != 0
+                    and re.search(r"timed out|readtimeout|read timed out", f"{res.stderr}\n{res.stdout}", re.IGNORECASE)
+                )
+            )
+            is_network_drop = bool(
+                not is_timeout
+                and res.returncode != 0
+                and classify_assign_error(res.stderr, res.stdout) == "network"
+            )
+            allocated = res.returncode == 0
+
+            if not allocated and (is_timeout or is_network_drop):
+                reconciled = self._reconcile_after_timeout(target_gpu, pre_endpoints)
+                if reconciled is not None:
+                    rec_ep = reconciled.get("endpoint") or self.session_name
+                    rec_acc = reconciled.get("accelerator") or "UNKNOWN"
+                    self._emit(
+                        f"[超时对账成功] 单次请求虽{'超时' if is_timeout else '网络抖动断开'}，但服务端已分配新实例 {rec_ep}（{rec_acc}），"
+                        "立即接管并进入 nvidia-smi 物理显卡核验！"
+                    )
+                    allocated = True
+                else:
+                    consecutive_capacity += 1
+                    if target_gpu == self.gpu:
+                        primary_capacity_misses += 1
+                    if is_network_drop:
+                        drop_msg = "[代理/网络抖动] 本机代理或 TLS 连接中途断开，核验服务端未产生新实例，平滑进入下一轮随机等待..."
+                        self._emit(drop_msg)
+                        self._update_status(
+                            "timeout_retry",
+                            drop_msg,
+                            last_error_kind="network",
+                            consecutive_capacity_errors=consecutive_capacity,
+                        )
+                    else:
+                        timeout_msg = "[单次响应超时] Google 后端响应超时且核验未产生新实例，平滑进入下一轮随机等待..."
+                        self._emit(timeout_msg)
+                        self._update_status(
+                            "timeout_retry",
+                            timeout_msg,
+                            last_error_kind="timeout",
+                            consecutive_capacity_errors=consecutive_capacity,
+                        )
+
+            if allocated:
                 matched, smi_info = self._verify_physical_gpu(target_gpu)
                 if not matched:
                     detected = smi_info.get("detected_family", "UNKNOWN")
@@ -935,7 +1403,7 @@ class WatchRunner:
                         f"蹲卡流程结束（退出码 {exit_code}，auto_stop={self.auto_stop}）。",
                     )
                     return exit_code
-            else:
+            elif not (is_timeout or is_network_drop):
                 kind = classify_assign_error(res.stderr, res.stdout)
                 snippet = redact_secrets((res.stderr or res.stdout).strip())[:300]
                 if kind == "risk_control":
@@ -986,12 +1454,19 @@ class WatchRunner:
                     consecutive_capacity += 1
                     if target_gpu == self.gpu:
                         primary_capacity_misses += 1
+                    if kind == "capacity" and "503" in snippet:
+                        friendly_cap = (
+                            f"{target_gpu} 当前云端算力池暂满（Google 后端约 30s 返回 503，账号与授权正常，"
+                            f"已连续缺卡 {consecutive_capacity} 次；可继续温和排队，或改选 L4/T4 备选卡）"
+                        )
+                    else:
+                        friendly_cap = f"{target_gpu} 暂不可用（{kind}）：{snippet}"
                     self._emit(
-                        f"[colab-pilot] {target_gpu} 暂不可用（类别={kind}，连续缺卡={consecutive_capacity}）：{snippet}"
+                        f"[colab-pilot] {friendly_cap}"
                     )
                     self._update_status(
                         "capacity_unavailable",
-                        f"{target_gpu} 暂不可用（{kind}）：{snippet}",
+                        friendly_cap,
                         last_error_kind=kind,
                         consecutive_capacity_errors=consecutive_capacity,
                     )
@@ -999,24 +1474,32 @@ class WatchRunner:
             if attempt >= self.max_attempts:
                 break
 
-            wait_base, jitter, total_wait = compute_backoff_seconds(
-                self.interval_sec,
+            win_lo, win_hi, total_wait = compute_random_wait_seconds(
+                self.min_interval_sec,
+                self.max_interval_sec,
                 consecutive_capacity,
-                jitter_fn=self.jitter_fn,
+                uniform_fn=self.uniform_fn,
             )
             next_at = (
                 datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=total_wait)
             ).isoformat()
+            range_desc = (
+                f"{win_lo // 60}~{win_hi // 60} 分钟随机区间 · {win_lo}~{win_hi}s"
+                if (win_lo % 60 == 0 and win_hi % 60 == 0)
+                else f"{win_lo}~{win_hi} 秒随机退避区间"
+            )
+            wait_msg = (
+                f"本轮随机等待 {total_wait:.1f} 秒（{range_desc}）后进行第 {attempt + 1}/{self.max_attempts} 次尝试"
+            )
             self._update_status(
                 "waiting_backoff",
-                f"温和退避等待 {total_wait}s（基准 {wait_base}s + 抖动 {jitter}s），随后进入第 {attempt + 1} 次尝试。",
+                wait_msg,
                 next_wait_sec=total_wait,
+                next_wait_window=[win_lo, win_hi],
                 next_attempt_at=next_at,
                 consecutive_capacity_errors=consecutive_capacity,
             )
-            self._emit(
-                f"[colab-pilot] 防封号退避等待 {total_wait} 秒（基准 {wait_base}s + 随机抖动 {jitter}s）..."
-            )
+            self._emit(f"[colab-pilot] {wait_msg}...")
             self.sleep_fn(total_wait)
 
         self._update_status(
@@ -1671,6 +2154,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
         fallback_after=args.fallback_after,
         high_mem=args.high_mem,
         session_name=args.session,
+        min_interval_sec=args.min_interval_sec,
+        max_interval_sec=args.max_interval_sec,
         interval_sec=args.interval_sec,
         max_attempts=args.max_attempts,
         exec_script=args.exec_script,
@@ -2044,10 +2529,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument("-s", "--session", default=None, help="自定义会话名称（默认自动生成）")
     p_watch.add_argument(
+        "--min-interval-sec",
+        type=int,
+        default=None,
+        help=f"每轮随机等待的最短秒数（防封号安全下限 >= {MIN_WATCH_INTERVAL_SEC}s，默认 {DEFAULT_WATCH_MIN_INTERVAL_SEC}s）",
+    )
+    p_watch.add_argument(
+        "--max-interval-sec",
+        type=int,
+        default=None,
+        help=f"每轮随机等待的最长秒数（默认 {DEFAULT_WATCH_MAX_INTERVAL_SEC}s，自动保证 >= 最短 + 10s）",
+    )
+    p_watch.add_argument(
         "--interval-sec",
         type=int,
-        default=DEFAULT_WATCH_INTERVAL_SEC,
-        help=f"基础轮询间隔秒数（硬红线 >= {MIN_WATCH_INTERVAL_SEC}s，默认 {DEFAULT_WATCH_INTERVAL_SEC}s）",
+        default=None,
+        help="兼容旧参数：未指定时默认 120~180s 随机；传自定义值 X 时在 [max(120, X-30), max(150, X+30)] 随机浮动",
     )
     p_watch.add_argument("--max-attempts", type=int, default=30, help="最大尝试次数（默认 30）")
     p_watch.add_argument("--exec", dest="exec_script", default=None, help="抢到真卡后自动执行的本地 .py/.ipynb 脚本")

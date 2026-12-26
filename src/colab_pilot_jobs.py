@@ -889,10 +889,13 @@ class JobManager:
 
         # Step 1: Allocate a new session if user did not specify an existing session
         if not record["reuse_session"]:
+            assign_env = dict(run_env)
+            assign_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+            assign_env["COLAB_CLI_REQUEST_TIMEOUT"] = "75"
             new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", gpu_up]
             if primary_high_mem:
                 new_cmd.append("--high-mem")
-            res_new = self.runner_fn(new_cmd, env=run_env, timeout=180.0)
+            res_new = self.runner_fn(new_cmd, env=assign_env, timeout=150.0)
             if res_new.returncode != 0 and fb_up:
                 fb_high_mem = bool(requested_high_mem and supports_high_mem(fb_up))
                 if requested_high_mem and not fb_high_mem:
@@ -900,7 +903,7 @@ class JobManager:
                 new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", fb_up]
                 if fb_high_mem:
                     new_cmd.append("--high-mem")
-                res_new = self.runner_fn(new_cmd, env=run_env, timeout=180.0)
+                res_new = self.runner_fn(new_cmd, env=assign_env, timeout=150.0)
                 if res_new.returncode == 0:
                     record["gpu"] = fb_up
                     record["high_mem"] = fb_high_mem

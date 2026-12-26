@@ -447,6 +447,9 @@ body.modal-open { overflow: hidden; }
 .wm-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 600px) { .wm-two-col { grid-template-columns: minmax(0, 1fr); } }
 .wm-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.interval-range-row { display: flex; align-items: center; gap: 6px; }
+.interval-range-row .field-input { flex: 1; min-width: 0; }
+.range-sep { color: var(--muted-foreground); font-weight: 600; flex: none; }
 .wm-select {
   height: 34px; padding: 0 10px; border: 1px solid var(--input); border-radius: var(--radius-lg);
   background: var(--card); color: var(--foreground); font-size: 13px; width: 100%;
@@ -1155,7 +1158,7 @@ body.drawer-open { overflow: hidden; }
 .tip[data-side="bottom"]::after { top: -3px; }
 
 .toaster {
-  position: fixed; z-index: 80; right: 16px; bottom: 16px; width: min(360px, calc(100vw - 32px));
+  position: fixed; z-index: 80; right: 16px; top: 64px; width: min(360px, calc(100vw - 32px));
   display: flex; flex-direction: column; gap: 8px; pointer-events: none;
 }
 .toast {

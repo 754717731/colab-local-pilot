@@ -898,10 +898,20 @@ class WatchProcessManager:
                 next_in_sec = None
 
         raw_state = status.get("state")
-        if running and raw_state in (None, "idle", "cancelled", "dry_run_ok", "completed", "max_attempts_reached"):
+        if running and raw_state in (None, "idle", "cancelled", "dry_run_ok", "completed", "max_attempts_reached", "error"):
             effective_state = "initializing"
+        elif not running and raw_state in ("initializing", "watching", "requesting", "verifying_gpu", "reconciling", "waiting_backoff"):
+            # Guard against stale in-progress state if a watcher exited unexpectedly.
+            effective_state = "error"
         else:
             effective_state = raw_state or "idle"
+
+        min_iv = status.get("min_interval_sec")
+        max_iv = status.get("max_interval_sec")
+        iv = status.get("interval_sec")
+        if min_iv is None or max_iv is None:
+            min_iv = 120
+            max_iv = 180
 
         return {
             "running": running,
@@ -914,7 +924,9 @@ class WatchProcessManager:
             "high_mem": bool(status.get("high_mem", False)),
             "effective_high_mem": bool(status.get("effective_high_mem", status.get("high_mem", False))),
             "high_mem_clamped": bool(status.get("high_mem_clamped", False)),
-            "interval_sec": status.get("interval_sec"),
+            "min_interval_sec": int(min_iv),
+            "max_interval_sec": int(max_iv),
+            "interval_sec": iv if iv is not None else int(round((int(min_iv) + int(max_iv)) / 2)),
             "interval_clamped": bool(status.get("interval_clamped", False)),
             "attempt": int(status.get("attempt") or 0),
             "max_attempts": int(status.get("max_attempts") or 30),
@@ -925,6 +937,7 @@ class WatchProcessManager:
             "last_message": status.get("last_message"),
             "last_error_kind": status.get("last_error_kind"),
             "next_wait_sec": status.get("next_wait_sec") if running else None,
+            "next_wait_window": status.get("next_wait_window") or [int(min_iv), int(max_iv)],
             "next_attempt_at": next_attempt_at if running else None,
             "next_attempt_in_sec": next_in_sec,
             "started_at": status.get("started_at"),
@@ -938,12 +951,11 @@ class WatchProcessManager:
 
     def start(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         from colab_pilot import (
-            DEFAULT_WATCH_INTERVAL_SEC,
             PILOT_VERSION,
             SUPPORTED_GPUS,
             build_isolated_env,
-            clamp_watch_interval,
             high_mem_guard_message,
+            resolve_watch_interval_window,
             runtime_paths,
             supports_high_mem,
             write_json_atomic,
@@ -976,11 +988,34 @@ class WatchProcessManager:
         except (TypeError, ValueError):
             fallback_after = 3
 
-        try:
-            req_interval = int(params.get("interval_sec", DEFAULT_WATCH_INTERVAL_SEC))
-        except (TypeError, ValueError):
-            req_interval = DEFAULT_WATCH_INTERVAL_SEC
-        safe_interval, interval_clamped = clamp_watch_interval(req_interval)
+        raw_min = params.get("min_interval_sec")
+        raw_max = params.get("max_interval_sec")
+        raw_legacy = params.get("interval_sec")
+        parsed_min: int | None = None
+        parsed_max: int | None = None
+        parsed_legacy: int | None = None
+        if raw_min is not None and str(raw_min).strip() != "":
+            try:
+                parsed_min = int(raw_min)
+            except (TypeError, ValueError):
+                parsed_min = None
+        if raw_max is not None and str(raw_max).strip() != "":
+            try:
+                parsed_max = int(raw_max)
+            except (TypeError, ValueError):
+                parsed_max = None
+        if parsed_min is None and parsed_max is None and raw_legacy is not None and str(raw_legacy).strip() != "":
+            try:
+                parsed_legacy = int(raw_legacy)
+            except (TypeError, ValueError):
+                parsed_legacy = None
+
+        safe_min, safe_max, interval_clamped = resolve_watch_interval_window(
+            min_interval_sec=parsed_min,
+            max_interval_sec=parsed_max,
+            interval_sec=parsed_legacy,
+        )
+        safe_interval = int(round((safe_min + safe_max) / 2))
 
         try:
             max_attempts = max(1, min(200, int(params.get("max_attempts", 30))))
@@ -1019,8 +1054,10 @@ class WatchProcessManager:
                 "watch",
                 "--gpu",
                 gpu,
-                "--interval-sec",
-                str(safe_interval),
+                "--min-interval-sec",
+                str(safe_min),
+                "--max-interval-sec",
+                str(safe_max),
                 "--max-attempts",
                 str(max_attempts),
                 "--fallback-after",
@@ -1037,6 +1074,7 @@ class WatchProcessManager:
                 cmd.append("--dry-run")
 
             env = build_isolated_env(PROJECT_ROOT)
+            env["PYTHONUNBUFFERED"] = "1"
             env["COLAB_PILOT_WATCH_STATUS"] = str(self.watch_status_path)
             if interval_clamped:
                 env["COLAB_PILOT_INTERVAL_CLAMPED"] = "1"
@@ -1063,8 +1101,8 @@ class WatchProcessManager:
                     }
                 )
             init_msg = (
-                f"正在启动安全蹲卡进程（目标 {gpu}，备选 {fallback or '无'}，防封号间隔 {safe_interval}s"
-                f"{'，已从 ' + str(req_interval) + 's 自动抬升至安全红线' if interval_clamped else ''}"
+                f"正在启动安全蹲卡进程（目标 {gpu}，备选 {fallback or '无'}，每次随机等待 {safe_min}~{safe_max}s"
+                f"{'，已自动抬升至安全下限区间' if interval_clamped else ''}"
                 f"{'，已自动关闭 ' + gpu + ' 不支持的高内存参数防 400 误报' if high_mem_clamped else ''}）..."
             )
             init_events.append({"at": now, "state": "initializing", "attempt": 0, "message": init_msg})
@@ -1081,6 +1119,8 @@ class WatchProcessManager:
                     "high_mem": high_mem,
                     "effective_high_mem": high_mem,
                     "high_mem_clamped": high_mem_clamped,
+                    "min_interval_sec": safe_min,
+                    "max_interval_sec": safe_max,
                     "interval_sec": safe_interval,
                     "interval_clamped": interval_clamped,
                     "max_attempts": max_attempts,
@@ -1096,6 +1136,7 @@ class WatchProcessManager:
                     "last_error_kind": None,
                     "last_message": init_msg,
                     "next_wait_sec": None,
+                    "next_wait_window": [safe_min, safe_max],
                     "next_attempt_at": None,
                     "acquired_event_id": None,
                     "acquired_at": None,
@@ -1106,13 +1147,22 @@ class WatchProcessManager:
             )
 
             self.watch_log_path.parent.mkdir(parents=True, exist_ok=True)
+            # Archive previous watch_runner.log to _runtime/tmp/ so fresh runs show clean live logs
+            # (never polluted by historical tracebacks from earlier sessions).
+            if self.watch_log_path.exists() and self.watch_log_path.stat().st_size > 0:
+                try:
+                    prev_archive = paths["tmp"] / "watch_runner.prev.log"
+                    prev_archive.parent.mkdir(parents=True, exist_ok=True)
+                    prev_archive.write_bytes(self.watch_log_path.read_bytes()[-65536:])
+                except Exception:
+                    pass
             creationflags = 0
             if os.name == "nt":
                 creationflags = (
                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
                     | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 )
-            log_fh = open(self.watch_log_path, "ab")
+            log_fh = open(self.watch_log_path, "wb")
             try:
                 proc = self._popen_fn(
                     cmd,
@@ -1145,6 +1195,8 @@ class WatchProcessManager:
         return 200, {
             "ok": True,
             "pid": snap.get("pid") or self._pid,
+            "min_interval_sec": safe_min,
+            "max_interval_sec": safe_max,
             "interval_sec": safe_interval,
             "interval_clamped": interval_clamped,
             "high_mem": high_mem,
@@ -1258,6 +1310,7 @@ class PilotDashboard(Dashboard):
         self._proxy_cache: tuple[float, dict[str, Any]] | None = None
         self._probe_lock = threading.Lock()
         self._probe_cache: dict[str, dict[str, Any]] = {}
+        self._last_seen_acquired_event_id: str | None = None
 
     def should_stay_awake(self) -> bool:
         """Used by Lazy Sleep Mode: stay awake only if watcher, auto-stop guard, or offline job is active."""
@@ -1625,6 +1678,11 @@ class PilotDashboard(Dashboard):
 
         samples_count = len(self.usage_log.read()) if self.usage_log else 0
         watcher_snap = _redact_obj(self.watch_manager.snapshot())
+        acq_id = watcher_snap.get("acquired_event_id")
+        if acq_id and acq_id != self._last_seen_acquired_event_id:
+            self._last_seen_acquired_event_id = acq_id
+            if self.poller is not None and hasattr(self.poller, "force_refresh_soon"):
+                self.poller.force_refresh_soon()
         lazy_sleep = (
             self.poller.lazy_sleep_snapshot()
             if (self.poller is not None and hasattr(self.poller, "lazy_sleep_snapshot"))
