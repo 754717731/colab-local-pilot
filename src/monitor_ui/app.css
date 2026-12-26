@@ -485,6 +485,28 @@ body.modal-open { overflow: hidden; }
 .wm-check-box input, .wm-check-row input { margin-top: 3px; accent-color: var(--primary); flex: none; width: 15px; height: 15px; }
 .wm-check-box span, .wm-check-row span { display: flex; flex-direction: column; gap: 1px; line-height: 1.45; }
 .wm-check-box small, .wm-check-row small { color: var(--muted-foreground); font-size: 11.5px; }
+.wm-check-box.is-disabled {
+  opacity: 0.68;
+  cursor: not-allowed;
+  background: var(--muted);
+  border-style: dashed;
+}
+.wm-check-box.is-disabled input { cursor: not-allowed; }
+.wm-highmem-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  padding: 6px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.wm-highmem-hint.is-guarded {
+  color: var(--warning);
+  background: color-mix(in oklab, var(--warning-soft) 88%, var(--card));
+  border-color: color-mix(in oklab, var(--warning) 42%, var(--border));
+  font-weight: 500;
+}
 .notify-checks { display: flex; flex-direction: column; gap: 8px; }
 .safety-shield {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;

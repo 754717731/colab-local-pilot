@@ -550,10 +550,11 @@
       </label>
       <div class="wm-field">
         <span class="wm-label">3. 内存规格</span>
-        <label class="wm-check-box">
+        <label class="wm-check-box" id="watch-high-mem-box">
           <input type="checkbox" id="watch-high-mem">
-          <span><strong>启用高内存模式（High-RAM）</strong><small>适合大数据集与大模型加载</small></span>
+          <span><strong>启用高内存模式（High-RAM）</strong><small id="watch-high-mem-sub">适合大数据集与大模型加载（仅 A100 / T4 可选）</small></span>
         </label>
+        <div class="wm-highmem-hint" id="watch-high-mem-hint" role="status" aria-live="polite">仅 A100 与 T4 区分高低内存档；若同时设置了 L4 备选卡，降级到 L4 时后台也会自动去勾防报错。</div>
       </div>
     </div>
 

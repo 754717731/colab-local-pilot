@@ -442,6 +442,9 @@
     T4: { gpu_name: "Tesla T4", memory_mib: 15360 },
     G4: { gpu_name: "NVIDIA RTX PRO / G4", memory_mib: 24576 },
   };
+  const HIGH_MEM_SUPPORTED_GPUS = new Set(["T4", "A100"]);
+  const HIGH_MEM_GUARDED_HINT = "已自动关闭：H100 / L4 / G4 默认自带固定大内存，不支持额外勾选高内存（仅 A100 与 T4 区分高低内存档）。";
+  const HIGH_MEM_NORMAL_HINT = "仅 A100 与 T4 区分高低内存档；若同时设置了 L4 备选卡，降级到 L4 时后台也会自动去勾防报错。";
   let selectedWatchGpu = store.get("watch_gpu") || "A100";
   if (!GPU_SIM_SPECS[selectedWatchGpu]) selectedWatchGpu = "A100";
   let watchNotifyWeb = store.get("watch_notify_web") !== "0";
@@ -498,6 +501,34 @@
     document.body.classList.toggle("modal-open", anyOpen);
   }
 
+  function syncHighMemControl(gpu) {
+    const g = String(gpu || selectedWatchGpu || "A100").toUpperCase();
+    const supported = HIGH_MEM_SUPPORTED_GPUS.has(g);
+    const cb = $("watch-high-mem");
+    const box = $("watch-high-mem-box");
+    const sub = $("watch-high-mem-sub");
+    const hint = $("watch-high-mem-hint");
+    if (!cb) return;
+    if (!supported) {
+      cb.checked = false;
+      cb.disabled = true;
+      if (box) box.classList.add("is-disabled");
+      if (sub) sub.textContent = `${g} 自带固定大内存，已自动关闭高内存选项`;
+      if (hint) {
+        hint.textContent = HIGH_MEM_GUARDED_HINT;
+        hint.classList.add("is-guarded");
+      }
+    } else {
+      cb.disabled = false;
+      if (box) box.classList.remove("is-disabled");
+      if (sub) sub.textContent = "适合大数据集与大模型加载（仅 A100 / T4 可选）";
+      if (hint) {
+        hint.textContent = HIGH_MEM_NORMAL_HINT;
+        hint.classList.remove("is-guarded");
+      }
+    }
+  }
+
   function selectWatchGpu(gpu) {
     selectedWatchGpu = GPU_SIM_SPECS[gpu] ? gpu : "A100";
     store.set("watch_gpu", selectedWatchGpu);
@@ -506,6 +537,7 @@
     }
     const fb = $("watch-fallback");
     if (fb && fb.value === selectedWatchGpu) fb.value = "";
+    syncHighMemControl(selectedWatchGpu);
   }
 
   function renderWatchModalState(watcher) {
@@ -643,7 +675,7 @@
       if (running) {
         const [label, tone] = WATCH_STATE[watcher.state] ?? [watcher.state || "蹲卡中", "busy"];
         const fbTxt = watcher.fallback_gpu ? ` · 备选 ${watcher.fallback_gpu}` : " · 非目标卡秒退";
-        const hmTxt = watcher.high_mem ? " · 高内存" : "";
+        const hmTxt = (watcher.effective_high_mem ?? watcher.high_mem) ? " · 高内存" : "";
         const dryTxt = watcher.dry_run ? " · 干跑模式" : "";
         $("wlb-title").textContent = `正在安全蹲守 ${target} 显卡${fbTxt}${hmTxt}${dryTxt}`;
         $("wlb-sub").textContent = `PID ${watcher.pid ?? "–"} · 防封号间隔 ${watcher.interval_sec ?? 240} 秒 + 随机抖动 · 停止仅结束本机等待循环，不影响云端显卡`;
@@ -730,7 +762,7 @@
         gpu: selectedWatchGpu,
         fallback: $("watch-fallback").value || null,
         fallback_after: 3,
-        high_mem: $("watch-high-mem").checked,
+        high_mem: HIGH_MEM_SUPPORTED_GPUS.has(selectedWatchGpu) && $("watch-high-mem").checked,
         interval_sec: Math.max(180, Math.round(rawInterval)),
         max_attempts: Math.round(rawMax),
         desktop_notify: watchNotifyDesktop,
@@ -781,6 +813,8 @@
     const card = e.target.closest(".gpu-card");
     if (card) selectWatchGpu(card.dataset.gpu);
   });
+  $("watch-gpu-grid").addEventListener("change", () => syncHighMemControl(selectedWatchGpu));
+  $("watch-fallback").addEventListener("change", () => syncHighMemControl(selectedWatchGpu));
   $("watch-interval").addEventListener("blur", () => {
     const v = Number($("watch-interval").value);
     if (!Number.isFinite(v) || v < 180) $("watch-interval").value = "180";

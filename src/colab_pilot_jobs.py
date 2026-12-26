@@ -790,6 +790,7 @@ class JobManager:
         entry: str,
         gpu: str = "A100",
         fallback: str | None = None,
+        high_mem: bool = False,
         session: str | None = None,
         drive_dir: str | None = None,
         gh_repo: str | None = None,
@@ -798,7 +799,13 @@ class JobManager:
         dry_run: bool = False,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        from colab_pilot import SUPPORTED_GPUS, build_isolated_env, redact_secrets
+        from colab_pilot import (
+            SUPPORTED_GPUS,
+            build_isolated_env,
+            high_mem_guard_message,
+            redact_secrets,
+            supports_high_mem,
+        )
 
         gpu_up = (gpu or "A100").strip().upper()
         if gpu_up not in SUPPORTED_GPUS:
@@ -838,6 +845,9 @@ class JobManager:
             gh_token_present = bool(gh_token)
 
         target_session = (session or "").strip() or f"pilot-{gpu_up.lower()}-{job_id[-6:]}"
+        requested_high_mem = bool(high_mem)
+        primary_high_mem = bool(requested_high_mem and supports_high_mem(gpu_up))
+        high_mem_clamped = bool(requested_high_mem and not primary_high_mem)
 
         record: dict[str, Any] = {
             "job_id": job_id,
@@ -845,6 +855,8 @@ class JobManager:
             "reuse_session": bool(session and session.strip()),
             "gpu": gpu_up,
             "fallback": fb_up,
+            "high_mem": primary_high_mem,
+            "high_mem_clamped": high_mem_clamped,
             "code_dir": str(src_dir),
             "entry": manifest.entry_rel,
             "drive_dir": safe_drive_dir,
@@ -863,10 +875,11 @@ class JobManager:
         }
 
         if dry_run:
+            guard_note = f" {high_mem_guard_message(gpu_up)}" if high_mem_clamped else ""
             record["last_message"] = (
                 f"干跑预检通过：打包 {manifest.to_dict()['file_count']} 个代码文件"
                 f"（{manifest.bundle_size_bytes / 1024:.1f} KB，已自动排除 {manifest.to_dict()['skipped_count']} 个缓存/密钥/大文件），"
-                f"重权重存共享云盘 MyDrive/{safe_drive_dir}，轻结果{'同步 ' + safe_gh_repo if safe_gh_repo else '仅走云盘'}。"
+                f"重权重存共享云盘 MyDrive/{safe_drive_dir}，轻结果{'同步 ' + safe_gh_repo if safe_gh_repo else '仅走云盘'}。{guard_note}"
             )
             self._upsert_job(record)
             return record
@@ -877,12 +890,20 @@ class JobManager:
         # Step 1: Allocate a new session if user did not specify an existing session
         if not record["reuse_session"]:
             new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", gpu_up]
+            if primary_high_mem:
+                new_cmd.append("--high-mem")
             res_new = self.runner_fn(new_cmd, env=run_env, timeout=180.0)
             if res_new.returncode != 0 and fb_up:
+                fb_high_mem = bool(requested_high_mem and supports_high_mem(fb_up))
+                if requested_high_mem and not fb_high_mem:
+                    record["high_mem_clamped"] = True
                 new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", fb_up]
+                if fb_high_mem:
+                    new_cmd.append("--high-mem")
                 res_new = self.runner_fn(new_cmd, env=run_env, timeout=180.0)
                 if res_new.returncode == 0:
                     record["gpu"] = fb_up
+                    record["high_mem"] = fb_high_mem
             if res_new.returncode != 0:
                 detail = redact_secrets((res_new.stderr or res_new.stdout).strip())
                 record["state"] = "submit_failed"

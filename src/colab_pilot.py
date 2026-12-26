@@ -56,6 +56,23 @@ DEFAULT_MONITOR_PORT = 8765
 
 SUPPORTED_GPUS = ("T4", "L4", "G4", "A100", "H100")
 
+# Google Colab /tun/m/assign only accepts shape=hm (--high-mem) on T4 and A100.
+# H100 / L4 / G4 already come with fixed large RAM and return HTTP 400 if --high-mem is passed.
+HIGH_MEM_SUPPORTED_GPUS: frozenset[str] = frozenset({"T4", "A100"})
+
+
+def supports_high_mem(gpu: str | None) -> bool:
+    """Return True iff the given Colab GPU accelerator supports ``--high-mem`` (``shape=hm``)."""
+    return str(gpu or "").strip().upper() in HIGH_MEM_SUPPORTED_GPUS
+
+
+def high_mem_guard_message(gpu: str) -> str:
+    """Return the standardized Chinese guard notice when ``--high-mem`` is stripped."""
+    return (
+        f"[防呆保护] {str(gpu).strip().upper()} 默认自带固定大内存规格（不支持额外 --high-mem 参数），"
+        "已自动为您切换为标准规格申请，避免触发 Google 400 误报。"
+    )
+
 # Exit codes
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -554,7 +571,11 @@ class WatchRunner:
         self.gpu = gpu.upper()
         self.fallback = fallback.upper() if fallback else None
         self.fallback_after = max(1, int(fallback_after))
-        self.high_mem = high_mem
+        self.high_mem = bool(high_mem)
+        self.effective_high_mem = bool(self.high_mem and supports_high_mem(self.gpu))
+        self.high_mem_clamped = bool(self.high_mem and not supports_high_mem(self.gpu)) or (
+            str((env or os.environ).get("COLAB_PILOT_HIGH_MEM_CLAMPED", "")).strip() == "1"
+        )
         self.session_name = session_name or f"pilot-{self.gpu.lower()}-{uuid.uuid4().hex[:6]}"
         self.requested_interval_sec = int(interval_sec)
         self.interval_sec, clamped_here = clamp_watch_interval(interval_sec)
@@ -597,7 +618,9 @@ class WatchRunner:
             "current_target_gpu": self.gpu,
             "fallback_gpu": self.fallback,
             "fallback_after": self.fallback_after,
-            "high_mem": self.high_mem,
+            "high_mem": self.effective_high_mem,
+            "effective_high_mem": self.effective_high_mem,
+            "high_mem_clamped": self.high_mem_clamped,
             "interval_sec": self.interval_sec,
             "interval_clamped": self.interval_clamped,
             "max_attempts": self.max_attempts,
@@ -787,6 +810,17 @@ class WatchRunner:
                 f"已自动抬升至 {MIN_WATCH_INTERVAL_SEC} 秒（并附带 {JITTER_MIN_SEC}~{JITTER_MAX_SEC} 秒随机抖动）！"
             )
 
+        if self.high_mem_clamped and (self.dry_run or not self.high_mem):
+            guard_msg = high_mem_guard_message(self.gpu)
+            self._emit(guard_msg)
+            self._update_status(
+                "initializing",
+                guard_msg,
+                high_mem=False,
+                effective_high_mem=False,
+                high_mem_clamped=True,
+            )
+
         if self.dry_run:
             self._update_status(
                 "dry_run_ok",
@@ -818,17 +852,34 @@ class WatchRunner:
             target_gpu = self.fallback if use_fallback and self.fallback else self.gpu
 
             self.status["attempt"] = attempt
+            effective_high_mem = bool(self.high_mem and supports_high_mem(target_gpu))
+            self.effective_high_mem = effective_high_mem
+            if self.high_mem and not effective_high_mem:
+                self.high_mem_clamped = True
+                guard_msg = high_mem_guard_message(target_gpu)
+                self._emit(guard_msg)
+                self._update_status(
+                    "requesting",
+                    guard_msg,
+                    current_target_gpu=target_gpu,
+                    effective_high_mem=False,
+                    high_mem_clamped=True,
+                    next_wait_sec=None,
+                    next_attempt_at=None,
+                )
             self._update_status(
                 "requesting",
                 f"第 {attempt}/{self.max_attempts} 次尝试申请 {target_gpu}...",
                 current_target_gpu=target_gpu,
+                effective_high_mem=effective_high_mem,
+                high_mem_clamped=self.high_mem_clamped,
                 next_wait_sec=None,
                 next_attempt_at=None,
             )
             self._emit(f"[colab-pilot] 第 {attempt}/{self.max_attempts} 次申请 {target_gpu}...")
 
             cmd = self._colab_cmd("new", "-s", self.session_name, "--gpu", target_gpu)
-            if self.high_mem:
+            if effective_high_mem:
                 cmd.append("--high-mem")
 
             res = self.runner_fn(cmd, env=self.env, timeout=180.0)
@@ -1126,6 +1177,7 @@ def cmd_job(args: argparse.Namespace) -> int:
                 entry=args.entry,
                 gpu=args.gpu,
                 fallback=args.fallback,
+                high_mem=args.high_mem,
                 session=args.session,
                 drive_dir=args.drive_dir,
                 gh_repo=args.gh_repo,
@@ -1985,7 +2037,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         help="主目标连续缺卡多少次后切换尝试 --fallback（默认 3）",
     )
-    p_watch.add_argument("--high-mem", action="store_true", help="申请高内存机型（仅部分卡型支持）")
+    p_watch.add_argument(
+        "--high-mem",
+        action="store_true",
+        help="申请高内存机型（仅 A100 与 T4 支持；H100/L4/G4 自带固定大内存，传入时自动防呆切标准档）",
+    )
     p_watch.add_argument("-s", "--session", default=None, help="自定义会话名称（默认自动生成）")
     p_watch.add_argument(
         "--interval-sec",
@@ -2048,6 +2104,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_jsub = job_sub.add_parser("submit", help="投递本机代码目录至云端脱机运行（本机关机/断网照跑）")
     p_jsub.add_argument("--gpu", default="A100", choices=SUPPORTED_GPUS, type=str.upper, help="目标显卡型号（默认 A100）")
     p_jsub.add_argument("--fallback", default=None, choices=SUPPORTED_GPUS, type=str.upper, help="可选备选卡型（如 L4）")
+    p_jsub.add_argument(
+        "--high-mem",
+        action="store_true",
+        help="申请高内存机型（仅 A100 与 T4 支持；H100/L4/G4 自动防呆切标准档）",
+    )
     p_jsub.add_argument("--session", "-s", default=None, help="可选：复用已有云端会话名")
     p_jsub.add_argument("--code-dir", required=True, help="本地项目代码目录路径")
     p_jsub.add_argument("--entry", required=True, help="入口脚本相对路径（如 train.py）")

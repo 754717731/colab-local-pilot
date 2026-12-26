@@ -1296,3 +1296,240 @@ def test_monitor_v3_ops_apis_guard_orphan_protection_and_csrf(tmp_path: Path) ->
         server.shutdown()
         server.server_close()
         t.join(timeout=3.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. High-Mem (--high-mem) Guard Tests for H100 / L4 / G4 & Fallback Switching
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gpu,expected_smi", [
+    ("H100", "NVIDIA H100 80GB HBM3, 81559 MiB\n"),
+    ("L4", "NVIDIA L4, 23034 MiB\n"),
+    ("G4", "NVIDIA RTX PRO 6000 G4, 24576 MiB\n"),
+])
+def test_watch_high_mem_guard_strips_flag_for_fixed_large_ram_gpus(
+    tmp_path: Path, gpu: str, expected_smi: str
+) -> None:
+    assert cp.HIGH_MEM_SUPPORTED_GPUS == frozenset({"T4", "A100"})
+    assert cp.supports_high_mem("A100") is True
+    assert cp.supports_high_mem("T4") is True
+    assert cp.supports_high_mem(gpu) is False
+
+    root = _make_isolated_tmp_root(tmp_path)
+    new_cmds: list[list[str]] = []
+    logs: list[str] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            new_cmds.append(list(cmd))
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(returncode=0, stdout=expected_smi, stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    runner = cp.WatchRunner(
+        gpu=gpu,
+        high_mem=True,
+        interval_sec=240,
+        max_attempts=2,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda lo, hi: 20,
+        log_fn=logs.append,
+    )
+    rc = runner.run()
+    assert rc == cp.EXIT_OK
+    assert len(new_cmds) == 1
+    assert "--high-mem" not in new_cmds[0], f"{gpu} must NEVER receive --high-mem: {new_cmds[0]}"
+    assert any("[防呆保护]" in line and gpu in line for line in logs)
+
+    ws = json.loads(runner.status_file.read_text(encoding="utf-8"))
+    assert ws["high_mem"] is False
+    assert ws["effective_high_mem"] is False
+    assert ws["high_mem_clamped"] is True
+    assert any("[防呆保护]" in ev.get("message", "") and gpu in ev.get("message", "") for ev in ws["events"])
+
+
+def test_watch_a100_high_mem_keeps_flag_then_strips_on_l4_fallback(tmp_path: Path) -> None:
+    root = _make_isolated_tmp_root(tmp_path)
+    new_cmds: list[list[str]] = []
+    logs: list[str] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            new_cmds.append(list(cmd))
+            gpu_arg = cmd[cmd.index("--gpu") + 1]
+            if gpu_arg == "A100":
+                return cp.CmdResult(returncode=1, stdout="", stderr="HTTP 503 Unavailable")
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(returncode=0, stdout="NVIDIA L4, 23034 MiB\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    runner = cp.WatchRunner(
+        gpu="A100",
+        fallback="L4",
+        fallback_after=2,
+        high_mem=True,
+        interval_sec=180,
+        max_attempts=5,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        jitter_fn=lambda lo, hi: 15,
+        log_fn=logs.append,
+    )
+    rc = runner.run()
+    assert rc == cp.EXIT_OK
+    assert len(new_cmds) == 3
+
+    # First 2 attempts target A100 -> MUST keep --high-mem
+    assert new_cmds[0][new_cmds[0].index("--gpu") + 1] == "A100"
+    assert "--high-mem" in new_cmds[0]
+    assert new_cmds[1][new_cmds[1].index("--gpu") + 1] == "A100"
+    assert "--high-mem" in new_cmds[1]
+
+    # 3rd attempt falls back to L4 -> MUST strip --high-mem and emit guard notice
+    assert new_cmds[2][new_cmds[2].index("--gpu") + 1] == "L4"
+    assert "--high-mem" not in new_cmds[2]
+    assert any("[防呆保护]" in line and "L4" in line for line in logs)
+
+    ws = json.loads(runner.status_file.read_text(encoding="utf-8"))
+    assert ws["assigned_gpu"] == "L4"
+    assert ws["effective_high_mem"] is False
+    assert ws["high_mem_clamped"] is True
+    assert any("[防呆保护]" in ev.get("message", "") and "L4" in ev.get("message", "") for ev in ws["events"])
+
+
+def test_api_watch_start_clamps_high_mem_for_h100_and_preserves_for_a100_fallback_l4(tmp_path: Path) -> None:
+    import threading
+
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    mgr = cpm.WatchProcessManager(watch_status_path=watch_status, root_dir=root)
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        watch_manager=mgr,
+    )
+
+    port = _free_local_port()
+    server = cpm.make_pilot_server(app, "127.0.0.1", port)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1"}
+
+        # 1) H100 + high_mem=True -> clamped to high_mem=False & high_mem_clamped=True
+        st_h, d_h = _http_post_json(
+            f"{base}/api/watch/start",
+            {
+                "gpu": "H100",
+                "high_mem": True,
+                "interval_sec": 240,
+                "max_attempts": 10,
+                "desktop_notify": False,
+                "dry_run": True,
+            },
+            headers=hdrs,
+        )
+        assert st_h == 200, d_h
+        assert d_h["ok"] is True
+        assert d_h["high_mem"] is False
+        assert d_h["high_mem_clamped"] is True
+        assert d_h["watcher"]["high_mem"] is False
+        assert d_h["watcher"]["high_mem_clamped"] is True
+
+        saved_h = json.loads(watch_status.read_text(encoding="utf-8"))
+        assert saved_h["requested_gpu"] == "H100"
+        assert saved_h["high_mem"] is False
+        assert saved_h["high_mem_clamped"] is True
+        assert any("[防呆保护]" in ev.get("message", "") and "H100" in ev.get("message", "") for ev in saved_h["events"])
+
+        # 2) A100 + fallback=L4 + high_mem=True -> primary A100 keeps high_mem=True at API entry
+        st_a, d_a = _http_post_json(
+            f"{base}/api/watch/start",
+            {
+                "gpu": "A100",
+                "fallback": "L4",
+                "high_mem": True,
+                "interval_sec": 240,
+                "max_attempts": 10,
+                "desktop_notify": False,
+                "dry_run": True,
+            },
+            headers=hdrs,
+        )
+        assert st_a == 200, d_a
+        assert d_a["high_mem"] is True
+        assert d_a["high_mem_clamped"] is False
+        saved_a = json.loads(watch_status.read_text(encoding="utf-8"))
+        assert saved_a["high_mem"] is True
+        assert saved_a["high_mem_clamped"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3.0)
+
+
+def test_job_submit_high_mem_guard_on_primary_and_fallback(tmp_path: Path) -> None:
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "hm_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('ok')\n", encoding="utf-8")
+
+    new_cmds: list[list[str]] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            new_cmds.append(list(cmd))
+            gpu_arg = cmd[cmd.index("--gpu") + 1]
+            if gpu_arg == "A100":
+                return cp.CmdResult(returncode=1, stdout="", stderr="HTTP 503 Unavailable")
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 4321, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="OK\n", stderr="")
+
+    jm = cpj.JobManager(root_dir=root, runner_fn=fake_runner)
+
+    # Case 1: H100 + high_mem=True -> --high-mem stripped on primary
+    rec_h = jm.submit(code_dir=proj, entry="train.py", gpu="H100", high_mem=True, dry_run=False)
+    assert rec_h["high_mem"] is False
+    assert rec_h["high_mem_clamped"] is True
+    assert "--high-mem" not in new_cmds[0]
+
+    # Case 2: A100 + fallback=L4 + high_mem=True -> A100 keeps --high-mem, L4 fallback strips it
+    rec_fb = jm.submit(code_dir=proj, entry="train.py", gpu="A100", fallback="L4", high_mem=True, dry_run=False)
+    assert "--high-mem" in new_cmds[1]
+    assert new_cmds[2][new_cmds[2].index("--gpu") + 1] == "L4"
+    assert "--high-mem" not in new_cmds[2]
+    assert rec_fb["gpu"] == "L4"
+    assert rec_fb["high_mem"] is False
+    assert rec_fb["high_mem_clamped"] is True

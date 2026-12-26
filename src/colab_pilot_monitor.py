@@ -912,6 +912,8 @@ class WatchProcessManager:
             "fallback_gpu": status.get("fallback_gpu"),
             "fallback_after": status.get("fallback_after", 3),
             "high_mem": bool(status.get("high_mem", False)),
+            "effective_high_mem": bool(status.get("effective_high_mem", status.get("high_mem", False))),
+            "high_mem_clamped": bool(status.get("high_mem_clamped", False)),
             "interval_sec": status.get("interval_sec"),
             "interval_clamped": bool(status.get("interval_clamped", False)),
             "attempt": int(status.get("attempt") or 0),
@@ -941,7 +943,9 @@ class WatchProcessManager:
             SUPPORTED_GPUS,
             build_isolated_env,
             clamp_watch_interval,
+            high_mem_guard_message,
             runtime_paths,
+            supports_high_mem,
             write_json_atomic,
         )
 
@@ -983,7 +987,9 @@ class WatchProcessManager:
         except (TypeError, ValueError):
             max_attempts = 30
 
-        high_mem = bool(params.get("high_mem", False))
+        requested_high_mem = bool(params.get("high_mem", False))
+        high_mem_clamped = bool(requested_high_mem and not supports_high_mem(gpu))
+        high_mem = bool(requested_high_mem and supports_high_mem(gpu))
         desktop_notify = bool(params.get("desktop_notify", True))
         dry_run = bool(params.get("dry_run", False))
 
@@ -1036,16 +1042,32 @@ class WatchProcessManager:
                 env["COLAB_PILOT_INTERVAL_CLAMPED"] = "1"
             else:
                 env.pop("COLAB_PILOT_INTERVAL_CLAMPED", None)
+            if high_mem_clamped:
+                env["COLAB_PILOT_HIGH_MEM_CLAMPED"] = "1"
+            else:
+                env.pop("COLAB_PILOT_HIGH_MEM_CLAMPED", None)
             if not desktop_notify:
                 env["COLAB_PILOT_NO_DESKTOP_NOTIFY"] = "1"
             else:
                 env.pop("COLAB_PILOT_NO_DESKTOP_NOTIFY", None)
 
             now = _now_iso()
+            init_events: list[dict[str, Any]] = []
+            if high_mem_clamped:
+                init_events.append(
+                    {
+                        "at": now,
+                        "state": "initializing",
+                        "attempt": 0,
+                        "message": high_mem_guard_message(gpu),
+                    }
+                )
             init_msg = (
                 f"正在启动安全蹲卡进程（目标 {gpu}，备选 {fallback or '无'}，防封号间隔 {safe_interval}s"
-                f"{'，已从 ' + str(req_interval) + 's 自动抬升至安全红线' if interval_clamped else ''}）..."
+                f"{'，已从 ' + str(req_interval) + 's 自动抬升至安全红线' if interval_clamped else ''}"
+                f"{'，已自动关闭 ' + gpu + ' 不支持的高内存参数防 400 误报' if high_mem_clamped else ''}）..."
             )
+            init_events.append({"at": now, "state": "initializing", "attempt": 0, "message": init_msg})
             write_json_atomic(
                 self.watch_status_path,
                 {
@@ -1057,6 +1079,8 @@ class WatchProcessManager:
                     "fallback_gpu": fallback,
                     "fallback_after": fallback_after,
                     "high_mem": high_mem,
+                    "effective_high_mem": high_mem,
+                    "high_mem_clamped": high_mem_clamped,
                     "interval_sec": safe_interval,
                     "interval_clamped": interval_clamped,
                     "max_attempts": max_attempts,
@@ -1077,7 +1101,7 @@ class WatchProcessManager:
                     "acquired_at": None,
                     "started_at": now,
                     "updated_at": now,
-                    "events": [{"at": now, "state": "initializing", "attempt": 0, "message": init_msg}],
+                    "events": init_events,
                 },
             )
 
@@ -1123,6 +1147,8 @@ class WatchProcessManager:
             "pid": snap.get("pid") or self._pid,
             "interval_sec": safe_interval,
             "interval_clamped": interval_clamped,
+            "high_mem": high_mem,
+            "high_mem_clamped": high_mem_clamped,
             "dry_run": dry_run,
             "watcher": snap,
         }
@@ -1530,6 +1556,7 @@ class PilotDashboard(Dashboard):
                     entry=str(payload.get("entry") or ""),
                     gpu=str(payload.get("gpu") or "A100"),
                     fallback=payload.get("fallback"),
+                    high_mem=bool(payload.get("high_mem", False)),
                     session=payload.get("session"),
                     drive_dir=payload.get("drive_dir"),
                     gh_repo=payload.get("gh_repo"),
