@@ -32,6 +32,13 @@ from typing import Any, Callable, Sequence
 
 from filelock import FileLock
 
+from colab_pilot_fs import (
+    make_atomic_temp_path,
+    read_json_safe,
+    replace_file_with_retry,
+    write_text_atomic,
+)
+
 # Lazy imports from colab_pilot are avoided at module import time where circular,
 # so we import helpers cleanly when needed or define lightweight constants here.
 MAX_BUNDLE_FILE_BYTES = 50 * 1024 * 1024  # 50 MB cap for code upload
@@ -220,43 +227,48 @@ def create_code_bundle(
     total_source_bytes = 0
 
     output_tar_gz.parent.mkdir(parents=True, exist_ok=True)
-    tmp_tar = output_tar_gz.with_suffix(output_tar_gz.suffix + ".tmp")
+    tmp_tar = make_atomic_temp_path(output_tar_gz)
 
-    with tarfile.open(tmp_tar, "w:gz") as tf:
-        for dirpath, dirnames, filenames in os.walk(src_root):
-            kept_dirs: list[str] = []
-            for d in sorted(dirnames):
-                reason = _should_exclude_dir(d)
-                if reason:
-                    rel_d = (Path(dirpath) / d).relative_to(src_root).as_posix()
-                    skipped.append({"path": rel_d + "/", "reason": reason})
-                else:
-                    kept_dirs.append(d)
-            dirnames[:] = kept_dirs
+    try:
+        with tarfile.open(tmp_tar, "w:gz") as tf:
+            for dirpath, dirnames, filenames in os.walk(src_root):
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    reason = _should_exclude_dir(d)
+                    if reason:
+                        rel_d = (Path(dirpath) / d).relative_to(src_root).as_posix()
+                        skipped.append({"path": rel_d + "/", "reason": reason})
+                    else:
+                        kept_dirs.append(d)
+                dirnames[:] = kept_dirs
 
-            for fname in sorted(filenames):
-                full_path = Path(dirpath) / fname
-                rel_posix = full_path.relative_to(src_root).as_posix()
-                try:
-                    size = full_path.stat().st_size
-                except OSError as exc:
-                    skipped.append({"path": rel_posix, "reason": f"stat_error:{type(exc).__name__}"})
-                    continue
+                for fname in sorted(filenames):
+                    full_path = Path(dirpath) / fname
+                    rel_posix = full_path.relative_to(src_root).as_posix()
+                    try:
+                        size = full_path.stat().st_size
+                    except OSError as exc:
+                        skipped.append({"path": rel_posix, "reason": f"stat_error:{type(exc).__name__}"})
+                        continue
 
-                reason = _should_exclude_file(rel_posix, size, max_bytes=max_file_bytes)
-                if reason:
-                    skipped.append({"path": rel_posix, "reason": reason})
-                    continue
+                    reason = _should_exclude_file(rel_posix, size, max_bytes=max_file_bytes)
+                    if reason:
+                        skipped.append({"path": rel_posix, "reason": reason})
+                        continue
 
-                tf.add(full_path, arcname=rel_posix, recursive=False)
-                included.append(rel_posix)
-                total_source_bytes += size
+                    tf.add(full_path, arcname=rel_posix, recursive=False)
+                    included.append(rel_posix)
+                    total_source_bytes += size
 
-    if entry_norm not in included:
-        tmp_tar.unlink(missing_ok=True)
-        raise ValueError(f"入口脚本 {entry_norm!r} 被安全过滤规则排除或无法打包，请检查文件名与大小。")
+        if entry_norm not in included:
+            raise ValueError(f"入口脚本 {entry_norm!r} 被安全过滤规则排除或无法打包，请检查文件名与大小。")
 
-    os.replace(tmp_tar, output_tar_gz)
+        replace_file_with_retry(tmp_tar, output_tar_gz)
+    finally:
+        try:
+            tmp_tar.unlink(missing_ok=True)
+        except OSError:
+            pass
     bundle_size = output_tar_gz.stat().st_size
     return BundleManifest(
         bundle_path=output_tar_gz,
@@ -739,21 +751,13 @@ class JobManager:
         self.runner_fn = runner_fn or default_subprocess_runner
 
     def _load_unlocked(self) -> list[dict[str, Any]]:
-        if not self.store_path.exists():
-            return []
-        try:
-            data = json.loads(self.store_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        data = read_json_safe(self.store_path, default=[])
+        return data if isinstance(data, list) else []
 
     def _save_unlocked(self, items: list[dict[str, Any]]) -> None:
-        from colab_pilot import redact_obj
+        from colab_pilot import write_json_atomic
 
-        safe = redact_obj(items)
-        tmp = self.store_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(safe, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.store_path)
+        write_json_atomic(self.store_path, items)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with FileLock(str(self.lock_path)):
@@ -836,7 +840,7 @@ class JobManager:
             gh_repo=safe_gh_repo,
             auto_stop=auto_stop,
         )
-        daemon_path.write_text(daemon_src, encoding="utf-8")
+        write_text_atomic(daemon_path, daemon_src)
 
         gh_token: str | None = None
         gh_token_present = False
@@ -1066,7 +1070,7 @@ class JobManager:
         # Also mirror lightweight tail to _runtime/logs/<job_id>.log so monitor Logs page shows it!
         mirror_log = self.paths["logs"] / f"{job_id}.log"
         try:
-            mirror_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            write_text_atomic(mirror_log, "\n".join(lines) + "\n")
         except Exception:
             pass
         return {
@@ -1099,20 +1103,13 @@ class QueueManager:
         self.lock_path = self.queue_dir / "queue.lock"
 
     def _read_unlocked(self) -> list[dict[str, Any]]:
-        if not self.store_path.exists():
-            return []
-        try:
-            data = json.loads(self.store_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        data = read_json_safe(self.store_path, default=[])
+        return data if isinstance(data, list) else []
 
     def _write_unlocked(self, items: list[dict[str, Any]]) -> None:
-        from colab_pilot import redact_obj
+        from colab_pilot import write_json_atomic
 
-        tmp = self.store_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(redact_obj(items), indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.store_path)
+        write_json_atomic(self.store_path, items)
 
     def add(
         self,

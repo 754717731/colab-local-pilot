@@ -34,6 +34,21 @@ PROJECT_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from colab_pilot_fs import (  # noqa: E402
+    DEFAULT_READ_MAX_RETRIES,
+    DEFAULT_READ_RETRY_DELAY_SEC,
+    DEFAULT_REPLACE_MAX_RETRIES,
+    is_c_drive_path,
+    is_retryable_fs_error,
+    make_atomic_temp_path,
+    read_bytes_with_retry,
+    read_json_safe,
+    read_text_with_retry,
+    replace_file_with_retry,
+    write_bytes_atomic,
+    write_json_atomic_raw,
+    write_text_atomic,
+)
 from colab_pilot_keyring import (  # noqa: E402
     IsolatedFileKeyring,
     ensure_fresh_credentials,
@@ -210,18 +225,6 @@ def _redirect_quiet_stdio(log_file: Path) -> Any | None:
     return fh
 
 
-def is_c_drive_path(path_value: str | Path) -> bool:
-    """Return True if ``path_value`` points to the Windows C: drive."""
-    text = str(path_value).strip().replace("\\", "/")
-    if len(text) >= 2 and text[1] == ":" and text[0].upper() == "C":
-        return True
-    try:
-        resolved = str(Path(path_value).resolve()).replace("\\", "/")
-        return len(resolved) >= 2 and resolved[1] == ":" and resolved[0].upper() == "C"
-    except OSError:
-        return False
-
-
 def redact_secrets(text: str) -> str:
     """Mask any OAuth tokens, refresh tokens, PATs, or secrets as ``***TOKEN***``."""
     if not text:
@@ -372,14 +375,22 @@ def build_isolated_env(
     return env
 
 
-def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+def write_json_atomic(
+    path: Path,
+    data: Any,
+    *,
+    max_retries: int = DEFAULT_REPLACE_MAX_RETRIES,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> None:
     if is_c_drive_path(path):
         raise RuntimeError(f"Refusing to write JSON file on C: drive: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
     safe_data = redact_obj(data)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(safe_data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp_path, path)
+    write_json_atomic_raw(
+        path,
+        safe_data,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+    )
 
 
 def now_iso() -> str:
@@ -904,7 +915,14 @@ class WatchRunner:
         # Keep status history compact.
         if len(self.status["events"]) > 100:
             self.status["events"] = self.status["events"][-100:]
-        write_json_atomic(self.status_file, self.status)
+        try:
+            write_json_atomic(self.status_file, self.status)
+        except OSError as exc:
+            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}")
+            self._emit(
+                f"[colab-pilot] 警告：状态文件 {self.status_file.name} 暂时被外部进程占用，"
+                f"本轮跳过落盘并继续蹲卡（非致命）：{safe_err}"
+            )
 
     def _colab_cmd(self, *args: str) -> list[str]:
         return [str(self.paths["colab_exe"]), *args]
@@ -933,18 +951,13 @@ class WatchRunner:
 
     def _read_local_tracked_endpoints(self) -> set[str]:
         sess_file = self.paths["colab_sessions"]
-        if not sess_file.exists():
-            return set()
-        try:
-            data = json.loads(sess_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {
-                    str(v.get("endpoint")).strip()
-                    for v in data.values()
-                    if isinstance(v, dict) and v.get("endpoint")
-                }
-        except Exception:
-            pass
+        data = read_json_safe(sess_file, default=None)
+        if isinstance(data, dict):
+            return {
+                str(v.get("endpoint")).strip()
+                for v in data.values()
+                if isinstance(v, dict) and v.get("endpoint")
+            }
         return set()
 
     def _list_server_assignments_direct(self) -> list[dict[str, Any]] | None:
@@ -965,15 +978,11 @@ class WatchRunner:
             raw_items = client.list_assignments()
             local_by_ep: dict[str, str] = {}
             sess_file = self.paths["colab_sessions"]
-            if sess_file.exists():
-                try:
-                    raw_local = json.loads(sess_file.read_text(encoding="utf-8"))
-                    if isinstance(raw_local, dict):
-                        for s_name, s_val in raw_local.items():
-                            if isinstance(s_val, dict) and s_val.get("endpoint"):
-                                local_by_ep[str(s_val["endpoint"])] = str(s_name)
-                except Exception:
-                    pass
+            raw_local = read_json_safe(sess_file, default=None)
+            if isinstance(raw_local, dict):
+                for s_name, s_val in raw_local.items():
+                    if isinstance(s_val, dict) and s_val.get("endpoint"):
+                        local_by_ep[str(s_val["endpoint"])] = str(s_name)
             results: list[dict[str, Any]] = []
             for a in raw_items:
                 acc = getattr(a.accelerator, "value", str(a.accelerator)).upper()
@@ -1152,7 +1161,7 @@ class WatchRunner:
         if res.stderr:
             combined += ("\n" if combined and not combined.endswith("\n") else "") + res.stderr
         safe_log = redact_secrets(combined)
-        exec_log_path.write_text(safe_log, encoding="utf-8")
+        write_text_atomic(exec_log_path, safe_log)
         if safe_log.strip():
             self._emit(safe_log.rstrip())
 
@@ -2162,18 +2171,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     u_res = default_subprocess_runner([str(paths["colab_exe"]), "usage"], env=env, timeout=30.0)
     print(redact_secrets((u_res.stdout or u_res.stderr).strip()))
 
-    if paths["watch_status"].exists():
-        try:
-            ws = json.loads(paths["watch_status"].read_text(encoding="utf-8"))
-            print("\n=== [4] 最近蹲卡状态 (watch_status.json) ===")
-            print(
-                f"  状态={ws.get('state')} | 目标={ws.get('requested_gpu')} | "
-                f"已分配={ws.get('assigned_gpu') or '-'} | 更新={ws.get('updated_at')}"
-            )
-            if ws.get("last_message"):
-                print(f"  摘要: {redact_secrets(str(ws['last_message']))}")
-        except Exception:
-            pass
+    ws = read_json_safe(paths["watch_status"], default=None)
+    if isinstance(ws, dict):
+        print("\n=== [4] 最近蹲卡状态 (watch_status.json) ===")
+        print(
+            f"  状态={ws.get('state')} | 目标={ws.get('requested_gpu')} | "
+            f"已分配={ws.get('assigned_gpu') or '-'} | 更新={ws.get('updated_at')}"
+        )
+        if ws.get("last_message"):
+            print(f"  摘要: {redact_secrets(str(ws['last_message']))}")
     return EXIT_OK if (s_res.returncode == 0 and u_res.returncode == 0) else EXIT_ERROR
 
 
@@ -2248,8 +2254,8 @@ def _stop_monitor_daemon(paths: dict[str, Path], host: str, port: int) -> int:
 
     if daemon_file.exists():
         try:
-            meta = json.loads(daemon_file.read_text(encoding="utf-8"))
-            pid = int(meta.get("pid", 0))
+            meta = read_json_safe(daemon_file, default=None)
+            pid = int(meta.get("pid", 0)) if isinstance(meta, dict) else 0
             if pid > 0:
                 subprocess.run(
                     ["taskkill", "/PID", str(pid), "/T", "/F"],

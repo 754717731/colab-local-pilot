@@ -25,6 +25,8 @@ from filelock import FileLock
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
 
+from colab_pilot_fs import read_json_safe, write_json_atomic_raw
+
 KEYRING_SERVICE_NAME = "google-colab-cli"
 KEYRING_USERNAME = "oauth_token"
 KEYRING_FILENAME = "oauth_keyring.json"
@@ -106,25 +108,11 @@ class IsolatedFileKeyring(KeyringBackend):
         return self.store_path.with_suffix(".json.lock")
 
     def _read_store(self) -> dict[str, dict[str, str]]:
-        path = self.store_path
-        if not path.exists():
-            return {}
-        try:
-            raw = path.read_text(encoding="utf-8")
-            if not raw.strip():
-                return {}
-            data = json.loads(raw)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+        data = read_json_safe(self.store_path, default={})
+        return data if isinstance(data, dict) else {}
 
     def _write_store(self, data: dict[str, dict[str, str]]) -> None:
-        path = self.store_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(".json.tmp")
-        payload = json.dumps(data, indent=2, ensure_ascii=False)
-        tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, path)
+        write_json_atomic_raw(self.store_path, data)
 
     def get_password(self, service: str, username: str) -> str | None:
         with FileLock(str(self.lock_path)):

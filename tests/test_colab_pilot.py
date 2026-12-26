@@ -1823,3 +1823,177 @@ def test_watch_ssl_eof_network_drop_reconciles_and_retries_cleanly(tmp_path: Pat
     assert runner.run() == cp.EXIT_OK
     assert attempts[0] == 2
     assert any("[代理/网络抖动]" in line for line in logs)
+
+
+# ---------------------------------------------------------------------------
+# 8. Windows NTFS Atomic I/O Retry, Non-Fatal Watch Status & Concurrency Tests
+# ---------------------------------------------------------------------------
+
+
+def test_write_json_atomic_retries_winerror5_five_times_and_cleans_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import colab_pilot_fs as cpfs
+
+    root = _make_isolated_tmp_root(tmp_path)
+    target = root / "_runtime" / "logs" / "watch_status.json"
+    real_replace = os.replace
+    attempts = [0]
+    seen_tmps: list[str] = []
+    backoff_sleeps: list[float] = []
+
+    def flaky_replace(src, dst):
+        attempts[0] += 1
+        seen_tmps.append(str(src))
+        if attempts[0] <= 5:
+            raise PermissionError(13, "拒绝访问", str(src), 5, str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    monkeypatch.setattr(cpfs.time, "sleep", backoff_sleeps.append)
+
+    cp.write_json_atomic(
+        target,
+        {"state": "watching", "gpu": "H100", "attempt": 13, "token": "ya29.SecretShouldRedact123456"},
+    )
+
+    assert attempts[0] == 6, f"Expected 5 failures + 1 success = 6 calls, got {attempts[0]}"
+    assert len(backoff_sleeps) == 5
+    assert all(0.01 <= s <= 0.25 for s in backoff_sleeps), backoff_sleeps
+    # Unique PID + UUID temp naming (never fixed watch_status.json.tmp)
+    assert seen_tmps and f".{os.getpid()}." in Path(seen_tmps[0]).name
+    assert Path(seen_tmps[0]).name != "watch_status.json.tmp"
+
+    saved = cp.read_json_safe(target)
+    assert isinstance(saved, dict)
+    assert saved["state"] == "watching"
+    assert saved["gpu"] == "H100"
+    assert saved["attempt"] == 13
+    assert saved["token"] == "***TOKEN***"
+    assert list(target.parent.glob("*.tmp")) == [], "No orphan .tmp files allowed after atomic write"
+
+
+def test_watch_runner_survives_persistent_winerror5_on_status_file_and_acquires_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import colab_pilot_fs as cpfs
+
+    root = _make_isolated_tmp_root(tmp_path)
+    replace_calls = [0]
+    logs: list[str] = []
+    new_attempts = [0]
+
+    def always_locked_replace(src, dst):
+        replace_calls[0] += 1
+        raise PermissionError(13, "拒绝访问", str(src), 5, str(dst))
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "new":
+            new_attempts[0] += 1
+            if new_attempts[0] == 1:
+                return cp.CmdResult(
+                    returncode=1,
+                    stdout="",
+                    stderr="HTTP 503 Service Unavailable: capacity full for H100",
+                )
+            return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
+        if sub == "exec" and input_text and "nvidia-smi" in input_text:
+            return cp.CmdResult(returncode=0, stdout="NVIDIA H100 80GB HBM3, 81559 MiB\n", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(os, "replace", always_locked_replace)
+    monkeypatch.setattr(cpfs.time, "sleep", lambda _: None)
+
+    runner = cp.WatchRunner(
+        gpu="H100",
+        min_interval_sec=120,
+        max_interval_sec=180,
+        max_attempts=5,
+        desktop_notify=False,
+        root_dir=root,
+        runner_fn=fake_runner,
+        sleep_fn=lambda _: None,
+        log_fn=logs.append,
+    )
+    rc = runner.run()
+
+    assert rc == cp.EXIT_OK, f"WatchRunner must NEVER abort on status file lock! logs={logs}"
+    assert new_attempts[0] == 2
+    assert replace_calls[0] >= 20, f"Expected persistent >=20 failed os.replace calls, got {replace_calls[0]}"
+    assert runner.status["state"] == "completed"
+    assert runner.status["assigned_gpu"] == "H100"
+    assert any("非致命" in line and "PermissionError" in line for line in logs), logs
+    assert list(runner.status_file.parent.glob("*.tmp")) == [], "finally block must remove all failed .tmp files"
+
+
+def test_windows_ntfs_multithreaded_concurrent_atomic_write_and_read_stress(tmp_path: Path) -> None:
+    import threading
+
+    root = _make_isolated_tmp_root(tmp_path)
+    target = root / "_runtime" / "logs" / "watch_status.json"
+    cp.write_json_atomic(
+        target,
+        {"seq": -1, "gpu": "H100", "state": "initializing", "events": []},
+    )
+
+    total_writes = 80
+    stop_event = threading.Event()
+    writer_errors: list[BaseException] = []
+    reader_errors: list[BaseException] = []
+    read_counts = [0, 0, 0, 0]
+
+    def writer_worker() -> None:
+        try:
+            for seq in range(total_writes):
+                payload = {
+                    "seq": seq,
+                    "gpu": "H100",
+                    "state": "waiting_backoff",
+                    "attempt": seq + 1,
+                    "events": [{"seq": seq, "msg": f"attempt-{seq}-padding-" + ("x" * 120)}],
+                }
+                cp.write_json_atomic(target, payload)
+        except BaseException as exc:
+            writer_errors.append(exc)
+        finally:
+            stop_event.set()
+
+    def reader_worker(idx: int) -> None:
+        try:
+            while not stop_event.is_set() or read_counts[idx] < 20:
+                raw_bytes = cp.read_bytes_with_retry(target)
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                assert isinstance(parsed, dict)
+                assert parsed["gpu"] == "H100"
+                assert -1 <= int(parsed["seq"]) < total_writes
+                read_counts[idx] += 1
+        except BaseException as exc:
+            reader_errors.append(exc)
+
+    writer = threading.Thread(target=writer_worker, name="ntfs-stress-writer")
+    readers = [
+        threading.Thread(target=reader_worker, args=(i,), name=f"ntfs-stress-reader-{i}")
+        for i in range(4)
+    ]
+
+    for r in readers:
+        r.start()
+    writer.start()
+
+    writer.join(timeout=30.0)
+    stop_event.set()
+    for r in readers:
+        r.join(timeout=30.0)
+
+    assert not writer.is_alive()
+    assert all(not r.is_alive() for r in readers)
+    assert writer_errors == [], f"Writer encountered errors: {writer_errors!r}"
+    assert reader_errors == [], f"Readers encountered errors (PermissionError/JSONDecodeError): {reader_errors!r}"
+    assert all(c >= 20 for c in read_counts), f"Readers did too few iterations: {read_counts}"
+
+    final_data = cp.read_json_safe(target)
+    assert isinstance(final_data, dict)
+    assert final_data["seq"] == total_writes - 1
+    assert list(target.parent.glob("*.tmp")) == [], "Zero residual .tmp files allowed after concurrent stress test"
+

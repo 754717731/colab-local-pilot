@@ -53,6 +53,11 @@ from colab_monitor.server import (  # noqa: E402
 )
 from colab_monitor.usage_log import RETENTION_SECONDS, UsageLog  # noqa: E402
 
+from colab_pilot_fs import (  # noqa: E402
+    read_bytes_with_retry,
+    read_json_safe,
+    write_bytes_atomic,
+)
 from colab_pilot_keyring import (  # noqa: E402
     COLAB_SCOPE,
     ensure_fresh_credentials,
@@ -638,17 +643,13 @@ class IdleGuardManager:
     def _load_or_default(self) -> dict[str, Any]:
         base = dict(DEFAULT_GUARD_CONFIG)
         base["updated_at"] = None
-        if self.config_path.exists():
-            try:
-                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for k in DEFAULT_GUARD_CONFIG:
-                        if k in raw:
-                            base[k] = raw[k]
-                    if raw.get("updated_at"):
-                        base["updated_at"] = raw["updated_at"]
-            except Exception:
-                pass
+        raw = read_json_safe(self.config_path, default=None)
+        if isinstance(raw, dict):
+            for k in DEFAULT_GUARD_CONFIG:
+                if k in raw:
+                    base[k] = raw[k]
+            if raw.get("updated_at"):
+                base["updated_at"] = raw["updated_at"]
         return base
 
     def get_config(self) -> dict[str, Any]:
@@ -843,13 +844,8 @@ class WatchProcessManager:
         self._terminate_fn = terminate_fn or _terminate_pid_tree
 
     def _read_status_unlocked(self) -> dict[str, Any] | None:
-        if not self.watch_status_path.exists():
-            return None
-        try:
-            raw = json.loads(self.watch_status_path.read_text(encoding="utf-8"))
-            return _redact_obj(raw) if isinstance(raw, dict) else None
-        except Exception:
-            return None
+        raw = read_json_safe(self.watch_status_path, default=None)
+        return _redact_obj(raw) if isinstance(raw, dict) else None
 
     def _close_log_unlocked(self) -> None:
         if self._log_fh is not None:
@@ -1152,8 +1148,7 @@ class WatchProcessManager:
             if self.watch_log_path.exists() and self.watch_log_path.stat().st_size > 0:
                 try:
                     prev_archive = paths["tmp"] / "watch_runner.prev.log"
-                    prev_archive.parent.mkdir(parents=True, exist_ok=True)
-                    prev_archive.write_bytes(self.watch_log_path.read_bytes()[-65536:])
+                    write_bytes_atomic(prev_archive, read_bytes_with_retry(self.watch_log_path)[-65536:])
                 except Exception:
                     pass
             creationflags = 0
@@ -1334,13 +1329,10 @@ class PilotDashboard(Dashboard):
 
     def _read_watch_status(self) -> dict[str, Any] | None:
         path = self.watch_status_path or self.watch_manager.watch_status_path
-        if not path or not path.exists():
+        if not path:
             return None
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            return _redact_obj(raw) if isinstance(raw, dict) else None
-        except Exception:
-            return None
+        raw = read_json_safe(path, default=None)
+        return _redact_obj(raw) if isinstance(raw, dict) else None
 
     def _proxy_status(self) -> dict[str, Any]:
         now = time.monotonic()
