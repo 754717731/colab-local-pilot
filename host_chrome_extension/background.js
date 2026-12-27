@@ -26,7 +26,7 @@ const COLAB_CREATE_URL = "https://colab.research.google.com/notebook?hl=en#creat
 const EXTENSION_VERSION =
   (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
     ? chrome.runtime.getManifest()?.version
-    : null) || "4.1.0";
+    : null) || "4.2.0";
 const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
 
 let _cfgCache = null;
@@ -524,6 +524,8 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
     return;
   }
 
+  const hwSnapNote = res?.hardwareSnapshot ? ` [弹窗选项: ${res.hardwareSnapshot}]` : "";
+
   if (res?.ok) {
     await clearTaskAlarms();
     st.nextWaitSec = null;
@@ -532,7 +534,7 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
     pushEvent(
       st,
       "connected",
-      `🎉 主机 Chrome 已成功连上 ${targetGpu}！等待本机 :8765 自动收编接管并核验真卡。`,
+      `🎉 主机 Chrome 已完成连接（目标 ${targetGpu}）${hwSnapNote}！等待本机 :8765 权威核验真卡并自动收编。`,
       cfg
     );
     await saveState(st);
@@ -541,17 +543,21 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
   }
 
   const reason = res?.reason || "capacity_unavailable";
+  if (reason === "radio_not_selectable") {
+    await scheduleRandomRetry(cfg, st, res?.detail || res?.message || `弹窗中 ${targetGpu} 选项当前不可选中/置灰${hwSnapNote}`);
+    return;
+  }
   if (reason === "capacity_disabled_in_dialog") {
-    await scheduleRandomRetry(cfg, st, `${targetGpu} 在运行时弹窗中暂不可选（置灰缺卡）`);
+    await scheduleRandomRetry(cfg, st, res?.detail || res?.message || `${targetGpu} 在运行时弹窗中暂不可选（置灰缺卡）${hwSnapNote}`);
     return;
   }
   if (reason === "capacity_unavailable" || reason === "connect_timeout") {
-    await scheduleRandomRetry(cfg, st, res?.message || `${targetGpu} 当前云端缺卡（已点取消，绝未连无卡模式）`);
+    await scheduleRandomRetry(cfg, st, `${res?.message || `${targetGpu} 当前云端缺卡（已点取消，绝未连无卡模式）`}${hwSnapNote}`);
     return;
   }
 
   // Non-fatal UI/network glitch -> retry safely within random 120~180s window
-  await scheduleRandomRetry(cfg, st, `本轮操作未完成（${res?.message || reason}），将按安全随机节奏重试`);
+  await scheduleRandomRetry(cfg, st, `本轮操作未完成（${res?.detail || res?.message || reason}）${hwSnapNote}，将按安全随机节奏重试`);
 }
 
 async function handleIncomingCommand(cfg, st, cmd) {
@@ -570,8 +576,15 @@ async function handleIncomingCommand(cfg, st, cmd) {
   st.lastHandledCmdId = cmd.cmd_id;
   const action = String(cmd.action || "idle").toLowerCase();
 
-  if (action === "idle") {
+  if (action === "idle" || action === "ack") {
+    await clearTaskAlarms();
+    st.activeCmd = null;
+    st.t4Warmed = false;
+    st.nextWaitSec = null;
+    st.nextAttemptAt = null;
+    pushEvent(st, "idle", "本机 :8765 已确认收编或重置任务，主机回到零请求待机状态。", cfg);
     await saveState(st);
+    await pushHostStatus(cfg, st, action);
     return;
   }
 
@@ -616,7 +629,7 @@ async function handleIncomingCommand(cfg, st, cmd) {
     await clearTaskAlarms();
     st.paused = false;
     st.activeCmd = cmd;
-    st.attempt = 0;
+    st.attempt = Math.max(0, Number(cmd.attempt_offset) || 0);
     st.t4Warmed = false;
     st.targetGpu = String(cmd.gpu || "A100").toUpperCase();
     st.maxAttempts = Math.max(1, Math.min(200, Number(cmd.max_attempts) || 30));

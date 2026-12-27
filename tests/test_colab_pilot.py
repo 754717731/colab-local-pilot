@@ -2351,10 +2351,10 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     assert (out_dir / "使用说明_只需做一次.txt").is_file()
     assert (out_dir / "chrome_extension" / "manifest.json").is_file()
     manifest_data = json.loads((out_dir / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest_data["version"] == "4.1.0"
+    assert manifest_data["version"] == "4.2.0"
     hot_txt = (out_dir / "一键热更新已装插件.cmd").read_text(encoding="utf-8")
     assert "D:\\ColabPilotHost\\chrome_extension" in hot_txt
-    assert "4.1.0" in hot_txt
+    assert "4.2.0" in hot_txt
     assert (out_dir / "chrome_extension" / "background.js").is_file()
     assert (out_dir / "chrome_extension" / "colab_content.js").is_file()
 
@@ -2376,5 +2376,150 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     assert "REPLACE_BY_" in tpl_cfg["relay_secret"]
     assert "github_pat_" not in json.dumps(tpl_cfg)
     assert "ghp_" not in json.dumps(tpl_cfg)
+
+
+def test_v42_host_relay_cpu_downgrade_auto_unassign_retry_and_baseline_protection(tmp_path: Path) -> None:
+    import datetime as _dt
+    from types import SimpleNamespace
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    paths = cp.ensure_runtime_dirs(root)
+    sent_commands: list[dict] = []
+    unassigned_eps: list[str] = []
+    now_clock = [1000.0]
+
+    remote_status = {
+        "host_online": True,
+        "extension_version": "4.2.0",
+        "heartbeat_at": cp.now_iso(),
+        "chrome_ua_short": "Chrome/159 Windows",
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "max_attempts": 10,
+        "target_gpu": None,
+        "next_wait_sec": None,
+        "next_attempt_at": None,
+        "last_message": "主机待命中",
+        "events": [],
+    }
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-v42-{len(sent_commands)+1}", "action": action, **kwargs}
+            sent_commands.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_status), False
+
+    class FakeProxy:
+        def __init__(self, tok: str, url: str) -> None:
+            self.token = tok
+            self.url = url
+
+        def expires_at(self):
+            return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=3600)
+
+    # Pre-existing baseline session ALREADY running before task starts — MUST NEVER be unassigned!
+    baseline_session = SimpleNamespace(
+        endpoint="m-s-existing-baseline-l4",
+        accelerator=SimpleNamespace(name="L4", value="L4"),
+        variant=SimpleNamespace(name="GPU", value=1),
+        machine_shape=SimpleNamespace(name="STANDARD", value=0),
+        runtime_proxy_info=FakeProxy("tok-base-l4", "https://base-l4.colab.example"),
+    )
+    cloud_list: list[SimpleNamespace] = [baseline_session]
+
+    def fake_unassign(ep: str) -> dict:
+        unassigned_eps.append(ep)
+        cloud_list[:] = [x for x in cloud_list if x.endpoint != ep]
+        return {"ok": True, "endpoint": ep}
+
+    ctrl = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: list(cloud_list),
+        adopt_fn=lambda **kw: {"session": "host-a100-adopted", "accelerator": kw.get("gpu", "A100")},
+        unassign_fn=fake_unassign,
+        clock=lambda: now_clock[0],
+        random_fn=lambda lo, hi: 145.0,
+        fake_connect_timeout_sec=30.0,
+    )
+
+    # 1. Start acquire targeting A100 while baseline L4 is already running
+    code, res = ctrl.acquire({"gpu": "A100", "high_mem": True, "max_attempts": 10})
+    assert code == 200 and res["ok"] is True
+    cmd1 = res["cmd_id"]
+    assert "m-s-existing-baseline-l4" in ctrl._baseline_endpoints
+
+    # 2. Host reports `connected`, BUT Google actually assigned a brand-new CPU (`accelerator="NONE"`)!
+    remote_status["active_cmd_id"] = cmd1
+    remote_status["state"] = "connected"
+    remote_status["attempt"] = 2
+    remote_status["target_gpu"] = "A100"
+    cloud_list.append(
+        SimpleNamespace(
+            endpoint="m-s-wrong-cpu-999",
+            accelerator=SimpleNamespace(name="NONE", value="NONE"),
+            variant=SimpleNamespace(name="DEFAULT", value=0),
+            machine_shape=SimpleNamespace(name="STANDARD", value=0),
+            runtime_proxy_info=FakeProxy("tok-cpu-999", "https://cpu-999.colab.example"),
+        )
+    )
+
+    snap1 = ctrl.poll_once(force=True)
+    # CRITICAL ASSERTIONS:
+    # (a) Wrong CPU was immediately unassigned; baseline L4 was 100% untouched!
+    assert unassigned_eps == ["m-s-wrong-cpu-999"]
+    assert [x.endpoint for x in cloud_list] == ["m-s-existing-baseline-l4"]
+    # (b) Controller did NOT get stuck in "connected" ("正在自动收编")!
+    assert snap1["state"] == "downgrade_rejected"
+    assert snap1["active"] is True
+    assert snap1["adopted_session"] is None
+    assert 120.0 <= snap1["next_wait_sec"] <= 180.0
+    assert snap1["next_attempt_at"] is not None
+    assert "防降级止损" in snap1["last_message"]
+    assert "CPU" in snap1["last_message"]
+
+    # 3. Polling while still inside the 145s random wait MUST NOT revert state back to `connected`!
+    now_clock[0] += 50.0
+    snap_mid = ctrl.poll_once(force=True)
+    assert snap_mid["state"] == "downgrade_rejected"
+    assert len(sent_commands) == 1  # Still waiting, no premature re-dispatch!
+
+    # 4. Once 145s random wait elapses, controller automatically dispatches fresh acquire cmd_id with attempt_offset=2!
+    now_clock[0] += 100.0
+    snap2 = ctrl.poll_once(force=True)
+    assert snap2["state"] == "dispatched"
+    assert len(sent_commands) == 2
+    assert sent_commands[-1]["action"] == "acquire"
+    assert sent_commands[-1]["gpu"] == "A100"
+    assert sent_commands[-1]["attempt_offset"] == 2
+    cmd2 = sent_commands[-1]["cmd_id"]
+    assert cmd2 != cmd1
+
+    # 5. Case 3: Phantom connect (>30s `connected` with 0 new assignments) MUST NOT hang forever!
+    remote_status["active_cmd_id"] = cmd2
+    remote_status["state"] = "connected"
+    remote_status["attempt"] = 3
+    snap_p1 = ctrl.poll_once(force=True)
+    assert snap_p1["state"] == "connected"  # Within 30s grace window
+
+    now_clock[0] += 35.0
+    snap_p2 = ctrl.poll_once(force=True)
+    assert snap_p2["state"] == "waiting_random"
+    assert snap_p2["active"] is True
+    assert "假连接" in snap_p2["last_message"]
+    assert 120.0 <= snap_p2["next_wait_sec"] <= 180.0
+    assert unassigned_eps == ["m-s-wrong-cpu-999"]  # Baseline L4 still 100% untouched!
+
 
 

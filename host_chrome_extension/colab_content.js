@@ -1,32 +1,29 @@
 "use strict";
 
 /**
- * Colab Pilot V4.1 — Live-Verified Shadow-DOM + Closure UI Engine (EN/ZH/JA)
+ * Colab Pilot V4.2 — Live-Verified Shadow-DOM + MWC Radio + Closure UI Engine (EN/ZH/JA)
  *
- * Key V4.1 fixes (verified on live 2026 Google Colab DOM):
- *  1. Zero false positives on Colab's built-in invisible reCAPTCHA Enterprise badge
+ * Key V4.2 fixes (verified on live 2026 Google Colab DOM):
+ *  1. Material Web (`<mwc-radio>` / `<md-radio>`) shadow-input activation (`innerInput.click()`,
+ *     `simulateRealMouseClick(innerInput)`, `<label>` click, and composed `change` fallback)
+ *     with MANDATORY pre-Save verification (`targetRadio.checked === true && cpuRadio.checked === false`).
+ *     If the target GPU radio cannot be selected, NEVER clicks Save or Connect — immediately
+ *     cancels and returns `radio_not_selectable` with a full hardware-option X-Ray snapshot!
+ *  2. Zero false positives on Colab's built-in invisible reCAPTCHA Enterprise badge
  *     (.grecaptcha-badge, recaptcha/api2|enterprise/anchor, hidden/offscreen bframe).
- *     `checkSafetyGate` / `detectHumanAttentionRequired` triggers `needs_human_attention`
- *     ONLY on real login redirect (accounts.google.com), google.com/sorry, a truly
- *     viewport-visible reCAPTCHA `bframe` challenge (>=220x220 with all ancestors visible),
- *     or a visible security/terms dialog.
- *  2. Full Closure Library (`goog.ui.MenuButton` / `goog.ui.MenuItem`) pointer+mouse
- *     click sequence (`pointerdown -> mousedown -> mouseup -> pointerup -> click` with
- *     element center coordinates) + ancestor-chain visibility checking + 30s Colab
- *     toolbar readiness wait before interacting with `#runtime-menu-button`.
- *  3. Real 2026 Colab `<md-dialog class="change-runtime-type">` + `<colab-runtime-attributes-selector>`
- *     + `<mwc-formfield>` + `<mwc-radio name="accelerator" value="GPU,A100">` support,
- *     plus inner `#connect` button resolution inside `<colab-connect-button>` Shadow DOM.
- *  4. Pure-JSON remote selector & timing hot-tuning via `dom_config` (zero eval, 100% MV3 CSP safe).
+ *  3. Strict anti-downgrade capacity dialog handler: NEVER clicks OK / primary / "Connect without GPU"
+ *     buttons; ONLY clicks Cancel/Close or dismisses via Escape / `dialog.close('cancel')`.
+ *  4. Full Closure Library (`goog.ui.MenuButton` / `goog.ui.MenuItem`) pointer+mouse click sequence
+ *     + 30s Colab toolbar readiness wait + pure-JSON remote `dom_config` hot-tuning.
  */
 
 (function initColabPilotContent(globalScope) {
   const HIGH_MEM_GPUS = new Set(["A100", "T4"]);
   const CAPACITY_TEXT_RE =
-    /cannot connect to gpu backend|unable to connect to gpu|gpu backend.*unavailable|无法连接到\s*gpu\s*后端|gpu\s*バックエンドに接続できません|connect without gpu|无\s*gpu\s*连接|gpu\s*なしで接続|usage limits|使用限制/i;
+    /cannot connect to gpu backend|unable to connect to gpu|gpu backend.*unavailable|无法连接到\s*gpu\s*后端|gpu\s*バックエンドに接続できません|connect without (?:a\s+)?gpu|without a gpu|standard cpu runtime|connect to a (?:standard\s+)?cpu|切换到\s*cpu|无\s*gpu\s*连接|无\s*gpu\s*的运行时|gpu\s*なしで接続|usage limits|使用限制/i;
   const CONNECT_WITHOUT_GPU_RE =
-    /connect\s+without\s+gpu|without\s+gpu|无\s*gpu|不使用\s*gpu|gpu\s*なし/i;
-  const CANCEL_OR_CLOSE_RE = /^(cancel|close|dismiss|no thanks|取消|关闭|閉じる|キャンセル)$/i;
+    /connect\s+without\s+(?:a\s+)?gpu|without\s+(?:a\s+)?gpu|standard\s+cpu|无\s*gpu|不使用\s*gpu|gpu\s*なし/i;
+  const CANCEL_OR_CLOSE_RE = /^(cancel|close|dismiss|no|no thanks|取消|关闭|否|不用|閉じる|キャンセル)$/i;
   const SAVE_BTN_RE = /^(save|保存)$/i;
   const TERMINATE_DIALOG_RE =
     /terminate\s+existing\s+session|terminate\s+session|disconnect\s+and\s+delete|终止现有会话|终止当前会话|既存のセッションを終了/i;
@@ -598,8 +595,8 @@
   }
 
   /**
-   * Detect GPU capacity error dialog and dismiss ONLY via Cancel/Close.
-   * STRICT SAFETY RULE: NEVER clicks "Connect without GPU" / "无 GPU 连接".
+   * Detect GPU capacity / downgrade error dialog and dismiss ONLY via Cancel/Close/Escape.
+   * STRICT SAFETY RULE: NEVER clicks "Connect without GPU", "OK", "Yes", or primary confirm buttons!
    */
   function detectCapacityDialog(doc = globalScope.document) {
     const dialogs = findVisibleDialogs(doc);
@@ -610,28 +607,35 @@
       const buttons = findButtonsIn(dlg);
       let clickedBtn = null;
 
-      // Priority 1: explicit Cancel / Close / 取消 / 关闭
+      // Priority 1: explicit Cancel / Close / Dismiss / No / 取消 / 关闭 ONLY
       for (const b of buttons) {
         const label = normText(b);
         if (CONNECT_WITHOUT_GPU_RE.test(label)) continue;
-        if (CANCEL_OR_CLOSE_RE.test(label) || /cancel|close|取消|关闭|閉じる/i.test(label)) {
+        if (CANCEL_OR_CLOSE_RE.test(label) || /cancel|close|dismiss|取消|关闭|閉じる|キャンセル/i.test(label)) {
           clickEl(b);
           clickedBtn = label;
           break;
         }
       }
 
-      // Priority 2: fallback to a safe non-"Connect without GPU" OK button ONLY if no Cancel exists
+      // Priority 2: safe non-confirm dismissal via Escape key or dialog.close('cancel')
+      // NEVER click OK / Yes / primary action button (which often means "Connect without GPU"!).
       if (!clickedBtn) {
-        for (const b of buttons) {
-          const label = normText(b);
-          if (CONNECT_WITHOUT_GPU_RE.test(label)) continue;
-          if (/^(ok|got it|确定|知道了)$/i.test(label)) {
-            clickEl(b);
-            clickedBtn = label;
-            break;
+        try {
+          const KEv = globalScope.KeyboardEvent || globalScope.Event;
+          if (typeof KEv === "function" && typeof dlg.dispatchEvent === "function") {
+            dlg.dispatchEvent(new KEv("keydown", { key: "Escape", code: "Escape", bubbles: true, composed: true }));
           }
-        }
+        } catch {}
+        try {
+          if (typeof dlg.close === "function") {
+            dlg.close("cancel");
+            clickedBtn = "dialog.close(cancel)";
+          } else if ("open" in dlg) {
+            dlg.open = false;
+            clickedBtn = "Escape/close";
+          }
+        } catch {}
       }
 
       return {
@@ -906,15 +910,265 @@
         return true;
       }
     }
+    try {
+      if (typeof dlg?.close === "function") {
+        dlg.close("cancel");
+        return true;
+      }
+      if (dlg && "open" in dlg) {
+        dlg.open = false;
+        return true;
+      }
+    } catch {}
     return false;
   }
 
-  function matchesTargetGpu(ctrl, targetGpu) {
+  function isCustomRadioHostTag(el) {
+    const tag = tagOf(el);
+    const role = typeof el?.getAttribute === "function" ? el.getAttribute("role") : "";
+    return tag === "mwc-radio" || tag === "md-radio" || tag === "paper-radio-button" || role === "radio";
+  }
+
+  function findInnerRadioInput(host) {
+    if (!host) return null;
+    if (tagOf(host) === "input") return host;
+    const sr = host.shadowRoot;
+    if (!sr) return null;
+    if (typeof sr.querySelector === "function") {
+      try {
+        const direct = sr.querySelector('input[type="radio"]');
+        if (direct) return direct;
+      } catch {}
+    }
+    return (
+      deepQueryAll(sr, (n) => {
+        if (tagOf(n) !== "input") return false;
+        const tp = typeof n.getAttribute === "function" ? String(n.getAttribute("type") || n.type || "") : String(n.type || "");
+        return tp.toLowerCase() === "radio";
+      })[0] || null
+    );
+  }
+
+  function findFormfieldAndLabel(host) {
+    let cur = getParentAcrossShadow(host);
+    let depth = 0;
+    while (cur && depth < 4) {
+      const t = tagOf(cur);
+      if (t === "mwc-formfield" || t === "label") {
+        let labelEl = cur;
+        if (cur.shadowRoot) {
+          if (typeof cur.shadowRoot.querySelector === "function") {
+            try {
+              const innerLbl = cur.shadowRoot.querySelector("label");
+              if (innerLbl) labelEl = innerLbl;
+            } catch {}
+          } else {
+            const innerLbl = deepQueryAll(cur.shadowRoot, (n) => tagOf(n) === "label")[0];
+            if (innerLbl) labelEl = innerLbl;
+          }
+        }
+        return { formfield: cur, labelEl };
+      }
+      cur = getParentAcrossShadow(cur);
+      depth += 1;
+    }
+    return { formfield: null, labelEl: null };
+  }
+
+  function isRadioItemChecked(item) {
+    if (!item || !item.host) return false;
+    const host = item.host;
+    const inner = item.innerInput;
+    if (inner && inner !== host) {
+      if ("checked" in host) {
+        return Boolean(host.checked === true && inner.checked === true);
+      }
+      return Boolean(inner.checked === true);
+    }
+    if ("checked" in host && host.checked === true) return true;
+    if ("selected" in host && host.selected === true) return true;
+    if (typeof host.getAttribute === "function") {
+      if (String(host.getAttribute("aria-checked") || "").toLowerCase() === "true") return true;
+    }
+    return false;
+  }
+
+  function isRadioItemDisabled(item) {
+    if (!item || !item.host) return true;
+    if (isDisabledEl(item.host)) return true;
+    if (item.innerInput && item.innerInput !== item.host && isDisabledEl(item.innerInput)) return true;
+    return false;
+  }
+
+  function collectAcceleratorRadios(dlg) {
+    const raw = deepQueryAll(dlg, (el) => {
+      const tag = tagOf(el);
+      const type = typeof el.getAttribute === "function" ? String(el.getAttribute("type") || el.type || "").toLowerCase() : "";
+      return isCustomRadioHostTag(el) || (tag === "input" && type === "radio");
+    });
+
+    const items = [];
+    const seenHosts = new Set();
+    for (const el of raw) {
+      // Skip shadow <input type="radio"> that already belongs to an <mwc-radio>/<md-radio> host
+      if (tagOf(el) === "input") {
+        let cur = getParentAcrossShadow(el);
+        let ownedByCustom = false;
+        for (let d = 0; cur && d < 5; d++) {
+          if (isCustomRadioHostTag(cur)) {
+            ownedByCustom = true;
+            break;
+          }
+          cur = getParentAcrossShadow(cur);
+        }
+        if (ownedByCustom) continue;
+      }
+      if (seenHosts.has(el)) continue;
+      seenHosts.add(el);
+
+      const innerInput = findInnerRadioInput(el);
+      const { formfield, labelEl } = findFormfieldAndLabel(el);
+      const val =
+        (typeof el.getAttribute === "function" ? el.getAttribute("value") : null) ??
+        el.value ??
+        (innerInput && typeof innerInput.getAttribute === "function" ? innerInput.getAttribute("value") : null) ??
+        innerInput?.value ??
+        "";
+      const label =
+        (formfield && typeof formfield.getAttribute === "function" ? formfield.getAttribute("label") : null) ||
+        (innerInput && typeof innerInput.getAttribute === "function" ? innerInput.getAttribute("aria-label") : null) ||
+        (typeof el.getAttribute === "function" ? el.getAttribute("aria-label") || el.getAttribute("label") : null) ||
+        (labelEl ? normText(labelEl) : "") ||
+        normText(el) ||
+        String(val || "CPU");
+      const cleanLabel = String(label).replace(/\s+/g, " ").trim();
+      const valUp = String(val || "").trim().toUpperCase();
+      const isCpu =
+        (valUp === "" || valUp === "NONE" || valUp === "CPU") &&
+        !/\b(gpu|tpu|t4|l4|a100|h100|g4|v2|v5)\b/i.test(cleanLabel) &&
+        (/\bcpu\b|\bnone\b|无|なし/i.test(cleanLabel) || valUp === "" || valUp === "NONE");
+
+      items.push({
+        host: el,
+        innerInput,
+        formfield,
+        labelEl,
+        value: String(val || ""),
+        label: cleanLabel || (isCpu ? "CPU" : "UNKNOWN"),
+        isCpu,
+      });
+    }
+    return items;
+  }
+
+  function formatHardwareSnapshot(radioItems, { targetGpu = null, highMemApplied = null } = {}) {
+    if (!Array.isArray(radioItems) || !radioItems.length) return "无硬件单选框";
+    const targetRe = targetGpu ? new RegExp(`(^|,|\\b)${targetGpu}(\\b|$)`, "i") : null;
+    return radioItems
+      .map((item) => {
+        const checked = isRadioItemChecked(item);
+        const disabled = isRadioItemDisabled(item);
+        const flags = [];
+        if (disabled) flags.push("disabled");
+        flags.push(`checked=${checked}`);
+        if (
+          checked &&
+          highMemApplied !== null &&
+          targetRe &&
+          (targetRe.test(item.value) || targetRe.test(item.label))
+        ) {
+          flags.push(`High-RAM=${Boolean(highMemApplied)}`);
+        }
+        return `${item.label}(${flags.join(", ")})`;
+      })
+      .join(", ");
+  }
+
+  function matchesTargetGpu(ctrl, targetGpu, itemMeta = null) {
     const gpuRegex = new RegExp(`(^|,|\\b)${targetGpu}(\\b|$)`, "i");
-    const val = typeof ctrl.getAttribute === "function" ? String(ctrl.getAttribute("value") || ctrl.value || "") : String(ctrl.value || "");
+    const val =
+      itemMeta?.value ??
+      (typeof ctrl.getAttribute === "function" ? String(ctrl.getAttribute("value") || ctrl.value || "") : String(ctrl.value || ""));
     if (val && gpuRegex.test(val)) return true;
+    if (itemMeta?.label && gpuRegex.test(itemMeta.label)) return true;
     const ctx = labelContextForControl(ctrl);
     return gpuRegex.test(ctx);
+  }
+
+  async function activateRadioAndVerify(targetItem, cpuItem, opts = {}) {
+    const tickMs =
+      typeof opts.radioVerifyDelayMs === "number"
+        ? opts.radioVerifyDelayMs
+        : opts.maxDelayMs === 0
+          ? 0
+          : 80;
+    const isVerified = () =>
+      isRadioItemChecked(targetItem) && (!cpuItem || !isRadioItemChecked(cpuItem));
+
+    if (isVerified()) {
+      return { selected: true, method: "already_checked" };
+    }
+
+    const host = targetItem.host;
+    const inner = targetItem.innerInput;
+
+    // Step 1: Click real native <input type="radio"> inside Shadow DOM (required for MWC/MD radios)
+    if (inner && inner !== host) {
+      if (typeof inner.click === "function") {
+        inner.click();
+        await sleepMs(tickMs);
+        if (isVerified()) return { selected: true, method: "shadow_input_click" };
+      }
+      // Step 2: Full pointer+mouse sequence on inner native <input type="radio">
+      simulateRealMouseClick(inner);
+      await sleepMs(tickMs);
+      if (isVerified()) return { selected: true, method: "shadow_input_mouse" };
+    }
+
+    // Step 3: Click associated <label> / <mwc-formfield>
+    if (targetItem.labelEl) {
+      clickEl(targetItem.labelEl);
+      await sleepMs(tickMs);
+      if (isVerified()) return { selected: true, method: "label_click" };
+      simulateRealMouseClick(targetItem.labelEl);
+      await sleepMs(tickMs);
+      if (isVerified()) return { selected: true, method: "label_mouse" };
+    }
+
+    // Step 4: Click custom radio host itself
+    clickEl(host);
+    await sleepMs(tickMs);
+    if (isVerified()) return { selected: true, method: "host_click" };
+    simulateRealMouseClick(host);
+    await sleepMs(tickMs);
+    if (isVerified()) return { selected: true, method: "host_mouse" };
+
+    // Step 5: Programmatic fallback + composed input/change events (ONLY if not disabled)
+    // Note: intentionally does NOT force cpuItem.checked = false so if the radio group rejects
+    // the change (or host.checked refuses to flip), verification below catches it and refuses to Save!
+    if (!isRadioItemDisabled(targetItem)) {
+      const Ev = globalScope.Event;
+      try {
+        if ("checked" in host) host.checked = true;
+        if ("selected" in host) host.selected = true;
+        if (inner && inner !== host && "checked" in inner) {
+          inner.checked = true;
+        }
+        if (typeof Ev === "function") {
+          if (inner && inner !== host && typeof inner.dispatchEvent === "function") {
+            inner.dispatchEvent(new Ev("input", { bubbles: true, composed: true }));
+            inner.dispatchEvent(new Ev("change", { bubbles: true, composed: true }));
+          }
+          if (typeof host.dispatchEvent === "function") {
+            host.dispatchEvent(new Ev("change", { bubbles: true, composed: true }));
+          }
+        }
+      } catch {}
+      await sleepMs(tickMs);
+      if (isVerified()) return { selected: true, method: "programmatic_change_fallback" };
+    }
+
+    return { selected: false, method: "failed" };
   }
 
   async function selectGpuAndHighMemInDialog(dlg, gpu, highMem, opts = {}) {
@@ -925,38 +1179,43 @@
     const gpuRegex = new RegExp(`(^|,|\\b)${targetGpu}(\\b|$)`, "i");
 
     let selectedGpu = false;
+    let selectedRadioItem = null;
 
     // Strategy 1: Modern Colab radio buttons (`mwc-radio[name="accelerator"][value="GPU,A100"]`,
     // `md-radio`, `paper-radio-button`, `input[type=radio]`, `role=radio`)
-    const radios = deepQueryAll(dlg, (el) => {
-      const tag = tagOf(el);
-      const role = typeof el.getAttribute === "function" ? el.getAttribute("role") : "";
-      const type = typeof el.getAttribute === "function" ? String(el.getAttribute("type") || "").toLowerCase() : "";
-      return (
-        tag === "mwc-radio" ||
-        tag === "md-radio" ||
-        tag === "paper-radio-button" ||
-        (tag === "input" && type === "radio") ||
-        role === "radio"
-      );
-    });
+    const radioItems = collectAcceleratorRadios(dlg);
+    const cpuItem = radioItems.find((it) => it.isCpu) || null;
+    let hardwareSnapshot = formatHardwareSnapshot(radioItems);
 
-    for (const r of radios) {
-      if (!matchesTargetGpu(r, targetGpu)) continue;
-      if (isDisabledEl(r)) {
+    const targetItem = radioItems.find((it) => matchesTargetGpu(it.host, targetGpu, it)) || null;
+    if (targetItem) {
+      if (isRadioItemDisabled(targetItem)) {
         dismissDialogWithCancel(dlg);
         return {
           ok: false,
           reason: "capacity_disabled_in_dialog",
-          message: `弹窗中 ${targetGpu} 单选框已被置灰禁用（当前不可用/无库存），已安全取消。`,
+          detail: `弹窗中 ${targetGpu} 单选框已被置灰禁用（发现选项: ${hardwareSnapshot}），已安全取消。`,
+          message: `弹窗中 ${targetGpu} 单选框已被置灰禁用（发现选项: ${hardwareSnapshot}），已安全取消。`,
+          hardwareSnapshot,
         };
       }
-      clickEl(r);
-      if ("checked" in r) r.checked = true;
-      if ("selected" in r) r.selected = true;
+
+      const act = await activateRadioAndVerify(targetItem, cpuItem, opts);
+      hardwareSnapshot = formatHardwareSnapshot(radioItems);
+      if (!act.selected) {
+        dismissDialogWithCancel(dlg);
+        const detail = `弹窗中 ${targetGpu} 选项当前不可选中/置灰（发现选项: ${hardwareSnapshot}）`;
+        return {
+          ok: false,
+          reason: "radio_not_selectable",
+          detail,
+          message: detail,
+          hardwareSnapshot,
+        };
+      }
       selectedGpu = true;
+      selectedRadioItem = targetItem;
       await humanPause(opts);
-      break;
     }
 
     // Strategy 2: Legacy <select> / <md-outlined-select> / <md-filled-select> dropdown fallback
@@ -978,7 +1237,9 @@
             return {
               ok: false,
               reason: "capacity_disabled_in_dialog",
+              detail: `下拉菜单中 ${targetGpu} 选项已被禁用，已安全取消。`,
               message: `下拉菜单中 ${targetGpu} 选项已被禁用，已安全取消。`,
+              hardwareSnapshot,
             };
           }
           if (tagOf(sel) === "select" && typeof opt.value === "string") {
@@ -1007,10 +1268,13 @@
 
     if (!selectedGpu) {
       dismissDialogWithCancel(dlg);
+      const detail = `未在运行时弹窗中找到 ${targetGpu} 选项（发现选项: ${hardwareSnapshot}），已安全关闭弹窗。`;
       return {
         ok: false,
         reason: "gpu_option_not_found",
-        message: `未在运行时弹窗中找到 ${targetGpu} 选项，已安全关闭弹窗。`,
+        detail,
+        message: detail,
+        hardwareSnapshot,
       };
     }
 
@@ -1047,6 +1311,24 @@
       break;
     }
 
+    // MANDATORY PRE-SAVE VERIFICATION: confirm target radio is STILL checked and CPU is STILL unchecked!
+    hardwareSnapshot = formatHardwareSnapshot(radioItems, { targetGpu, highMemApplied });
+    if (selectedRadioItem) {
+      const stillTargetChecked = isRadioItemChecked(selectedRadioItem);
+      const stillCpuUnchecked = !cpuItem || !isRadioItemChecked(cpuItem);
+      if (!stillTargetChecked || !stillCpuUnchecked) {
+        dismissDialogWithCancel(dlg);
+        const detail = `保存前核验失败：${targetGpu} 未保持选中态（发现选项: ${hardwareSnapshot}），已取消保存防误开 CPU！`;
+        return {
+          ok: false,
+          reason: "radio_not_selectable",
+          detail,
+          message: detail,
+          hardwareSnapshot,
+        };
+      }
+    }
+
     // Click Save button (check remote/default selectors first, then trilingual text)
     const saveBySel = deepQuerySelectors(dlg, domCfg.save_button_selectors).find(
       (b) => isVisible(b) && !isDisabledEl(b)
@@ -1056,19 +1338,32 @@
       findButtonsIn(dlg).find((b) => SAVE_BTN_RE.test(normText(b)) && !isDisabledEl(b));
     if (!saveBtn) {
       dismissDialogWithCancel(dlg);
-      return { ok: false, reason: "save_button_not_found", message: "未找到运行时弹窗中的保存按钮。" };
+      return {
+        ok: false,
+        reason: "save_button_not_found",
+        detail: "未找到运行时弹窗中的保存按钮。",
+        message: "未找到运行时弹窗中的保存按钮。",
+        hardwareSnapshot,
+      };
     }
     clickEl(saveBtn);
+    const pollMs = typeof opts.pollMs === "number" ? Math.min(150, Math.max(5, opts.pollMs)) : 100;
+    const docRef = opts.doc || globalScope.document;
+    await waitForCondition(() => !findRuntimeSettingsDialog(docRef), {
+      timeoutMs: typeof opts.dialogCloseTimeoutMs === "number" ? opts.dialogCloseTimeoutMs : 2500,
+      pollMs,
+    });
     await humanPause(opts);
 
     // Handle optional "Terminate existing session?" dialog on hot switch
-    confirmTerminateSessionDialogIfPresent(opts.doc || globalScope.document);
+    confirmTerminateSessionDialogIfPresent(docRef);
 
     return {
       ok: true,
       targetGpu,
       highMemApplied,
       wantHighMem,
+      hardwareSnapshot,
     };
   }
 
@@ -1211,6 +1506,7 @@
       ...connRes,
       targetGpu: selRes.targetGpu,
       highMemApplied: selRes.highMemApplied,
+      hardwareSnapshot: selRes.hardwareSnapshot || null,
     };
   }
 
@@ -1230,6 +1526,10 @@
     waitForColabReady,
     findRuntimeSettingsDialog,
     openChangeRuntimeDialog,
+    collectAcceleratorRadios,
+    formatHardwareSnapshot,
+    isRadioItemChecked,
+    activateRadioAndVerify,
     selectGpuAndHighMemInDialog,
     findClickableConnectButton,
     clickConnectAndMonitor,

@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * Zero-dependency Node.js Shadow-DOM + Closure unit test suite for host_chrome_extension/colab_content.js (V4.1).
+ * Zero-dependency Node.js Shadow-DOM + MWC Radio + Closure unit test suite for host_chrome_extension/colab_content.js (V4.2).
  *
  * Verifies:
  *  1. Recursive nested Shadow DOM traversal (`deepQueryAll`).
@@ -18,6 +18,10 @@
  *     to `mousedown` + `mouseup` (plus hidden `#runtime-menu` ancestor check) 100% open the dialog.
  *  8. Delayed toolbar readiness (`waitForColabReady`) waits for `#runtime-menu-button` to mount.
  *  9. Pure-JSON remote `dom_config` hot-tuning (custom selectors + `extra_safety_selectors`, zero eval).
+ * 10. V4.2 MWC `<mwc-radio>` where external host `.click()` is ignored and ONLY shadow `<input type="radio">.click()`
+ *     toggles `cpuRadio.checked = false && a100Radio.checked = true`, plus hardware X-Ray snapshot.
+ * 11. V4.2 unselectable `A100` radio MUST NEVER click `Save` (no accidental CPU!) and returns `radio_not_selectable`.
+ * 12. V4.2 capacity/downgrade dialog with no Cancel button NEVER clicks `OK` / primary button; closes safely via Escape/close.
  */
 
 const assert = require("assert");
@@ -169,7 +173,7 @@ async function runTests() {
     const found = content.deepQueryAll(doc, (el) => el.id === "deep-save");
     assert.strictEqual(found.length, 1, "Must find button inside nested shadow roots");
     assert.strictEqual(found[0], deepBtn);
-    console.log("PASS [1/9]: Recursive nested Shadow DOM traversal");
+    console.log("PASS [1/12]: Recursive nested Shadow DOM traversal");
   }
 
   // Test 2: Real 2026 Colab mwc-formfield + mwc-radio[value=GPU,A100] + H100 High-RAM hard guard
@@ -223,7 +227,7 @@ async function runTests() {
     assert.strictEqual(sH100.radioH100.clickedCount, 1);
     assert.strictEqual(sH100.swHighRam.selected, false, "H100 MUST hard-guard High-RAM OFF");
     assert.strictEqual(resH100.wantHighMem, false);
-    console.log("PASS [2/9]: Real 2026 mwc-radio A100 High-RAM enabled & H100 High-RAM hard-guarded OFF");
+    console.log("PASS [2/12]: Real 2026 mwc-radio A100 High-RAM enabled & H100 High-RAM hard-guarded OFF");
   }
 
   // Test 3: Capacity dialog clicks ONLY Cancel, NEVER "Connect without GPU"
@@ -244,7 +248,7 @@ async function runTests() {
     assert.strictEqual(cap.dismissed, true);
     assert.strictEqual(cancelBtn.clickedCount, 1, "Must click Cancel button");
     assert.strictEqual(connectNoGpuBtn.clickedCount, 0, "MUST NEVER click Connect without GPU!");
-    console.log("PASS [3/9]: Capacity dialog clicks ONLY Cancel and NEVER Connect without GPU");
+    console.log("PASS [3/12]: Capacity dialog clicks ONLY Cancel and NEVER Connect without GPU");
   }
 
   // Test 4: Disabled GPU radio returns `capacity_disabled_in_dialog` and closes dialog
@@ -263,7 +267,7 @@ async function runTests() {
     assert.strictEqual(res.reason, "capacity_disabled_in_dialog");
     assert.strictEqual(radioA100.clickedCount, 0);
     assert.strictEqual(cancelBtn.clickedCount, 1);
-    console.log("PASS [4/9]: Disabled GPU radio safely cancels and returns capacity_disabled_in_dialog");
+    console.log("PASS [4/12]: Disabled GPU radio safely cancels and returns capacity_disabled_in_dialog");
   }
 
   // Test 5 (Bug 1 regression): Real Colab invisible `.grecaptcha-badge` + `anchor` + hidden/offscreen `bframe` NEVER false-positive!
@@ -318,7 +322,7 @@ async function runTests() {
       href: "https://colab.research.google.com/drive/1abc?hl=en",
     });
     assert.strictEqual(gate.needed, false, "Invisible Colab reCAPTCHA badge/anchor/hidden bframe MUST NOT false-positive!");
-    console.log("PASS [5/9]: Colab built-in invisible reCAPTCHA badge/anchor/hidden bframe produces ZERO false positives");
+    console.log("PASS [5/12]: Colab built-in invisible reCAPTCHA badge/anchor/hidden bframe produces ZERO false positives");
   }
 
   // Test 6 (Bug 1 true positive): Visible 250x400 centered `bframe`, `accounts.google.com`, and `google.com/sorry` 100% halt!
@@ -366,7 +370,7 @@ async function runTests() {
     });
     assert.strictEqual(gateSorry.needed, true);
     assert.strictEqual(gateSorry.reasonCode, "google_sorry");
-    console.log("PASS [6/9]: Visible 250x400 bframe, accounts.google.com, and google.com/sorry 100% halt with 0 clicks");
+    console.log("PASS [6/12]: Visible 250x400 bframe, accounts.google.com, and google.com/sorry 100% halt with 0 clicks");
   }
 
   // Test 7 (Bug 2 regression): Closure goog-menu-button ignores `.click()`, opens ONLY on mousedown+mouseup,
@@ -442,7 +446,7 @@ async function runTests() {
     assert.ok(runtimeBtn.dispatchedEvents.includes("mouseup"));
     assert.ok(changeItem.dispatchedEvents.includes("mousedown"));
     assert.ok(changeItem.dispatchedEvents.includes("mouseup"));
-    console.log("PASS [7/9]: Closure goog-menu-button/menuitem opens dialog via full pointer+mouse sequence");
+    console.log("PASS [7/12]: Closure goog-menu-button/menuitem opens dialog via full pointer+mouse sequence");
   }
 
   // Test 8: waitForColabReady polls asynchronously until toolbar mounts
@@ -458,7 +462,7 @@ async function runTests() {
     );
     assert.strictEqual(res.ready, true, "Must wait until delayed #runtime-menu-button mounts");
     assert.strictEqual(res.needsHuman, false);
-    console.log("PASS [8/9]: waitForColabReady waits cleanly for delayed notebook toolbar mount");
+    console.log("PASS [8/12]: waitForColabReady waits cleanly for delayed notebook toolbar mount");
   }
 
   // Test 9: Pure-JSON remote dom_config hot-tuning (custom selectors + extra_safety_selectors, zero eval)
@@ -481,10 +485,151 @@ async function runTests() {
     );
     assert.strictEqual(withExtra.needed, true);
     assert.strictEqual(withExtra.reasonCode, "custom_safety_selector");
-    console.log("PASS [9/9]: Remote JSON dom_config hot-tuning works without eval (MV3 CSP compliant)");
+    console.log("PASS [9/12]: Remote JSON dom_config hot-tuning works without eval (MV3 CSP compliant)");
   }
 
-  console.log("ALL 9 HOST CHROME V4.1 SHADOW-DOM & CLOSURE TESTS PASSED!");
+  // Test 10 (V4.2 Bug 1 regression): Real MWC <mwc-radio> where host .click() is ignored and ONLY
+  // shadowRoot <input type="radio">.click() flips cpuRadio.checked=false && a100Radio.checked=true!
+  {
+    const doc = new FakeDoc();
+    const dlg = new FakeEl("md-dialog", { class: "change-runtime-type yes-no-dialog", open: true });
+    const selector = new FakeEl("colab-runtime-attributes-selector");
+    const selSr = selector.attachFakeShadow();
+
+    const makeMwcRadio = (label, value, initialChecked) => {
+      const ff = new FakeEl("mwc-formfield", { label });
+      const radio = new FakeEl("mwc-radio", { name: "accelerator", value, checked: initialChecked });
+      const sr = radio.attachFakeShadow();
+      const inner = new FakeEl("input", {
+        type: "radio",
+        name: "accelerator",
+        value,
+        "aria-label": label,
+        checked: initialChecked,
+      });
+      sr.append(inner);
+      // Host .click() intentionally does NOTHING (reproducing real broken MWC host click!)
+      radio._onClick = () => {};
+      ff.append(radio);
+      return { ff, radio, inner };
+    };
+
+    const cpu = makeMwcRadio("CPU", "", true);
+    const a100 = makeMwcRadio("A100 GPU", "GPU,A100", false);
+    const allRadios = [cpu, a100];
+    for (const item of allRadios) {
+      item.inner._onClick = () => {
+        for (const other of allRadios) {
+          other.radio.checked = other === item;
+          other.inner.checked = other === item;
+        }
+      };
+    }
+
+    const rowHighRam = new FakeEl("div", {}, "High-RAM");
+    const swHighRam = new FakeEl("md-switch", { "aria-label": "High-RAM", selected: false });
+    swHighRam._onClick = () => {
+      swHighRam.selected = !swHighRam.selected;
+    };
+    rowHighRam.append(swHighRam);
+
+    selSr.append(cpu.ff, a100.ff, rowHighRam);
+    const saveBtn = new FakeEl("md-filled-button", { value: "ok" }, "Save");
+    saveBtn._onClick = () => {
+      dlg.open = false;
+    };
+    const cancelBtn = new FakeEl("md-text-button", { value: "cancel" }, "Cancel");
+    dlg.append(selector, cancelBtn, saveBtn);
+    doc.body.append(dlg);
+
+    const res = await content.selectGpuAndHighMemInDialog(dlg, "A100", true, { ...fastOpts, doc });
+    assert.strictEqual(res.ok, true, "Must select A100 via shadowRoot inner <input type=radio>.click()");
+    assert.strictEqual(cpu.radio.checked, false, "CPU radio MUST become unchecked");
+    assert.strictEqual(cpu.inner.checked, false, "CPU shadow input MUST become unchecked");
+    assert.strictEqual(a100.radio.checked, true, "A100 radio MUST become checked");
+    assert.strictEqual(a100.inner.checked, true, "A100 shadow input MUST become checked");
+    assert.strictEqual(a100.inner.clickedCount, 1, "Must click inner shadow <input type=radio>");
+    assert.strictEqual(a100.radio.clickedCount, 0, "Should succeed on inner input click without needing host click");
+    assert.strictEqual(saveBtn.clickedCount, 1, "Must click Save after verifying A100 is checked");
+    assert.ok(res.hardwareSnapshot.includes("CPU(checked=false)"), "Hardware X-Ray snapshot must record CPU=false");
+    assert.ok(
+      res.hardwareSnapshot.includes("A100 GPU(checked=true, High-RAM=true)"),
+      "Hardware X-Ray snapshot must record A100=true + High-RAM=true"
+    );
+    console.log("PASS [10/12]: MWC shadowRoot <input type=radio> click selects A100 & unchecks CPU with X-Ray snapshot");
+  }
+
+  // Test 11 (V4.2 Bug 1 guard): When A100 radio cannot be selected (stays unchecked while CPU stays checked),
+  // MUST NEVER click Save (no accidental CPU!) -> cancels and returns `radio_not_selectable`!
+  {
+    const doc = new FakeDoc();
+    const dlg = new FakeEl("md-dialog", { class: "change-runtime-type yes-no-dialog", open: true });
+    const selector = new FakeEl("colab-runtime-attributes-selector");
+    const selSr = selector.attachFakeShadow();
+
+    const ffCpu = new FakeEl("mwc-formfield", { label: "CPU" });
+    const cpuRadio = new FakeEl("mwc-radio", { name: "accelerator", value: "", checked: true });
+    const cpuSr = cpuRadio.attachFakeShadow();
+    const cpuInner = new FakeEl("input", { type: "radio", name: "accelerator", value: "", checked: true });
+    cpuSr.append(cpuInner);
+    ffCpu.append(cpuRadio);
+
+    const ffA100 = new FakeEl("mwc-formfield", { label: "A100 GPU" });
+    const a100Radio = new FakeEl("mwc-radio", { name: "accelerator", value: "GPU,A100", checked: false });
+    // Simulate a locked/non-selectable MWC radio whose checked property refuses to stay true
+    Object.defineProperty(a100Radio, "checked", {
+      get() {
+        return false;
+      },
+      set() {
+        /* ignored by locked/unavailable radio */
+      },
+      configurable: true,
+    });
+    const a100Sr = a100Radio.attachFakeShadow();
+    const a100Inner = new FakeEl("input", { type: "radio", name: "accelerator", value: "GPU,A100", checked: false });
+    a100Sr.append(a100Inner);
+    ffA100.append(a100Radio);
+
+    selSr.append(ffCpu, ffA100);
+    const saveBtn = new FakeEl("md-filled-button", { value: "ok" }, "Save");
+    const cancelBtn = new FakeEl("md-text-button", { value: "cancel" }, "Cancel");
+    dlg.append(selector, cancelBtn, saveBtn);
+    doc.body.append(dlg);
+
+    const res = await content.selectGpuAndHighMemInDialog(dlg, "A100", true, { ...fastOpts, doc });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.reason, "radio_not_selectable");
+    assert.strictEqual(saveBtn.clickedCount, 0, "MUST NEVER click Save when A100 radio failed verification!");
+    assert.strictEqual(cancelBtn.clickedCount, 1, "Must click Cancel to dismiss dialog safely");
+    assert.ok(String(res.detail || "").includes("CPU(checked=true)"), "Must include hardware options in detail");
+    console.log("PASS [11/12]: Unselectable A100 radio refuses to Save CPU, clicks Cancel, returns radio_not_selectable");
+  }
+
+  // Test 12 (V4.2 Bug 1 downgrade guard): Capacity dialog without Cancel button NEVER clicks OK/primary button!
+  {
+    const doc = new FakeDoc();
+    const dlg = new FakeEl("md-dialog", { open: true });
+    dlg.close = (val) => {
+      dlg.open = false;
+      dlg._closedWith = val;
+    };
+    const sr = dlg.attachFakeShadow();
+    sr.append(
+      new FakeEl("div", {}, "Cannot connect to GPU backend. Would you like to connect without a GPU?")
+    );
+    const okBtn = new FakeEl("md-filled-button", {}, "OK");
+    sr.append(okBtn);
+    doc.body.append(dlg);
+
+    const cap = content.detectCapacityDialog(doc);
+    assert.strictEqual(cap.capacityMissed, true);
+    assert.strictEqual(okBtn.clickedCount, 0, "MUST NEVER click OK on capacity/downgrade dialog!");
+    assert.strictEqual(dlg.open, false, "Must safely close dialog via Escape/dialog.close('cancel')");
+    console.log("PASS [12/12]: Capacity/downgrade dialog NEVER clicks OK/primary button; closes via cancel/Escape");
+  }
+
+  console.log("ALL 12 HOST CHROME V4.2 SHADOW-DOM, MWC RADIO & CLOSURE TESTS PASSED!");
 }
 
 runTests().catch((err) => {

@@ -16,6 +16,7 @@ import argparse
 import datetime
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -320,6 +321,21 @@ class AutoRefreshColabBridge:
             }
             for a in items
         ]
+
+    def unassign_endpoint(self, endpoint: str) -> dict[str, Any]:
+        """Directly unassign a Colab runtime endpoint via ``/tun/m/unassign/{endpoint}``."""
+        ep = str(endpoint or "").strip()
+        if not ep:
+            raise ValueError("endpoint 不能为空")
+        with self._lock:
+            client = self._ensure_ready()
+            try:
+                client.unassign(ep)
+            except Exception as exc:
+                self._classify_runtime_error(exc)
+                raise
+            self._persist_if_rotated()
+        return {"ok": True, "endpoint": ep}
 
     def _classify_runtime_error(self, exc: Exception) -> None:
         msg = str(exc).lower()
@@ -1274,7 +1290,16 @@ class WatchProcessManager:
 
 
 class HostRelayController:
-    """Thread-safe controller bridging local :8765 console <-> GitHub orphan relay <-> host Chrome."""
+    """Thread-safe controller bridging local :8765 console <-> GitHub orphan relay <-> host Chrome.
+
+    V4.2 authoritative verification & anti-downgrade loop:
+      - Snapshots ``baseline_endpoints`` before task start so pre-existing cloud sessions are NEVER touched.
+      - Verifies every brand-new assignment against ``target_gpu`` (and optional ``fallback_gpu``).
+      - Matching real GPU -> auto-adopt + ``nvidia-smi`` probe + send ``idle`` ack to host + alert!
+      - Wrong GPU / CPU (``NONE``) -> IMMEDIATELY ``unassign`` the new wrong instance (NEVER baseline!),
+        record clear stop-loss log, and auto-requeue after 120~180s random delay (NEVER stuck in "正在自动收编").
+      - Phantom connect (>30s ``connected`` with 0 new assignments) -> auto-requeue after 120~180s random delay.
+    """
 
     def __init__(
         self,
@@ -1283,23 +1308,36 @@ class HostRelayController:
         relay_client: Any | None = None,
         list_assignments_fn: Callable[[], list[Any]] | None = None,
         adopt_fn: Callable[..., dict[str, Any]] | None = None,
+        unassign_fn: Callable[[str], Any] | None = None,
         probe_fn: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
         notify_fn: Callable[[str, str], Any] | None = None,
         force_refresh_fn: Callable[[], None] | None = None,
+        clock: Callable[[], float] | None = None,
+        random_fn: Callable[[float, float], float] | None = None,
+        fake_connect_timeout_sec: float = 30.0,
     ) -> None:
         self.root_dir = (root_dir or PROJECT_ROOT).resolve()
         self._lock = threading.Lock()
         self._relay_client = relay_client
         self._list_assignments_fn = list_assignments_fn
         self._adopt_fn = adopt_fn
+        self._unassign_fn = unassign_fn
         self._probe_fn = probe_fn
         self._notify_fn = notify_fn
         self._force_refresh_fn = force_refresh_fn
+        self._clock = clock or time.monotonic
+        self._random_fn = random_fn or random.uniform
+        self._fake_connect_timeout_sec = max(1.0, float(fake_connect_timeout_sec))
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_poll_mono: float = 0.0
-        self._pre_endpoints: set[str] = set()
+        self._baseline_endpoints: set[str] = set()
+        self._pre_endpoints: set[str] = self._baseline_endpoints
+        self._unassigned_bad_endpoints: set[str] = set()
+        self._connected_since_mono: float | None = None
+        self._retry_due_mono: float | None = None
+        self._last_dom_config: dict[str, Any] | None = None
         self._notified_human_cmd_id: str | None = None
 
         self._state_data: dict[str, Any] = {
@@ -1309,6 +1347,7 @@ class HostRelayController:
             "attempt": 0,
             "max_attempts": 30,
             "target_gpu": None,
+            "fallback_gpu": None,
             "high_mem": False,
             "warm_t4_first": False,
             "min_interval_sec": 120,
@@ -1396,6 +1435,15 @@ class HostRelayController:
         if gpu not in SUPPORTED_GPUS:
             return 400, {"ok": False, "error": f"不支持的目标显卡型号「{gpu or '空'}」。"}
 
+        raw_fb = params.get("fallback")
+        fallback_gpu: str | None = None
+        if raw_fb is not None and str(raw_fb).strip().lower() not in ("", "none", "null"):
+            fb_cand = str(raw_fb).strip().upper()
+            if fb_cand not in SUPPORTED_GPUS:
+                return 400, {"ok": False, "error": f"不支持的备选降级卡型「{fb_cand}」。"}
+            if fb_cand != gpu:
+                fallback_gpu = fb_cand
+
         req_high_mem = bool(params.get("high_mem", gpu == "A100"))
         high_mem = bool(req_high_mem and supports_high_mem(gpu))
         high_mem_clamped = bool(req_high_mem and not high_mem)
@@ -1465,7 +1513,12 @@ class HostRelayController:
             f"{'（先连 T4 暖机再热切）' if warm_t4_first else ''}，等待主机响应（最多 30 秒内接单）..."
         )
         with self._lock:
-            self._pre_endpoints = pre_eps
+            self._baseline_endpoints = set(pre_eps)
+            self._pre_endpoints = self._baseline_endpoints
+            self._unassigned_bad_endpoints = set()
+            self._connected_since_mono = None
+            self._retry_due_mono = None
+            self._last_dom_config = dict(eff_dom_cfg)
             self._state_data.update(
                 {
                     "active": True,
@@ -1474,6 +1527,7 @@ class HostRelayController:
                     "attempt": 0,
                     "max_attempts": max_attempts,
                     "target_gpu": gpu,
+                    "fallback_gpu": fallback_gpu,
                     "high_mem": high_mem,
                     "warm_t4_first": warm_t4_first,
                     "min_interval_sec": lo,
@@ -1515,6 +1569,9 @@ class HostRelayController:
         now = _now_iso()
         msg = "已向主机 Chrome 发送停止/取消指令（已开启的云端显卡完全不受影响）。"
         with self._lock:
+            self._connected_since_mono = None
+            self._retry_due_mono = None
+            self._unassigned_bad_endpoints.clear()
             self._state_data["active"] = False
             self._state_data["state"] = "cancelled"
             self._state_data["next_wait_sec"] = None
@@ -1551,112 +1608,356 @@ class HostRelayController:
         except Exception as exc:
             return 502, {"ok": False, "error": f"发送心跳自检失败：{_redact(str(exc))}"}
 
-    def _try_auto_adopt_new_gpu(self, target_gpu: str, *, host_reports_connected: bool) -> dict[str, Any] | None:
+    def _unassign_bad_endpoint_safe(self, endpoint: str) -> tuple[bool, str | None]:
+        """Unassign a newly allocated wrong/CPU endpoint ONLY (100% protects baseline_endpoints)."""
+        ep = str(endpoint or "").strip()
+        if not ep:
+            return False, "empty_endpoint"
+        with self._lock:
+            if ep in self._baseline_endpoints:
+                return False, "protected_baseline_endpoint"
+        if self._unassign_fn is None:
+            return False, "unassign_fn_unavailable"
+        try:
+            self._unassign_fn(ep)
+            return True, None
+        except Exception as exc:
+            return False, _redact(str(exc))
+
+    def _schedule_local_retry(
+        self,
+        *,
+        client: Any,
+        reason_prefix: str,
+        state_name: str,
+        now_m: float,
+    ) -> None:
+        now_iso_str = _now_iso()
+        with self._lock:
+            attempt = max(1, int(self._state_data.get("attempt") or 1))
+            max_attempts = max(1, int(self._state_data.get("max_attempts") or 30))
+            lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
+            hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
+            target_gpu = str(self._state_data.get("target_gpu") or "A100").upper()
+            self._connected_since_mono = None
+
+            if attempt >= max_attempts:
+                msg = f"{reason_prefix}；已达最大尝试次数 {max_attempts}，安全收工。"
+                self._retry_due_mono = None
+                self._state_data.update(
+                    {
+                        "active": False,
+                        "state": "exhausted",
+                        "attempt": attempt,
+                        "next_wait_sec": None,
+                        "next_attempt_at": None,
+                        "last_message": msg,
+                    }
+                )
+                evs = list(self._state_data.get("events") or [])[-14:]
+                evs.append({"at": now_iso_str, "state": "exhausted", "attempt": attempt, "message": msg})
+                self._state_data["events"] = evs
+                exhausted = True
+            else:
+                raw_wait = float(self._random_fn(float(lo), float(hi)))
+                wait_sec = round(max(float(lo), min(float(hi), raw_wait)), 1)
+                self._retry_due_mono = now_m + wait_sec
+                next_at = (
+                    datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=wait_sec)
+                ).isoformat()
+                msg = f"{reason_prefix}，随机等待 {wait_sec:.0f} 秒后继续第 {attempt + 1}/{max_attempts} 轮申请..."
+                self._state_data.update(
+                    {
+                        "active": True,
+                        "state": state_name,
+                        "attempt": attempt,
+                        "next_wait_sec": wait_sec,
+                        "next_attempt_at": next_at,
+                        "last_message": msg,
+                    }
+                )
+                evs = list(self._state_data.get("events") or [])[-14:]
+                evs.append({"at": now_iso_str, "state": state_name, "attempt": attempt, "message": msg})
+                self._state_data["events"] = evs
+                exhausted = False
+
+        if exhausted and client is not None:
+            try:
+                client.write_command("idle", gpu=target_gpu)
+            except Exception:
+                pass
+
+    def _dispatch_next_retry_command(self, client: Any) -> None:
+        with self._lock:
+            target_gpu = str(self._state_data.get("target_gpu") or "A100").upper()
+            high_mem = bool(self._state_data.get("high_mem", False))
+            warm_t4_first = bool(self._state_data.get("warm_t4_first", False))
+            lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
+            hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
+            max_attempts = max(1, int(self._state_data.get("max_attempts") or 30))
+            attempt = max(1, int(self._state_data.get("attempt") or 1))
+            dom_cfg = dict(self._last_dom_config) if isinstance(self._last_dom_config, dict) else None
+
+        try:
+            cmd = client.write_command(
+                "acquire",
+                gpu=target_gpu,
+                high_mem=high_mem,
+                warm_t4_first=warm_t4_first,
+                min_interval_sec=lo,
+                max_interval_sec=hi,
+                max_attempts=max_attempts,
+                dom_config=dom_cfg,
+                attempt_offset=attempt,
+            )
+        except Exception as exc:
+            with self._lock:
+                self._state_data["last_error"] = _redact(f"自动重派开卡指令失败：{exc}")
+                # Retry dispatch on next poll tick instead of dropping the loop
+                self._retry_due_mono = self._clock() + 10.0
+            return
+
+        now_iso_str = _now_iso()
+        msg = f"随机等待结束，已向主机 Chrome 重新下发第 {attempt + 1}/{max_attempts} 轮申请 {target_gpu} 指令..."
+        with self._lock:
+            self._retry_due_mono = None
+            self._connected_since_mono = None
+            self._state_data.update(
+                {
+                    "active": True,
+                    "active_cmd_id": cmd["cmd_id"],
+                    "state": "dispatched",
+                    "next_wait_sec": None,
+                    "next_attempt_at": None,
+                    "last_message": msg,
+                    "last_error": None,
+                }
+            )
+            evs = list(self._state_data.get("events") or [])[-14:]
+            evs.append({"at": now_iso_str, "state": "dispatched", "attempt": attempt, "message": msg})
+            self._state_data["events"] = evs
+
+    def _try_auto_adopt_new_gpu(
+        self,
+        target_gpu: str,
+        *,
+        host_reports_connected: bool,
+        client: Any | None = None,
+        hs_state: str = "",
+        now_m: float | None = None,
+    ) -> dict[str, Any] | None:
         from colab_pilot import _extract_assignment_meta
 
+        now_val = self._clock() if now_m is None else float(now_m)
         assignments = self._list_assignments_safe()
-        if not assignments:
-            return None
         with self._lock:
-            pre_eps = set(self._pre_endpoints)
+            baseline_eps = set(self._baseline_endpoints)
+            already_unassigned = set(self._unassigned_bad_endpoints)
+            fallback_gpu = self._state_data.get("fallback_gpu")
+            warm_t4_first = bool(self._state_data.get("warm_t4_first", False))
+
+        allowed_accs: set[str] = {target_gpu.upper()}
+        if fallback_gpu:
+            allowed_accs.add(str(fallback_gpu).upper())
+        allowed_accs.discard("NONE")
+        allowed_accs.discard("CPU")
 
         new_candidates: list[dict[str, Any]] = []
         for item in assignments:
             meta = _extract_assignment_meta(item)
             ep = meta["endpoint"]
-            if ep and ep not in pre_eps:
+            if ep and ep not in baseline_eps and ep not in already_unassigned:
                 new_candidates.append(meta)
 
-        if not new_candidates:
-            return None
-
+        # Case 1: Match target GPU (or explicitly allowed fallback GPU) -> Adopt + nvidia-smi + ack host!
         chosen = None
         for meta in new_candidates:
             if meta["accelerator"] == target_gpu.upper():
                 chosen = meta
                 break
-        if chosen is None and host_reports_connected:
-            # Prefer any GPU candidate if host explicitly reported connected
+        if chosen is None and fallback_gpu:
             for meta in new_candidates:
-                if meta["accelerator"] != "NONE":
+                if meta["accelerator"] == str(fallback_gpu).upper():
                     chosen = meta
                     break
-        if chosen is None:
-            return None
 
-        ep = chosen["endpoint"]
-        if self._adopt_fn is None:
-            return None
+        if chosen is not None:
+            ep = chosen["endpoint"]
+            if self._adopt_fn is None:
+                return None
 
-        adopted = self._adopt_fn(endpoint=ep, gpu=chosen["accelerator"])
-        sess_name = adopted.get("session")
-        smi_info: dict[str, Any] | None = None
-        if sess_name and self._probe_fn is not None:
-            try:
-                code, probe_res = self._probe_fn(sess_name)
-                if code == 200 and isinstance(probe_res.get("probe"), dict):
-                    p = probe_res["probe"]
-                    smi_info = {
-                        "gpu_name": p.get("gpu_name"),
-                        "memory_mib": p.get("memory_total_mib"),
-                        "memory_used_mib": p.get("memory_used_mib"),
-                        "utilization_gpu": p.get("utilization_gpu"),
-                        "raw": p.get("raw"),
+            adopted = self._adopt_fn(endpoint=ep, gpu=chosen["accelerator"])
+            sess_name = adopted.get("session")
+            smi_info: dict[str, Any] | None = None
+            if sess_name and self._probe_fn is not None:
+                try:
+                    code, probe_res = self._probe_fn(sess_name)
+                    if code == 200 and isinstance(probe_res.get("probe"), dict):
+                        p = probe_res["probe"]
+                        smi_info = {
+                            "gpu_name": p.get("gpu_name"),
+                            "memory_mib": p.get("memory_total_mib"),
+                            "memory_used_mib": p.get("memory_used_mib"),
+                            "utilization_gpu": p.get("utilization_gpu"),
+                            "raw": p.get("raw"),
+                        }
+                except Exception:
+                    smi_info = None
+
+            # Notify host Chrome cleanly to return to idle and clear any retry timers
+            if client is not None:
+                try:
+                    client.write_command("idle", gpu=target_gpu)
+                except Exception:
+                    pass
+
+            acq_id = f"host-acq-{int(time.time())}-{ep[-6:]}"
+            acq_at = _now_iso()
+            acc = adopted.get("accelerator") or target_gpu
+            msg = f"🎉 已成功抢到并收编 {acc} 真卡！本机受控会话「{sess_name}」已就绪。"
+
+            with self._lock:
+                desktop_notify = bool(self._state_data.get("desktop_notify", True))
+                self._connected_since_mono = None
+                self._retry_due_mono = None
+                self._state_data.update(
+                    {
+                        "active": False,
+                        "state": "gpu_acquired",
+                        "assigned_gpu": acc,
+                        "adopted_session": sess_name,
+                        "adopted_endpoint": ep,
+                        "nvidia_smi": smi_info,
+                        "acquired_event_id": acq_id,
+                        "acquired_at": acq_at,
+                        "next_wait_sec": None,
+                        "next_attempt_at": None,
+                        "last_message": msg,
                     }
-            except Exception:
-                smi_info = None
-
-        acq_id = f"host-acq-{int(time.time())}-{ep[-6:]}"
-        acq_at = _now_iso()
-        acc = adopted.get("accelerator") or target_gpu
-        msg = f"🎉 主机真 Chrome 成功开出 {acc} 并已自动收编接管为本机受控会话「{sess_name}」！"
-
-        with self._lock:
-            desktop_notify = bool(self._state_data.get("desktop_notify", True))
-            self._state_data.update(
-                {
-                    "active": False,
-                    "state": "gpu_acquired",
-                    "assigned_gpu": acc,
-                    "adopted_session": sess_name,
-                    "adopted_endpoint": ep,
-                    "nvidia_smi": smi_info,
-                    "acquired_event_id": acq_id,
-                    "acquired_at": acq_at,
-                    "next_wait_sec": None,
-                    "next_attempt_at": None,
-                    "last_message": msg,
-                }
-            )
-            evs = list(self._state_data.get("events") or [])[-14:]
-            evs.append({"at": acq_at, "state": "gpu_acquired", "attempt": int(self._state_data.get("attempt") or 1), "message": msg})
-            self._state_data["events"] = evs
-
-        if self._force_refresh_fn is not None:
-            try:
-                self._force_refresh_fn()
-            except Exception:
-                pass
-        if desktop_notify and self._notify_fn is not None:
-            gpu_label = (smi_info or {}).get("gpu_name") or acc
-            try:
-                self._notify_fn(
-                    f"✅ 主机 Chrome 抢卡成功并已自动收编（{acc}）",
-                    f"主机真 Chrome 已成功开出 {acc}（{gpu_label}），并已自动收编为本机受控会话：{sess_name}！\n"
-                    "现在可以直接在 http://127.0.0.1:8765/ 测显存、投递脱机训练或安全退卡。",
                 )
-            except Exception:
-                pass
-        return adopted
+                evs = list(self._state_data.get("events") or [])[-14:]
+                evs.append({"at": acq_at, "state": "gpu_acquired", "attempt": int(self._state_data.get("attempt") or 1), "message": msg})
+                self._state_data["events"] = evs
+
+            if self._force_refresh_fn is not None:
+                try:
+                    self._force_refresh_fn()
+                except Exception:
+                    pass
+            if desktop_notify and self._notify_fn is not None:
+                gpu_label = (smi_info or {}).get("gpu_name") or acc
+                try:
+                    self._notify_fn(
+                        f"🎉 已成功抢到并收编 {acc} 真卡！",
+                        f"主机真 Chrome 已成功开出 {acc}（{gpu_label}），并已自动收编为本机受控会话：{sess_name}！\n"
+                        "现在可以直接在 http://127.0.0.1:8765/ 测显存、投递脱机训练或安全退卡。",
+                    )
+                except Exception:
+                    pass
+            return adopted
+
+        # Case 2: Wrong card / CPU / unallowed downgrade appeared -> auto-unassign immediately & schedule random retry!
+        wrong_candidates: list[dict[str, Any]] = []
+        for meta in new_candidates:
+            acc = meta["accelerator"]
+            if acc in allowed_accs:
+                continue
+            # Do NOT kill a temporary T4 while warm_t4_first is still actively warming up
+            if warm_t4_first and acc == "T4" and hs_state == "warming_t4" and not host_reports_connected:
+                continue
+            wrong_candidates.append(meta)
+
+        if wrong_candidates:
+            killed_labels: list[str] = []
+            unassign_errors: list[str] = []
+            for bad in wrong_candidates:
+                bad_ep = bad["endpoint"]
+                bad_acc = bad["accelerator"]
+                bad_label = "CPU" if bad_acc in ("NONE", "", "CPU") else bad_acc
+                ok_un, err_un = self._unassign_bad_endpoint_safe(bad_ep)
+                if ok_un:
+                    with self._lock:
+                        self._unassigned_bad_endpoints.add(bad_ep)
+                    killed_labels.append(bad_label)
+                else:
+                    unassign_errors.append(f"{bad_label}({bad_ep}): {err_un}")
+
+            if self._force_refresh_fn is not None:
+                try:
+                    self._force_refresh_fn()
+                except Exception:
+                    pass
+
+            first_bad = wrong_candidates[0]["accelerator"]
+            shown_label = "CPU" if first_bad in ("NONE", "", "CPU") else first_bad
+            if killed_labels:
+                reason_prefix = (
+                    f"[防降级止损] 核验发现云端实际分配为 {shown_label}（非目标 {target_gpu}），"
+                    f"已自动秒退该 {shown_label} 防止扣费"
+                )
+            else:
+                err_tail = "; ".join(unassign_errors) or "退卡接口不可用"
+                reason_prefix = (
+                    f"[防降级止损] 核验发现云端实际分配为 {shown_label}（非目标 {target_gpu}），"
+                    f"自动退卡遇到异常（{err_tail}），将继续下一轮"
+                )
+            self._schedule_local_retry(
+                client=client,
+                reason_prefix=reason_prefix,
+                state_name="downgrade_rejected",
+                now_m=now_val,
+            )
+            return None
+
+        # Case 3: Host reported `connected` for >30s with ZERO new assignments -> phantom connect, auto-retry!
+        if host_reports_connected:
+            with self._lock:
+                if self._connected_since_mono is None:
+                    self._connected_since_mono = now_val
+                elapsed = now_val - self._connected_since_mono
+            if elapsed >= self._fake_connect_timeout_sec:
+                self._schedule_local_retry(
+                    client=client,
+                    reason_prefix=(
+                        f"[假连接兜底] 主机上报已连接超过 {int(self._fake_connect_timeout_sec)} 秒"
+                        f"但 Google 后端始终无新实例，已判定为假连接"
+                    ),
+                    state_name="waiting_random",
+                    now_m=now_val,
+                )
+        return None
 
     def poll_once(self, *, force: bool = False) -> dict[str, Any]:
         client = self._get_client(auto_init=False)
         if client is None:
             return self.snapshot()
-        now_m = time.monotonic()
+        now_m = self._clock()
         if not force and (now_m - self._last_poll_mono) < 2.5:
             return self.snapshot()
         self._last_poll_mono = now_m
+
+        # Check if a local anti-downgrade / fake-connect random wait has elapsed and is ready to re-dispatch
+        with self._lock:
+            pending_active = bool(self._state_data.get("active"))
+            retry_due = self._retry_due_mono
+        if pending_active and retry_due is not None:
+            if now_m >= retry_due:
+                self._dispatch_next_retry_command(client)
+                return self.snapshot()
+            # Still inside 120~180s local random wait: refresh host heartbeat metadata only without overwriting countdown
+            try:
+                hs_meta, _ = client.read_host_status(use_etag=not force)
+                with self._lock:
+                    self._state_data["host_online"] = bool(hs_meta.get("host_online"))
+                    if hs_meta.get("extension_version"):
+                        self._state_data["extension_version"] = hs_meta.get("extension_version")
+                    self._state_data["heartbeat_at"] = hs_meta.get("heartbeat_at")
+                    self._state_data["chrome_ua_short"] = hs_meta.get("chrome_ua_short")
+                    self._state_data["last_error"] = None
+            except Exception as exc:
+                with self._lock:
+                    self._state_data["last_error"] = _redact(str(exc))
+            return self.snapshot()
 
         try:
             hs, _ = client.read_host_status(use_etag=not force)
@@ -1682,7 +1983,7 @@ class HostRelayController:
 
             if active and hs_cmd_id == active_cmd_id:
                 self._state_data["state"] = hs_state
-                self._state_data["attempt"] = int(hs.get("attempt") or 0)
+                self._state_data["attempt"] = int(hs.get("attempt") or self._state_data.get("attempt") or 0)
                 if hs.get("max_attempts"):
                     self._state_data["max_attempts"] = int(hs["max_attempts"])
                 self._state_data["next_wait_sec"] = hs.get("next_wait_sec")
@@ -1692,8 +1993,15 @@ class HostRelayController:
                 if isinstance(hs.get("events"), list) and hs["events"]:
                     self._state_data["events"] = hs["events"][-15:]
 
+                if hs_state == "connected":
+                    if self._connected_since_mono is None:
+                        self._connected_since_mono = now_m
+                else:
+                    self._connected_since_mono = None
+
                 if hs_state in ("needs_human_attention", "cancelled", "exhausted", "error"):
                     self._state_data["active"] = False
+                    self._connected_since_mono = None
             elif not active:
                 if hs_state in ("idle", "needs_human_attention") and self._state_data.get("state") != "gpu_acquired":
                     self._state_data["state"] = hs_state
@@ -1713,14 +2021,22 @@ class HostRelayController:
                     except Exception:
                         pass
 
-        # Auto-adopt newly allocated GPU as soon as host reports connected OR new matching assignment appears
-        if active:
+        # Authoritative cloud assignment verification: adopt target GPU, auto-unassign CPU/wrong GPU, or handle phantom connect!
+        with self._lock:
+            still_active = bool(self._state_data.get("active"))
+        if still_active:
             host_connected = (hs_cmd_id == active_cmd_id and hs_state == "connected")
             try:
-                self._try_auto_adopt_new_gpu(target_gpu, host_reports_connected=host_connected)
+                self._try_auto_adopt_new_gpu(
+                    target_gpu,
+                    host_reports_connected=host_connected,
+                    client=client,
+                    hs_state=hs_state,
+                    now_m=now_m,
+                )
             except Exception as exc:
                 with self._lock:
-                    self._state_data["last_error"] = _redact(f"自动收编新卡异常：{exc}")
+                    self._state_data["last_error"] = _redact(f"自动收编/核验新卡异常：{exc}")
 
         return self.snapshot()
 
@@ -1790,6 +2106,7 @@ class PilotDashboard(Dashboard):
             root_dir=self.root_dir,
             list_assignments_fn=self._list_live_assignments_for_adoption,
             adopt_fn=self._adopt_internal,
+            unassign_fn=self._unassign_endpoint_internal,
             probe_fn=self.probe_session,
             notify_fn=self._desktop_notify_safe,
             force_refresh_fn=self._force_poller_refresh_safe,
@@ -1818,6 +2135,38 @@ class PilotDashboard(Dashboard):
         from colab_pilot import _fetch_live_listed_assignments
 
         return _fetch_live_listed_assignments(root_dir=self.root_dir)
+
+    def _unassign_endpoint_internal(self, endpoint: str) -> dict[str, Any]:
+        ep = str(endpoint or "").strip()
+        if not ep:
+            raise ValueError("endpoint 不能为空")
+        if self.bridge is not None:
+            return self.bridge.unassign_endpoint(ep)
+        from colab_pilot import build_isolated_env, ensure_runtime_dirs
+        from colab_pilot_keyring import ensure_fresh_credentials
+
+        paths = ensure_runtime_dirs(self.root_dir)
+        iso_env = build_isolated_env(self.root_dir)
+        saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR")}
+        try:
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "COLAB_PILOT_AUTH_DIR"):
+                if k in iso_env:
+                    os.environ[k] = iso_env[k]
+            creds, _, err = ensure_fresh_credentials(paths["auth"], min_ttl_seconds=120)
+            if creds is None:
+                raise RuntimeError(_redact(err or "无法刷新 Google Colab OAuth2 凭证以执行退卡。"))
+            from colab_cli.client import Client, Prod
+            from google.auth.transport import requests as google_requests
+
+            api_client = Client(Prod(), google_requests.AuthorizedSession(creds))
+            api_client.unassign(ep)
+            return {"ok": True, "endpoint": ep}
+        finally:
+            for k, prev in saved.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
 
     def _adopt_internal(
         self,
