@@ -2299,7 +2299,25 @@ def test_v4_monitor_host_acquire_auto_adopt_and_adopt_api(tmp_path: Path) -> Non
     assert c2 == 200 and r2["ok"] is True
     assert r2["adopted"]["session"] == "my-l4"
 
-    # 4. Verify POST /api/host/cancel
+    # 4. Verify remote dom_config hot-tuning endpoints (GET/POST /api/host/dom-config) and acquire forwarding
+    c_dom1, r_dom1 = app.handle("/api/host/dom-config", {})
+    assert c_dom1 == 200 and r_dom1["ok"] is True
+    assert r_dom1["dom_config"]["ready_timeout_ms"] == 30000
+
+    c_dom2, r_dom2 = app.handle_post(
+        "/api/host/dom-config",
+        {"ready_timeout_ms": 45000, "extra_safety_selectors": ["#custom-gate"]},
+    )
+    assert c_dom2 == 200 and r_dom2["ok"] is True
+    assert r_dom2["dom_config"]["ready_timeout_ms"] == 45000
+    assert r_dom2["dom_config"]["extra_safety_selectors"] == ["#custom-gate"]
+
+    c_acq2, r_acq2 = app.handle_post("/api/host/acquire", {"gpu": "L4", "high_mem": True})
+    assert c_acq2 == 200 and r_acq2["ok"] is True
+    assert sent_commands[-1]["dom_config"]["ready_timeout_ms"] == 45000
+    assert sent_commands[-1]["dom_config"]["extra_safety_selectors"] == ["#custom-gate"]
+
+    # 5. Verify POST /api/host/cancel
     c3, r3 = app.handle_post("/api/host/cancel", {})
     assert c3 == 200 and r3["ok"] is True
     assert sent_commands[-1]["action"] == "cancel"
@@ -2329,8 +2347,14 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     )
     assert res["ok"] is True
     assert (out_dir / "一键安装主机代开卡助手.cmd").is_file()
+    assert (out_dir / "一键热更新已装插件.cmd").is_file()
     assert (out_dir / "使用说明_只需做一次.txt").is_file()
     assert (out_dir / "chrome_extension" / "manifest.json").is_file()
+    manifest_data = json.loads((out_dir / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_data["version"] == "4.1.0"
+    hot_txt = (out_dir / "一键热更新已装插件.cmd").read_text(encoding="utf-8")
+    assert "D:\\ColabPilotHost\\chrome_extension" in hot_txt
+    assert "4.1.0" in hot_txt
     assert (out_dir / "chrome_extension" / "background.js").is_file()
     assert (out_dir / "chrome_extension" / "colab_content.js").is_file()
 

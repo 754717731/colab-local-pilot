@@ -46,6 +46,95 @@ DEFAULT_COMMAND_PATH = "command.json"
 DEFAULT_STATUS_PATH = "host_status.json"
 HOST_HEARTBEAT_TTL_SEC = 420.0  # 7 min grace over 3-min heartbeat interval
 
+DEFAULT_HOST_DOM_CONFIG: dict[str, Any] = {
+    "ready_timeout_ms": 30000,
+    "dialog_open_timeout_ms": 5000,
+    "menu_open_timeout_ms": 3000,
+    "connect_timeout_ms": 75000,
+    "human_delay_min_ms": 1800,
+    "human_delay_max_ms": 3500,
+    "runtime_menu_selectors": ["#runtime-menu-button"],
+    "change_runtime_item_selectors": [
+        '#runtime-menu [command="change-runtime-type"]',
+        '[role="menuitem"][command="change-runtime-type"]',
+    ],
+    "connect_dropdown_selectors": [
+        "#connect-dropdown",
+        '[aria-label*="Additional connection options"]',
+    ],
+    "connect_button_selectors": ["colab-connect-button", "#connect"],
+    "save_button_selectors": ['md-filled-button[value="ok"]'],
+    "ignore_safety_selectors": [],
+    "extra_safety_selectors": [],
+}
+
+_DOM_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "ready_timeout_ms": (500, 90000),
+    "dialog_open_timeout_ms": (300, 20000),
+    "menu_open_timeout_ms": (200, 10000),
+    "connect_timeout_ms": (5000, 180000),
+    "human_delay_min_ms": (0, 10000),
+    "human_delay_max_ms": (0, 15000),
+}
+
+_DOM_SELECTOR_KEYS: tuple[str, ...] = (
+    "runtime_menu_selectors",
+    "change_runtime_item_selectors",
+    "connect_dropdown_selectors",
+    "connect_button_selectors",
+    "save_button_selectors",
+    "ignore_safety_selectors",
+    "extra_safety_selectors",
+)
+
+
+def sanitize_dom_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate pure-JSON remote selector & timing config (100% MV3 CSP safe, zero eval)."""
+    out: dict[str, Any] = {
+        k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_HOST_DOM_CONFIG.items()
+    }
+    if not isinstance(raw, dict):
+        return out
+    for key, (lo, hi) in _DOM_INT_BOUNDS.items():
+        if key in raw and raw[key] is not None:
+            try:
+                val = int(raw[key])
+                out[key] = max(lo, min(hi, val))
+            except (TypeError, ValueError):
+                pass
+    for key in _DOM_SELECTOR_KEYS:
+        if key in raw and isinstance(raw[key], list):
+            cleaned: list[str] = []
+            for item in raw[key]:
+                if isinstance(item, str):
+                    s = item.strip()
+                    if s and len(s) <= 240:
+                        cleaned.append(s)
+            if cleaned or key in ("ignore_safety_selectors", "extra_safety_selectors"):
+                out[key] = cleaned
+    return out
+
+
+def resolve_dom_config_path(root_dir: Path | None = None) -> Path:
+    from colab_pilot import ensure_runtime_dirs
+
+    paths = ensure_runtime_dirs(root_dir)
+    p = paths["auth"] / "host_dom_config.json"
+    if is_c_drive_path(p):
+        raise RuntimeError(f"Zero-C-drive policy violation: dom_config cannot be on C: ({p})")
+    return p
+
+
+def load_dom_config(root_dir: Path | None = None) -> dict[str, Any]:
+    raw = read_json_safe(resolve_dom_config_path(root_dir), default=None)
+    return sanitize_dom_config(raw if isinstance(raw, dict) else None)
+
+
+def save_dom_config(raw: dict[str, Any], root_dir: Path | None = None) -> dict[str, Any]:
+    clean = sanitize_dom_config(raw)
+    write_json_atomic_raw(resolve_dom_config_path(root_dir), clean)
+    return clean
+
 DEFAULT_ENV_CANDIDATES: tuple[Path, ...] = (
     Path(r"D:\Orca-main\wsp_arch_arena\neumann_github_sync.env"),
     Path(r"D:\Orca-main\wsp_brain_map\wsp_github_sync.env"),
@@ -625,6 +714,7 @@ class GitHubRelayClient:
         max_interval_sec: int = 180,
         max_attempts: int = 30,
         cmd_id: str | None = None,
+        dom_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         from colab_pilot import SUPPORTED_GPUS, resolve_watch_interval_window, supports_high_mem
 
@@ -654,6 +744,8 @@ class GitHubRelayClient:
             "max_attempts": safe_attempts,
             "issued_at": _now_iso(),
         }
+        if isinstance(dom_config, dict):
+            cmd["dom_config"] = sanitize_dom_config(dom_config)
         cmd["sig"] = sign_relay_command(cmd, self.relay_secret)
         self.write_json_file(
             DEFAULT_COMMAND_PATH,
@@ -686,16 +778,17 @@ def _render_host_installer_cmd() -> str:
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title Colab Pilot V4 - 主机真 Chrome 代开卡助手一键安装（只需做一次）
+title Colab Pilot V4.1 - 主机真 Chrome 代开卡助手一键安装（只需做一次）
 
 echo ============================================================================
-echo   Colab Pilot V4 — 主机真 Chrome 代开卡助手 · 一键傻瓜安装工具
+echo   Colab Pilot V4.1.0 — 主机真 Chrome 代开卡助手 · 一键傻瓜安装工具
 echo ============================================================================
 echo.
 echo   [特点]
 echo     - 全程使用你这台电脑的原装已登录 Chrome，0 换 IP、0 重新登录、0 爬虫指纹
 echo     - 闲时对 Google 零请求；收到你笔记本 :8765 指令才按真人节奏温和开卡
-echo     - 遇到验证码 / 未登录 / 条款提示立刻停机护号，绝不乱点
+echo     - V4.1.0 根治 Colab 隐形 reCAPTCHA 徽章误报，并采用 Closure 真人鼠标点击序列
+echo     - 支持远程热调优选择器（dom_config），今后无需反复折腾主机重装插件
 echo.
 
 set "SRC_EXT=%~dp0chrome_extension"
@@ -711,7 +804,7 @@ if exist "D:\" (
     set "TARGET_DIR=D:\ColabPilotHost\chrome_extension"
 )
 
-echo [步骤 1/4] 正在将扩展固定保存到安全目录（避免以后误删桌面安装包导致扩展失效）...
+echo [步骤 1/4] 正在将 V4.1.0 扩展固定保存到安全目录（避免以后误删桌面安装包导致扩展失效）...
 echo   目标目录: %TARGET_DIR%
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 xcopy /E /I /Y /Q "%SRC_EXT%\*" "%TARGET_DIR%\" >nul
@@ -720,7 +813,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo   [完成] 扩展与私人加密信箱配置已自动就位（无需填任何 Token 或端口）。
+echo   [完成] V4.1.0 扩展与私人加密信箱配置已自动就位（无需填任何 Token 或端口）。
 echo.
 
 echo [步骤 2/4] 正在设置插电不自动休眠断网（不影响正常息屏省电）...
@@ -769,8 +862,91 @@ echo.
 echo   请在刚刚打开的 Chrome 窗口中依次操作：
 echo     1. 打开页面右上角的【开发者模式】开关
 echo     2. 点击左上角【加载已解压的扩展程序】，在弹窗顶部地址栏直接按 Ctrl+V 回车，然后点【选择文件夹】
-echo     3. 点一下 Chrome 右上角的「Colab Pilot 主机代开卡助手」图标，确认看到绿灯「已连接私人加密信箱」
+echo        （若以前已装过旧版，直接点插件卡片右下角的刷新小圆圈即可升到 4.1.0！）
+echo     3. 点一下 Chrome 右上角的「Colab Pilot 主机代开卡助手」图标，确认版本为 v4.1.0 且看到绿灯「已连接私人加密信箱」
 echo        （如已看到绿灯，直接关闭远程桌面即可，以后全程在自己电脑 :8765 一键遥控！）
+echo.
+echo ============================================================================
+pause
+endlocal
+"""
+
+
+def _render_host_hot_update_cmd() -> str:
+    """Generate a 5-second one-click in-place hot-update CMD for already-installed host extensions."""
+    return r"""@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+
+title Colab Pilot V4.1.0 - 一键热更新已装插件（5 秒搞定，免重选文件夹）
+
+echo ============================================================================
+echo   Colab Pilot V4.1.0 — 一键覆盖热更新已装主机 Chrome 插件
+echo ============================================================================
+echo.
+
+set "SRC_EXT=%~dp0chrome_extension"
+if not exist "%SRC_EXT%\manifest.json" (
+    echo [错误] 未找到 chrome_extension\manifest.json，请确保完整复制了整个安装包文件夹！
+    pause
+    exit /b 1
+)
+
+set "UPDATED_ANY=0"
+
+if exist "D:\" (
+    set "DST_D=D:\ColabPilotHost\chrome_extension"
+    if not exist "D:\ColabPilotHost\chrome_extension" mkdir "D:\ColabPilotHost\chrome_extension"
+    echo [同步 1] 正在覆盖更新到: D:\ColabPilotHost\chrome_extension
+    xcopy /E /I /Y /Q "%SRC_EXT%\*" "D:\ColabPilotHost\chrome_extension\" >nul
+    if not errorlevel 1 (
+        echo   [完成] D:\ColabPilotHost\chrome_extension 已更新至 V4.1.0！
+        set "UPDATED_ANY=1"
+    )
+)
+
+set "DST_L=%LOCALAPPDATA%\ColabPilotHost\chrome_extension"
+if exist "%DST_L%" (
+    echo [同步 2] 检测到备选目录，同时覆盖更新到: %DST_L%
+    xcopy /E /I /Y /Q "%SRC_EXT%\*" "%DST_L%\" >nul
+    if not errorlevel 1 (
+        echo   [完成] %DST_L% 已更新至 V4.1.0！
+        set "UPDATED_ANY=1"
+    )
+) else if "%UPDATED_ANY%"=="0" (
+    mkdir "%DST_L%"
+    echo [同步 1] 正在覆盖更新到: %DST_L%
+    xcopy /E /I /Y /Q "%SRC_EXT%\*" "%DST_L%\" >nul
+    if not errorlevel 1 (
+        echo   [完成] %DST_L% 已更新至 V4.1.0！
+        set "UPDATED_ANY=1"
+    )
+)
+
+if "%UPDATED_ANY%"=="0" (
+    echo [错误] 未能写入任何目标目录，请右键「以管理员身份运行」或检查目录权限。
+    pause
+    exit /b 1
+)
+
+set "CHROME_EXE="
+if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+if not defined CHROME_EXE if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
+if not defined CHROME_EXE if exist "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+if defined CHROME_EXE (
+    start "" "%CHROME_EXE%" "chrome://extensions/"
+)
+
+echo.
+echo ============================================================================
+echo   【最后只需 1 步（5 秒搞定，无需重新选文件夹！）】
+echo ============================================================================
+echo.
+echo   在 Chrome 扩展页 (chrome://extensions/) 找到：
+echo     「Colab Pilot 主机代开卡助手」
+echo.
+echo   点一下卡片右下角那个小圆圈【刷新】图标，
+echo   确认版本号变成  4.1.0  即可立刻关闭远程桌面！
 echo.
 echo ============================================================================
 pause
@@ -781,22 +957,23 @@ endlocal
 def _render_host_readme_txt(repo: str, branch: str) -> str:
     return (
         "====================================================================\n"
-        "  Colab Pilot V4 — 主机真 Chrome 代开卡助手使用说明（只需做一次）\n"
+        "  Colab Pilot V4.1.0 — 主机真 Chrome 代开卡助手使用说明\n"
         "====================================================================\n\n"
         "【这套工具做什么？】\n"
         "  你在自己的工作电脑（http://127.0.0.1:8765/）点「申请 A100/H100/L4」后，\n"
         "  会通过你私人的加密 GitHub 孤儿信箱通知主机原装已登录的 Chrome，\n"
         "  以真人节奏帮你点开 Colab 显卡；抢到后你的工作电脑会自动收编接管！\n\n"
-        "【绝对安全与零风控保证】\n"
-        "  1. 闲时对 Google 零请求：你不点抢卡时，扩展绝不访问 Colab。\n"
-        "  2. 零自动化爬虫指纹：纯标准 Chrome 扩展，不启动 Selenium/Playwright/调试端口。\n"
-        "  3. 遇到缺卡自动按 2~3 分钟全随机等待重试，绝不误点「无 GPU 连接」。\n"
-        "  4. 遇到未登录、人机验证或条款弹窗立刻停机护号，并通知你的电脑。\n\n"
-        "【安装步骤（只需 10 秒）】\n"
-        "  1. 把整个「主机代开卡一键安装包」文件夹复制到主机电脑任意位置。\n"
-        "  2. 双击运行「一键安装主机代开卡助手.cmd」。\n"
-        "  3. 按窗口里的 3 行中文提示，在弹出的 Chrome 扩展页按 Ctrl+V 加载扩展。\n"
-        "  4. 点一下右上角扩展图标，看到绿灯「已连接私人加密信箱」，即可关闭远控！\n\n"
+        "【V4.1.0 核心升级】\n"
+        "  1. 彻底消除 Colab 隐形 reCAPTCHA 徽章误报停机（仅对真正可见的图形验证弹窗或登录跳转停机护号）。\n"
+        "  2. 采用真实 Closure 指针+鼠标事件序列打开 Runtime -> Change runtime type，并支持 30 秒工具栏就绪等待。\n"
+        "  3. 支持远程热调优选择器（dom_config，纯 JSON 零 eval），今后 Google 微调页面也无需重装主机插件。\n\n"
+        "【已装过旧版 → 5 秒热更新（推荐）】\n"
+        "  1. 把本文件夹覆盖复制到主机后，双击「一键热更新已装插件.cmd」。\n"
+        "  2. 在 chrome://extensions 页面点一下插件卡片右下角的刷新小圆圈图标，看到版本变成 4.1.0 即完成！\n\n"
+        "【首次全新安装（只需 10 秒）】\n"
+        "  1. 双击运行「一键安装主机代开卡助手.cmd」。\n"
+        "  2. 按窗口里的 3 行中文提示，在弹出的 Chrome 扩展页按 Ctrl+V 加载扩展。\n"
+        "  3. 点一下右上角扩展图标，看到 v4.1.0 与绿灯「已连接私人加密信箱」，即可关闭远控！\n\n"
         f"【私人加密中继】仓库：{repo}（独立孤儿分支：{branch}，绝不触碰 main/master）\n"
         "【安全提示】请勿将本安装包文件夹分享给他人或上传到公开网盘/仓库。\n"
     )
@@ -862,8 +1039,10 @@ def build_host_bundle(
     write_json_atomic_raw(ext_out / "relay_config.json", bundle_relay_cfg)
 
     cmd_path = out_dir / "一键安装主机代开卡助手.cmd"
+    hot_update_path = out_dir / "一键热更新已装插件.cmd"
     readme_path = out_dir / "使用说明_只需做一次.txt"
     write_text_atomic(cmd_path, _render_host_installer_cmd().replace("\n", "\r\n"))
+    write_text_atomic(hot_update_path, _render_host_hot_update_cmd().replace("\n", "\r\n"))
     write_text_atomic(readme_path, _render_host_readme_txt(cfg["repo"], cfg["branch"]).replace("\n", "\r\n"))
 
     return {
@@ -871,6 +1050,7 @@ def build_host_bundle(
         "output_dir": str(out_dir),
         "extension_dir": str(ext_out),
         "installer_cmd": str(cmd_path),
+        "hot_update_cmd": str(hot_update_path),
         "readme_txt": str(readme_path),
         "repo": cfg["repo"],
         "branch": cfg["branch"],

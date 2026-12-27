@@ -22,7 +22,11 @@ const MIN_RETRY_FLOOR_SEC = 120;
 const MIN_RETRY_SPAN_SEC = 10;
 const HIGH_MEM_GPUS = new Set(["A100", "T4"]);
 const SUPPORTED_GPUS = new Set(["A100", "H100", "L4", "T4", "G4"]);
-const COLAB_CREATE_URL = "https://colab.research.google.com/?hl=en#create=true";
+const COLAB_CREATE_URL = "https://colab.research.google.com/notebook?hl=en#create=true";
+const EXTENSION_VERSION =
+  (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
+    ? chrome.runtime.getManifest()?.version
+    : null) || "4.1.0";
 const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
 
 let _cfgCache = null;
@@ -214,6 +218,7 @@ async function fetchFileSha(cfg, path) {
 function buildStatusPayload(st, cfg) {
   return {
     host_online: true,
+    extension_version: EXTENSION_VERSION,
     heartbeat_at: nowIso(),
     chrome_ua_short: shortChromeUa(),
     active_cmd_id: st.activeCmd?.cmd_id || st.lastHandledCmdId || null,
@@ -289,12 +294,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForTabComplete(tabId, timeoutMs = 25000) {
+async function waitForTabComplete(tabId, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const tab = await chrome.tabs.get(tabId);
-      if (tab?.url && tab.url.includes("accounts.google.com")) {
+      if (tab?.url && (tab.url.includes("accounts.google.com") || tab.url.includes("google.com/sorry"))) {
         return { tab, needsHuman: true };
       }
       if (tab?.status === "complete") {
@@ -307,7 +312,10 @@ async function waitForTabComplete(tabId, timeoutMs = 25000) {
   }
   try {
     const tab = await chrome.tabs.get(tabId);
-    return { tab, needsHuman: Boolean(tab?.url?.includes("accounts.google.com")) };
+    return {
+      tab,
+      needsHuman: Boolean(tab?.url && (tab.url.includes("accounts.google.com") || tab.url.includes("google.com/sorry"))),
+    };
   } catch {
     return { tab: null, needsHuman: false };
   }
@@ -319,10 +327,14 @@ async function ensureControlledColabTab(st) {
     try {
       const existing = await chrome.tabs.get(st.controlledTabId);
       if (existing && existing.id != null) {
-        if (existing.url && existing.url.includes("accounts.google.com")) {
+        if (existing.url && (existing.url.includes("accounts.google.com") || existing.url.includes("google.com/sorry"))) {
           return { tabId: existing.id, needsHuman: true };
         }
-        if (existing.url && existing.url.startsWith("https://colab.research.google.com/")) {
+        if (
+          existing.url &&
+          existing.url.startsWith("https://colab.research.google.com/") &&
+          !/^https:\/\/colab\.research\.google\.com\/(\?[^#]*)?$/i.test(existing.url)
+        ) {
           await chrome.tabs.update(existing.id, { active: true });
           return { tabId: existing.id, needsHuman: false };
         }
@@ -436,6 +448,8 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
   // Wait briefly for Colab shell & Shadow DOM components to settle naturally
   await sleep(2200 + Math.floor(Math.random() * 1400));
 
+  const domConfig = cmd.dom_config && typeof cmd.dom_config === "object" ? cmd.dom_config : null;
+
   // Optional Step 1: Warm T4 first, then hot-switch to target GPU after 35~50s random delay
   if (wantWarmT4 && !st.t4Warmed && !fromWarmAlarm) {
     pushEvent(st, "warming_t4", `第 ${st.attempt}/${st.maxAttempts} 轮：先连接 T4 暖机以提升热切 ${targetGpu} 命中率...`, cfg);
@@ -450,6 +464,7 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
         highMem: false,
         isWarmT4: true,
         isHotSwitch: false,
+        dom_config: domConfig,
       });
     } catch (err) {
       warmRes = { ok: false, reason: "script_error", message: String(err?.message || err) };
@@ -495,6 +510,7 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
       highMem: effectiveHighMem,
       isWarmT4: false,
       isHotSwitch: Boolean(st.t4Warmed),
+      dom_config: domConfig,
     });
   } catch (err) {
     res = { ok: false, reason: "script_error", message: String(err?.message || err) };
@@ -700,6 +716,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const st = await loadState();
       return {
         configured: Boolean(cfg),
+        version: EXTENSION_VERSION,
         repo: cfg?.repo || null,
         branch: cfg?.branch || "pilot-host-relay",
         relayOk: Boolean(st.relayOk),

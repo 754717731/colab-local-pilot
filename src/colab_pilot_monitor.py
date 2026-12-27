@@ -1316,6 +1316,7 @@ class HostRelayController:
             "next_wait_sec": None,
             "next_attempt_at": None,
             "host_online": False,
+            "extension_version": None,
             "heartbeat_at": None,
             "chrome_ua_short": None,
             "last_message": "等待主机 Chrome 助手上线心跳（闲时对 Google 零请求）。",
@@ -1434,6 +1435,15 @@ class HostRelayController:
             if ep:
                 pre_eps.add(str(ep))
 
+        from colab_pilot_relay import load_dom_config, sanitize_dom_config
+
+        base_dom_cfg = load_dom_config(self.root_dir)
+        override_dom_cfg = params.get("dom_config")
+        if isinstance(override_dom_cfg, dict):
+            eff_dom_cfg = sanitize_dom_config({**base_dom_cfg, **override_dom_cfg})
+        else:
+            eff_dom_cfg = base_dom_cfg
+
         try:
             cmd = client.write_command(
                 "acquire",
@@ -1443,6 +1453,7 @@ class HostRelayController:
                 min_interval_sec=lo,
                 max_interval_sec=hi,
                 max_attempts=max_attempts,
+                dom_config=eff_dom_cfg,
             )
         except Exception as exc:
             return 502, {"ok": False, "error": f"向主机 Chrome 下发开卡指令失败：{_redact(str(exc))}"}
@@ -1514,6 +1525,20 @@ class HostRelayController:
             self._state_data["events"] = evs
         self._wake_event.set()
         return 200, {"ok": True, "host_relay": self.snapshot()}
+
+    def get_dom_config(self) -> tuple[int, dict[str, Any]]:
+        from colab_pilot_relay import load_dom_config
+
+        return 200, {"ok": True, "dom_config": load_dom_config(self.root_dir)}
+
+    def update_dom_config(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        from colab_pilot_relay import load_dom_config, save_dom_config
+
+        if not isinstance(params, dict):
+            return 400, {"ok": False, "error": "dom_config 参数必须为 JSON 对象。"}
+        merged = {**load_dom_config(self.root_dir), **params}
+        saved = save_dom_config(merged, self.root_dir)
+        return 200, {"ok": True, "dom_config": saved}
 
     def ping(self) -> tuple[int, dict[str, Any]]:
         client = self._get_client(auto_init=False)
@@ -1642,6 +1667,8 @@ class HostRelayController:
 
         with self._lock:
             self._state_data["host_online"] = bool(hs.get("host_online"))
+            if hs.get("extension_version"):
+                self._state_data["extension_version"] = hs.get("extension_version")
             self._state_data["heartbeat_at"] = hs.get("heartbeat_at")
             self._state_data["chrome_ua_short"] = hs.get("chrome_ua_short")
             self._state_data["last_error"] = None
@@ -2113,6 +2140,8 @@ class PilotDashboard(Dashboard):
             return 200, {"ok": True, "guard": self.guard_manager.snapshot()}
         if path == "/api/queue":
             return 200, {"ok": True, "queue": self.queue_manager.list_items(include_done=True)}
+        if path == "/api/host/dom-config":
+            return self.host_relay.get_dom_config()
         return super().handle(path, query)
 
     def handle_post(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -2135,6 +2164,8 @@ class PilotDashboard(Dashboard):
             return self.host_relay.cancel(close_tab=bool(payload.get("close_tab", False)))
         if path == "/api/host/ping":
             return self.host_relay.ping()
+        if path == "/api/host/dom-config":
+            return self.host_relay.update_dom_config(payload)
         if path == "/api/sessions/transfer-drive":
             return self.transfer_to_shared_drive(
                 str(payload.get("session") or ""),
@@ -2336,8 +2367,18 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
             self._send_json(status, payload)
 
         def do_POST(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
             ok, reason = self._csrf_ok()
             if not ok:
+                # Drain small request body before returning 403 so Windows TCP does not send RST (WinError 10054).
+                if 0 < length <= 65536:
+                    try:
+                        self.rfile.read(length)
+                    except OSError:
+                        pass
                 self._send_json(403, {"ok": False, "error": f"跨站安全拦截：{reason}"})
                 return
             url = urlparse(self.path)
