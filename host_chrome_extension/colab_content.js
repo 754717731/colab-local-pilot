@@ -39,6 +39,8 @@
     /^(connect|reconnect|connecting|initializing|allocating|连接|重新连接|正在连接|正在初始化|正在分配|接続|再接続|接続中|初期化中|割り当て中)$/i;
   const CONNECT_OR_RECONNECT_BTN_RE =
     /^(connect|reconnect|connect\s+to.*|reconnect\s+to.*|连接|重新连接|接続|再接続)$/i;
+  const NOTEBOOK_NOT_FOUND_RE =
+    /notebook\s+not\s+found|file\s+not\s+found|unable\s+to\s+load\s+notebook|failed\s+to\s+load\s+the\s+file|this\s+file\s+does\s+not\s+exist|could\s+not\s+be\s+found|cannot\s+open\s+file|\b404\b.*(?:not\s+found|error)|找不到笔记本|无法加载笔记本|文件不存在|找不到该文件|ノートブックが見つかりません/i;
   const ASSIGNMENTS_API_URL = "/tun/m/assignments?authuser=0";
 
   const DEFAULT_DOM_CONFIG = Object.freeze({
@@ -917,6 +919,37 @@
     return fallback.length > 0;
   }
 
+  function detectNotebookNotFound(doc = globalScope.document, loc = globalScope.location) {
+    const title = String(doc?.title || "");
+    if (/\b404\b|notebook\s+not\s+found|找不到笔记本/i.test(title)) {
+      return {
+        notFound: true,
+        detail: `页面标题显示固定启动本不存在（${title.slice(0, 80)}），将自动清空固定绑定并回退 #create=true。`,
+      };
+    }
+    const dialogs = findVisibleDialogs(doc);
+    for (const dlg of dialogs) {
+      const txt = deepText(dlg);
+      if (NOTEBOOK_NOT_FOUND_RE.test(txt)) {
+        return {
+          notFound: true,
+          detail: `弹窗提示固定启动本不存在或已被删除（${txt.slice(0, 100)}），将自动清空固定绑定并回退 #create=true。`,
+        };
+      }
+    }
+    const hasToolbar = isColabNotebookToolbarReady(doc, DEFAULT_DOM_CONFIG);
+    if (!hasToolbar) {
+      const bodyText = String(doc?.body?.textContent || "");
+      if (NOTEBOOK_NOT_FOUND_RE.test(bodyText)) {
+        return {
+          notFound: true,
+          detail: "页面提示固定启动本不存在（404 / Notebook not found），将自动清空固定绑定并回退 #create=true。",
+        };
+      }
+    }
+    return { notFound: false, detail: null };
+  }
+
   async function waitForColabReady(doc = globalScope.document, loc = globalScope.location, opts = {}) {
     const domCfg = opts.domConfig || normalizeDomConfig(opts.dom_config);
     const timeoutMs =
@@ -927,15 +960,20 @@
     while (true) {
       const gate = detectHumanAttentionRequired(doc, loc, domCfg);
       if (gate.needed) {
-        return { ready: false, needsHuman: true, detail: gate.detail };
+        return { ready: false, needsHuman: true, notebookNotFound: false, detail: gate.detail };
+      }
+      const nf = detectNotebookNotFound(doc, loc);
+      if (nf.notFound) {
+        return { ready: false, needsHuman: false, notebookNotFound: true, detail: nf.detail };
       }
       if (isColabNotebookToolbarReady(doc, domCfg) || findRuntimeSettingsDialog(doc)) {
-        return { ready: true, needsHuman: false, detail: null };
+        return { ready: true, needsHuman: false, notebookNotFound: false, detail: null };
       }
       if (Date.now() >= deadline) {
         return {
           ready: false,
           needsHuman: false,
+          notebookNotFound: false,
           detail: `等待 Colab 工具栏就绪超时（${Math.round(timeoutMs / 1000)}s），页面可能尚未完成创建新笔记本。`,
         };
       }
@@ -1707,6 +1745,13 @@
     if (readyRes.needsHuman) {
       return { ok: false, reason: "needs_human_attention", message: readyRes.detail };
     }
+    if (readyRes.notebookNotFound) {
+      return {
+        ok: false,
+        reason: "notebook_not_found",
+        message: readyRes.detail || "检测到固定启动本 404 / Notebook not found，将自动回退 #create=true。",
+      };
+    }
     if (!readyRes.ready) {
       return {
         ok: false,
@@ -1748,6 +1793,7 @@
       targetGpu: selRes.targetGpu,
       highMemApplied: selRes.highMemApplied,
       hardwareSnapshot: selRes.hardwareSnapshot || null,
+      notebookUrl: String(loc?.href || "") || null,
     };
   }
 
@@ -1761,6 +1807,7 @@
     simulateRealMouseClick,
     detectHumanAttentionRequired,
     checkSafetyGate: detectHumanAttentionRequired,
+    detectNotebookNotFound,
     detectCapacityDialog,
     confirmTerminateSessionDialogIfPresent,
     hasDisconnectedOrTransitioningUi,

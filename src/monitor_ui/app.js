@@ -454,8 +454,13 @@
         const otaNote = (otaVer && hr.extension_version && otaVer !== hr.extension_version)
           ? `（云端已发布 v${otaVer}，待自动热更新）`
           : (hr.ota_up_to_date ? "（OTA 最新）" : "");
-        hostPill.textContent = `🟢 主机助手在线${hostVer}`;
-        hostPill.title = `主机真 Chrome 已连通私人加密信箱（${hr.chrome_ua_short || "Chrome"}${hostVer}${otaNote} · 最近心跳 ${hbRel}）· 点击发送自检`;
+        const pinShort = hr.pinned_notebook_short || null;
+        const pinTag = pinShort ? ` · 📌 ${pinShort}` : "";
+        const pinTitle = pinShort
+          ? `已绑定自动挂盘启动本 ${pinShort}`
+          : "待首次自动捕获挂盘启动本";
+        hostPill.textContent = `🟢 主机助手在线${hostVer}${pinTag}`;
+        hostPill.title = `主机真 Chrome 已连通私人加密信箱（${hr.chrome_ua_short || "Chrome"}${hostVer}${otaNote} · ${pinTitle} · 最近心跳 ${hbRel}）· 点击发送自检`;
       } else {
         hostPill.textContent = "⚪ 主机助手待装载（点此查看傻瓜包路径）";
         hostPill.title = `主机傻瓜安装包路径：${hr.bundle_dir || "D:\\Orca-main\\主机代开卡一键安装包"}（点击复制路径）`;
@@ -463,7 +468,7 @@
     }
 
     for (const v of document.querySelectorAll(".app-version-only")) {
-      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.4.0"} · 内核 v${state.version} · 全中文隔离版`;
+      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.6.0"} · 内核 v${state.version} · 全中文隔离版`;
     }
   }
 
@@ -669,8 +674,15 @@
     const badge = $("wm-host-channel-badge");
     if (badge) {
       badge.textContent = hr?.host_online
-        ? "🟢 主机在线 · 强烈推荐 · 0风控"
+        ? (hr?.pinned_notebook_short ? `🟢 主机在线 · 📌已绑自动挂盘本` : "🟢 主机在线 · 强烈推荐 · 0风控")
         : "强烈推荐 · 0风控 · 绕过命令行503缺陷";
+    }
+    const chDesc = $("wm-host-channel-desc");
+    if (chDesc) {
+      const pinNote = hr?.pinned_notebook_short
+        ? `（📌 已绑定固定自动挂盘启动本 ${hr.pinned_notebook_short}，新卡开机自动挂好 /content/drive）`
+        : "";
+      chDesc.textContent = `通过私人加密 GitHub 孤儿信箱通知主机原装 Chrome 真人节奏开卡，成功后自动收编为本机受控会话并跑 nvidia-smi 验真卡！${pinNote}`;
     }
     const submitBtn = $("watch-submit-btn");
     submitBtn.disabled = running || watchActionBusy;
@@ -2510,7 +2522,7 @@
   }
   function renderSettings() {
     const c = state.config, api = state.api, pilot = state.pilot ?? {};
-    const auth = pilot.auth ?? {}, proxy = pilot.proxy ?? {}, auto = pilot.autostart ?? {}, ls = pilot.lazy_sleep ?? {};
+    const auth = pilot.auth ?? {}, proxy = pilot.proxy ?? {}, auto = pilot.autostart ?? {}, ls = pilot.lazy_sleep ?? {}, hr = pilot.host_relay ?? {};
     if (!alertsFilled) fillAlerts();
     if (!guardFilled && pilot.guard) fillGuardForm(pilot.guard);
     renderNotify();
@@ -2526,6 +2538,7 @@
       ["Colab 核心权限", auth.has_colab_scope ? "完整（包含 colaboratory 权限）" : "缺失（需运行 colab-pilot login 并勾选「全选」）"],
       ["静默自动续期", auth.auto_refresh_enabled ? `已开启（refresh_token 就绪，本轮已自动续期 ${auth.auto_refresh_count ?? 0} 次）` : "未开启"],
       ["无黑框开机自启", auto.enabled ? `已开启（${auto.mechanism} · pythonw.exe 零黑框）` : "未开启（可运行 colab-pilot autostart --enable）"],
+      ["主机自动挂盘启动本", hr.pinned_notebook_short ? `📌 已绑定 ${hr.pinned_notebook_short}（新卡开机原生自动挂载 /content/drive）` : "待首次自动捕获（主机打开或连上 Colab 后静默绑定）"],
       ["智能休眠省流", `已启用（关页 ${ls.idle_threshold_sec ?? 180} 秒无任务自动休眠，已唤醒 ${ls.wake_count ?? 0} 次）`],
       ["本机代理通道", proxy.active_https_proxy ? `${proxy.active_https_proxy}（${proxy.reachable ? "在线" : "未连通"}）` : "直连模式"],
       ["轮询间隔", c.api_enabled ? `每 ${Math.round(c.interval)} 秒同步一次` : "已关闭（--no-api）"],

@@ -702,10 +702,51 @@ async function runTests() {
     assert.strictEqual(reconnectMdBtn.clickedCount, 2, "Must click Reconnect to trigger real allocation");
     assert.strictEqual(resReal.assignments.length, 1);
     assert.strictEqual(resReal.assignments[0].endpoint, "m-s-real-a100-v45");
-    console.log("PASS [13/13]: V4.5 stale-tab Reconnect click + /tun/m/assignments authoritative verification");
+    console.log("PASS [13/14]: V4.5 stale-tab Reconnect click + /tun/m/assignments authoritative verification");
   }
 
-  console.log("ALL 13 HOST CHROME V4.5 SHADOW-DOM, MWC RADIO, CLOSURE & BACKEND VERIFICATION TESTS PASSED!");
+  // Test 14 (V4.6): Deleted / missing pinned notebook (404 / "Notebook not found") immediately returns
+  // `notebook_not_found` so background.js can auto-clear pinned_notebook_url and fall back to #create=true!
+  {
+    const doc404 = new FakeDoc();
+    doc404.title = "Google Colaboratory";
+    const dlg404 = new FakeEl("md-dialog", { open: true });
+    dlg404.append(new FakeEl("div", {}, "Notebook not found. The file you requested does not exist or was deleted."));
+    doc404.body.append(dlg404);
+
+    const nfCheck = content.detectNotebookNotFound(doc404, {
+      hostname: "colab.research.google.com",
+      href: "https://colab.research.google.com/drive/1DeletedPinnedNotebook404?hl=en",
+    });
+    assert.strictEqual(nfCheck.notFound, true, "Must detect Notebook not found dialog");
+
+    const wfRes = await content.selectAndConnectWorkflow(
+      { gpu: "A100", highMem: true },
+      {
+        ...fastOpts,
+        doc: doc404,
+        loc: { hostname: "colab.research.google.com", href: "https://colab.research.google.com/drive/1DeletedPinnedNotebook404?hl=en" },
+      }
+    );
+    assert.strictEqual(wfRes.ok, false);
+    assert.strictEqual(wfRes.reason, "notebook_not_found");
+
+    // Normal notebook with toolbar MUST NOT false-positive even if cell output text mentions "file not found"
+    const docNormal = new FakeDoc();
+    docNormal.title = "train.ipynb - Colab";
+    docNormal.body.append(
+      new FakeEl("div", { id: "runtime-menu-button" }, "Runtime"),
+      new FakeEl("div", {}, "FileNotFoundError: file not found in cell output")
+    );
+    const nfNormal = content.detectNotebookNotFound(docNormal, {
+      hostname: "colab.research.google.com",
+      href: "https://colab.research.google.com/drive/1ValidNotebookID1234567?hl=en",
+    });
+    assert.strictEqual(nfNormal.notFound, false, "Normal loaded Colab toolbar must NEVER false-positive on 404 check");
+    console.log("PASS [14/14]: V4.6 detects deleted pinned notebook (404 / Notebook not found) with 0 false positives");
+  }
+
+  console.log("ALL 14 HOST CHROME V4.6 SHADOW-DOM, MWC RADIO, CLOSURE, BACKEND & 404 SELF-HEAL TESTS PASSED!");
 }
 
 runTests().catch((err) => {

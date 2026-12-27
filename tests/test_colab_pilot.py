@@ -2366,10 +2366,10 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     assert (out_dir / "使用说明_只需做一次.txt").is_file()
     assert (out_dir / "chrome_extension" / "manifest.json").is_file()
     manifest_data = json.loads((out_dir / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest_data["version"] == "4.5.0"
+    assert manifest_data["version"] == "4.6.0"
     hot_txt = (out_dir / "一键热更新已装插件.cmd").read_text(encoding="utf-8")
     assert "D:\\ColabPilotHost\\chrome_extension" in hot_txt
-    assert "4.5.0" in hot_txt
+    assert "4.6.0" in hot_txt
     assert "ColabPilotHostOTA" in hot_txt
     ota_cmd_txt = (out_dir / "一键开启主机全自动云端更新.cmd").read_text(encoding="utf-8")
     assert "ColabPilotHostOTA" in ota_cmd_txt
@@ -2559,7 +2559,7 @@ def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Pat
         fake_secret,
         forbidden_secrets=(fake_pat, fake_secret),
     )
-    assert payload["version"] == "4.5.0"
+    assert payload["version"] == "4.6.0"
     assert sorted(payload["files"].keys()) == sorted(relay.EXTENSION_RELEASE_FILES)
     assert "relay_config.json" not in payload["files"]
 
@@ -2622,7 +2622,7 @@ def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Pat
     )
     pub_res = client.publish_extension_release(payload)
     assert pub_res["ok"] is True
-    assert pub_res["version"] == "4.5.0"
+    assert pub_res["version"] == "4.6.0"
     assert pub_res["sha"] == "ota-sha-430"
     assert len(uploaded_payloads) == 1
     ok_up, reason_up = relay.verify_extension_release(uploaded_payloads[0], fake_secret)
@@ -3246,6 +3246,160 @@ def test_v45_host_relay_fake_connect_auto_close_tab_then_fresh_acquire(tmp_path:
     assert sent_commands[-1]["action"] == "acquire"
     assert sent_commands[-1]["fresh_tab"] is True
     assert sent_commands[-1]["attempt_offset"] == 0
+
+
+def test_v46_pinned_notebook_relay_status_and_monitor_passthrough(tmp_path: Path) -> None:
+    import datetime
+    import colab_pilot_monitor as cpm
+    import colab_pilot_relay as relay
+
+    # 1. Canonical extraction & short display formatting
+    raw_url = "https://colab.research.google.com/drive/1PinnedA100AutoMountID8899?usp=sharing#scrollTo=abc"
+    canon = relay.sanitize_pinned_notebook_url(raw_url)
+    assert canon == "https://colab.research.google.com/drive/1PinnedA100AutoMountID8899?hl=en"
+    assert relay.format_pinned_notebook_short(raw_url) == "/drive/1Pinne...8899"
+    assert relay.sanitize_pinned_notebook_url("https://colab.research.google.com/notebook?hl=en#create=true") is None
+    assert relay.sanitize_pinned_notebook_url("https://colab.research.google.com/drive/tooshort") is None
+
+    # 2. dom_config preserves absence by default (never wipes host-captured URL), supports explicit override & reset
+    dom_default = relay.sanitize_dom_config({})
+    assert "pinned_notebook_url" not in dom_default
+    dom_override = relay.sanitize_dom_config({"pinned_notebook_url": raw_url})
+    assert dom_override["pinned_notebook_url"] == canon
+    dom_reset = relay.sanitize_dom_config({"pinned_notebook_url": ""})
+    assert dom_reset["pinned_notebook_url"] == ""
+
+    # 3. HostRelayController.poll_once() + snapshot() passes pinned_notebook_url & short ID cleanly to :8765 /api/state
+    root = _make_isolated_tmp_root(tmp_path)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def read_host_status(self, *, use_etag=True):
+            return (
+                {
+                    "host_online": True,
+                    "extension_version": "4.6.0",
+                    "heartbeat_at": now_iso,
+                    "chrome_ua_short": "Chrome/134 Windows",
+                    "pinned_notebook_url": canon,
+                    "pinned_notebook_short": relay.format_pinned_notebook_short(canon),
+                    "active_cmd_id": None,
+                    "state": "idle",
+                    "attempt": 0,
+                    "max_attempts": 30,
+                    "target_gpu": None,
+                    "last_message": "📌 已自动只读绑定永久自动挂盘启动本",
+                    "events": [],
+                },
+                False,
+            )
+
+    ctrl = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: [],
+    )
+    snap = ctrl.poll_once(force=True)
+    assert snap["host_online"] is True
+    assert snap["extension_version"] == "4.6.0"
+    assert snap["pinned_notebook_url"] == canon
+    assert snap["pinned_notebook_short"] == "/drive/1Pinne...8899"
+
+
+def test_v46_job_submit_native_auto_mount_wait_probe_skips_drivemount(tmp_path: Path) -> None:
+    import io as _io
+    import contextlib as _ctx
+    import colab_pilot_jobs as cpj
+
+    # Part A: Directly execute the generated remote wait probe script with simulated native auto-mount completing on check #3
+    probe_src = cpj.build_drive_auto_mount_probe_script(wait_sec=5.0, poll_sec=0.5)
+    assert "wait_max = 5.0" in probe_src
+    assert "poll_iv = 0.5" in probe_src
+    compile(probe_src, "drive_auto_mount_probe.py", "exec")
+
+    fake_drive_root = tmp_path / "sim_drive"
+    (fake_drive_root / "MyDrive").mkdir(parents=True)
+    probe_src_local = probe_src.replace("'/content/drive'", repr(str(fake_drive_root)))
+
+    sim_clock = [0.0]
+    ismount_calls = [0]
+
+    def fake_ismount(p: str) -> bool:
+        ismount_calls[0] += 1
+        return ismount_calls[0] >= 3  # Becomes mounted on 3rd check (~1s in simulated time)
+
+    def fake_sleep(sec: float) -> None:
+        sim_clock[0] += float(sec)
+
+    import os as _os
+    import time as _time
+
+    orig_ismount = _os.path.ismount
+    orig_monotonic = _time.monotonic
+    orig_sleep = _time.sleep
+    buf = _io.StringIO()
+    try:
+        _os.path.ismount = fake_ismount  # type: ignore[assignment]
+        _time.monotonic = lambda: sim_clock[0]  # type: ignore[assignment]
+        _time.sleep = fake_sleep  # type: ignore[assignment]
+        with _ctx.redirect_stdout(buf):
+            exec(compile(probe_src_local, "probe_sim.py", "exec"), {})
+    finally:
+        _os.path.ismount = orig_ismount  # type: ignore[assignment]
+        _time.monotonic = orig_monotonic  # type: ignore[assignment]
+        _time.sleep = orig_sleep  # type: ignore[assignment]
+
+    res_auto = json.loads(buf.getvalue().strip().splitlines()[-1])
+    assert res_auto["mounted"] is True
+    assert res_auto["auto_mounted"] is True
+    assert res_auto["checks"] == 3
+    assert res_auto["cleaned_empty"] is False
+    assert fake_drive_root.exists(), "In-progress mount directory MUST NOT be removed!"
+
+    # Part B: End-to-end JobManager.submit() when native auto-mount completes within 20s -> NEVER calls `colab drivemount`!
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "pinned_auto_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('auto-mounted')\n", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def runner_native_auto(cmd, *, env, input_text=None, timeout=None):
+        calls.append(list(cmd))
+        sub = cmd[1]
+        if sub == "drivemount":
+            raise AssertionError("MUST NOT invoke colab drivemount when native pinned-notebook auto-mount succeeds within 20s!")
+        if sub == "exec" and input_text and "wait_max = 20.0" in input_text and "poll_iv = 3.0" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": true, "cleaned_empty": false, "waited_sec": 6.0, "checks": 3, "auto_mounted": true}\n',
+                stderr="",
+            )
+        if sub == "exec" and input_text and "_mount_verified.json" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/pinned_auto_proj/_mount_verified.json"}\n',
+                stderr="",
+            )
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 8842, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm = cpj.JobManager(root_dir=root, runner_fn=runner_native_auto)
+    rec = jm.submit(code_dir=proj, entry="train.py", session="host-a100-ggiu40", drive_dir="Colab_Shared/pinned_auto_proj", dry_run=False)
+    assert rec["state"] == "running"
+    assert rec["drive_mount_verified"] is True
+    assert rec["drive_mount_auto_triggered"] is False
+    assert rec["drive_mount_native_auto"] is True
+    assert rec["drive_mount_wait_sec"] == 6.0
+    assert not any(c[1] == "drivemount" for c in calls)
+
 
 
 

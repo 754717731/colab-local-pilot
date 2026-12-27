@@ -1367,6 +1367,8 @@ class HostRelayController:
             "extension_version": None,
             "heartbeat_at": None,
             "chrome_ua_short": None,
+            "pinned_notebook_url": None,
+            "pinned_notebook_short": None,
             "last_message": "等待主机 Chrome 助手上线心跳（闲时对 Google 零请求）。",
             "events": [],
             "adopted_session": None,
@@ -2111,6 +2113,9 @@ class HostRelayController:
                             self._state_data["extension_version"] = hs_meta.get("extension_version")
                         self._state_data["heartbeat_at"] = hs_meta.get("heartbeat_at")
                         self._state_data["chrome_ua_short"] = hs_meta.get("chrome_ua_short")
+                        if "pinned_notebook_url" in hs_meta:
+                            self._state_data["pinned_notebook_url"] = hs_meta.get("pinned_notebook_url")
+                            self._state_data["pinned_notebook_short"] = hs_meta.get("pinned_notebook_short")
                         self._state_data["last_error"] = None
                         if (
                             self._pending_close_tab_cmd_id
@@ -2161,6 +2166,9 @@ class HostRelayController:
                 self._state_data["extension_version"] = hs.get("extension_version")
             self._state_data["heartbeat_at"] = hs.get("heartbeat_at")
             self._state_data["chrome_ua_short"] = hs.get("chrome_ua_short")
+            if "pinned_notebook_url" in hs:
+                self._state_data["pinned_notebook_url"] = hs.get("pinned_notebook_url")
+                self._state_data["pinned_notebook_short"] = hs.get("pinned_notebook_short")
             self._state_data["last_error"] = None
 
             active = bool(self._state_data.get("active"))
@@ -2245,9 +2253,11 @@ class HostRelayController:
         from colab_pilot_relay import (
             DEFAULT_HOST_BUNDLE_DIR,
             DEFAULT_RELAY_BRANCH,
+            format_pinned_notebook_short,
             get_local_extension_version,
             load_ota_release_meta,
             load_relay_config,
+            sanitize_pinned_notebook_url,
         )
 
         cfg = load_relay_config(self.root_dir)
@@ -2263,9 +2273,13 @@ class HostRelayController:
         with self._lock:
             st = dict(self._state_data)
         host_ver = st.get("extension_version")
+        pinned_url = sanitize_pinned_notebook_url(st.get("pinned_notebook_url"))
+        pinned_short = format_pinned_notebook_short(pinned_url) or st.get("pinned_notebook_short")
         return _redact_obj(
             {
                 **st,
+                "pinned_notebook_url": pinned_url,
+                "pinned_notebook_short": pinned_short,
                 "configured": cfg is not None or self._relay_client is not None,
                 "repo": (cfg["repo"] if cfg else getattr(self._relay_client, "repo", None)),
                 "branch": (cfg["branch"] if cfg else getattr(self._relay_client, "branch", DEFAULT_RELAY_BRANCH)),

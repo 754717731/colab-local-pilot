@@ -23,10 +23,11 @@ const MIN_RETRY_SPAN_SEC = 10;
 const HIGH_MEM_GPUS = new Set(["A100", "T4"]);
 const SUPPORTED_GPUS = new Set(["A100", "H100", "L4", "T4", "G4"]);
 const COLAB_CREATE_URL = "https://colab.research.google.com/notebook?hl=en#create=true";
+const CANONICAL_DRIVE_NOTEBOOK_RE = /^https:\/\/colab\.research\.google\.com\/drive\/([A-Za-z0-9_-]{15,})(?:[/?#]|$)/i;
 const EXTENSION_VERSION =
   (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
     ? chrome.runtime.getManifest()?.version
-    : null) || "4.5.0";
+    : null) || "4.6.0";
 const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
 const SAFE_RELOAD_STATES = new Set(["idle", "cancelled", "exhausted", "error", "needs_human_attention"]);
 
@@ -73,6 +74,7 @@ function defaultState() {
     lastHandledCmdId: null,
     activeCmd: null,
     controlledTabId: null,
+    pinnedNotebookUrl: null,
     t4Warmed: false,
     state: "idle",
     attempt: 0,
@@ -295,12 +297,138 @@ async function fetchFileSha(cfg, path) {
   return payload.sha || null;
 }
 
+function extractCanonicalDriveNotebookUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return null;
+  const m = s.match(CANONICAL_DRIVE_NOTEBOOK_RE);
+  if (!m || !m[1]) return null;
+  return `https://colab.research.google.com/drive/${m[1]}?hl=en`;
+}
+
+function formatPinnedNotebookShort(rawUrl) {
+  const canon = extractCanonicalDriveNotebookUrl(rawUrl);
+  if (!canon) return null;
+  const m = canon.match(CANONICAL_DRIVE_NOTEBOOK_RE);
+  const id = m ? m[1] : "";
+  if (id.length <= 12) return `/drive/${id}`;
+  return `/drive/${id.slice(0, 6)}...${id.slice(-4)}`;
+}
+
+function resolveAcquireTargetUrl(st) {
+  const pinned = extractCanonicalDriveNotebookUrl(st?.pinnedNotebookUrl);
+  return pinned || COLAB_CREATE_URL;
+}
+
+/**
+ * V4.6.0 strictly read-only tab scan:
+ *  - Only reads `tab.url` via `chrome.tabs.query` when `pinnedNotebookUrl` is not yet bound.
+ *  - ABSOLUTELY NEVER closes, reloads, activates, or mutates any open Colab tab!
+ */
+async function capturePinnedNotebookFromOpenTabs(st, cfg = null) {
+  const existing = extractCanonicalDriveNotebookUrl(st?.pinnedNotebookUrl);
+  if (existing) {
+    if (st.pinnedNotebookUrl !== existing) {
+      st.pinnedNotebookUrl = existing;
+      await saveState(st);
+    }
+    return { captured: false, url: existing };
+  }
+  if (typeof chrome === "undefined" || !chrome.tabs || typeof chrome.tabs.query !== "function") {
+    return { captured: false, url: null };
+  }
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: "https://colab.research.google.com/*" });
+  } catch {
+    return { captured: false, url: null };
+  }
+  if (!Array.isArray(tabs) || !tabs.length) {
+    return { captured: false, url: null };
+  }
+
+  let chosen = null;
+  for (const t of tabs) {
+    const canon = extractCanonicalDriveNotebookUrl(t?.url);
+    if (!canon) continue;
+    if (t.active || (typeof st.controlledTabId === "number" && t.id === st.controlledTabId)) {
+      chosen = canon;
+      break;
+    }
+    if (!chosen) chosen = canon;
+  }
+  if (!chosen) {
+    return { captured: false, url: null };
+  }
+
+  st.pinnedNotebookUrl = chosen;
+  pushEvent(
+    st,
+    st.state || "idle",
+    `📌 已自动只读绑定永久自动挂盘启动本：${formatPinnedNotebookShort(chosen)}（未干扰任何运行中的 Colab 标签页）`,
+    cfg
+  );
+  await saveState(st);
+  return { captured: true, url: chosen };
+}
+
+function applyRemotePinnedNotebookConfig(st, cmd, cfg = null) {
+  if (!cmd || typeof cmd !== "object") return { changed: false, url: st?.pinnedNotebookUrl || null };
+  let hasField = false;
+  let rawVal;
+  if (Object.prototype.hasOwnProperty.call(cmd, "pinned_notebook_url")) {
+    hasField = true;
+    rawVal = cmd.pinned_notebook_url;
+  } else if (
+    cmd.dom_config &&
+    typeof cmd.dom_config === "object" &&
+    Object.prototype.hasOwnProperty.call(cmd.dom_config, "pinned_notebook_url")
+  ) {
+    hasField = true;
+    rawVal = cmd.dom_config.pinned_notebook_url;
+  }
+  if (!hasField) {
+    return { changed: false, url: st?.pinnedNotebookUrl || null };
+  }
+
+  const trimmed = rawVal === null || rawVal === undefined ? "" : String(rawVal).trim();
+  if (!trimmed || /^(reset|clear|none)$/i.test(trimmed)) {
+    const hadOld = Boolean(st.pinnedNotebookUrl);
+    st.pinnedNotebookUrl = null;
+    if (hadOld) {
+      pushEvent(
+        st,
+        st.state || "idle",
+        "已按远程配置清空固定自动挂盘启动本（pinned_notebook_url），下轮将回退 #create=true 并自动重新捕获。",
+        cfg
+      );
+      return { changed: true, url: null };
+    }
+    return { changed: false, url: null };
+  }
+
+  const canon = extractCanonicalDriveNotebookUrl(trimmed);
+  if (canon && canon !== st.pinnedNotebookUrl) {
+    st.pinnedNotebookUrl = canon;
+    pushEvent(
+      st,
+      st.state || "idle",
+      `📌 已按远程配置锁定自动挂盘启动本：${formatPinnedNotebookShort(canon)}`,
+      cfg
+    );
+    return { changed: true, url: canon };
+  }
+  return { changed: false, url: st?.pinnedNotebookUrl || null };
+}
+
 function buildStatusPayload(st, cfg) {
+  const pinnedUrl = extractCanonicalDriveNotebookUrl(st.pinnedNotebookUrl);
   return {
     host_online: true,
     extension_version: getRunningExtensionVersion(),
     heartbeat_at: nowIso(),
     chrome_ua_short: shortChromeUa(),
+    pinned_notebook_url: pinnedUrl,
+    pinned_notebook_short: formatPinnedNotebookShort(pinnedUrl),
     active_cmd_id: st.activeCmd?.cmd_id || st.lastHandledCmdId || null,
     state: st.paused ? "cancelled" : (st.state || "idle"),
     attempt: Number(st.attempt || 0),
@@ -402,12 +530,17 @@ async function waitForTabComplete(tabId, timeoutMs = 30000) {
 }
 
 async function ensureControlledColabTab(st, { forceFresh = false } = {}) {
-  // V4.5: When starting a brand-new `acquire` cmd_id or retrying a failed round (outside warm_t4_first hot-switch),
-  // ALWAYS open a brand-new clean Colab notebook tab FIRST and then close the stale tab so residual Shadow DOM
-  // (`colab-usage-bar` / `Reconnect`) from reclaimed VMs can NEVER poison the next round (and Chrome never closes).
+  // V4.6: Prefer `pinnedNotebookUrl` (permanently auto-mounted Google Drive notebook) over `#create=true`
+  // so every future acquired VM auto-mounts `/content/drive` natively with 0 manual clicks.
+  // When `forceFresh` is true (new acquire / failed retry outside warm_t4_first hot-switch),
+  // ALWAYS open the clean target tab FIRST and then close the stale controlled tab so residual Shadow DOM
+  // from reclaimed VMs can NEVER poison the next round (and Chrome never closes).
+  const targetUrl = resolveAcquireTargetUrl(st);
+  const usedPinnedUrl = targetUrl !== COLAB_CREATE_URL;
+
   if (forceFresh) {
     const oldTabId = typeof st.controlledTabId === "number" ? st.controlledTabId : null;
-    const created = await chrome.tabs.create({ url: COLAB_CREATE_URL, active: true });
+    const created = await chrome.tabs.create({ url: targetUrl, active: true });
     st.controlledTabId = created.id;
     await saveState(st);
     if (oldTabId !== null && oldTabId !== created.id) {
@@ -416,7 +549,13 @@ async function ensureControlledColabTab(st, { forceFresh = false } = {}) {
       } catch {}
     }
     const loaded = await waitForTabComplete(created.id);
-    return { tabId: created.id, needsHuman: loaded.needsHuman };
+    return {
+      tabId: created.id,
+      needsHuman: loaded.needsHuman,
+      usedPinnedUrl,
+      targetUrl,
+      tabUrl: loaded.tab?.url || targetUrl,
+    };
   }
 
   // Reuse existing single controlled tab (e.g., during warm_t4_first hot-switch)
@@ -425,7 +564,7 @@ async function ensureControlledColabTab(st, { forceFresh = false } = {}) {
       const existing = await chrome.tabs.get(st.controlledTabId);
       if (existing && existing.id != null) {
         if (existing.url && (existing.url.includes("accounts.google.com") || existing.url.includes("google.com/sorry"))) {
-          return { tabId: existing.id, needsHuman: true };
+          return { tabId: existing.id, needsHuman: true, usedPinnedUrl, targetUrl, tabUrl: existing.url };
         }
         if (
           existing.url &&
@@ -433,22 +572,34 @@ async function ensureControlledColabTab(st, { forceFresh = false } = {}) {
           !/^https:\/\/colab\.research\.google\.com\/(\?[^#]*)?$/i.test(existing.url)
         ) {
           await chrome.tabs.update(existing.id, { active: true });
-          return { tabId: existing.id, needsHuman: false };
+          return { tabId: existing.id, needsHuman: false, usedPinnedUrl, targetUrl, tabUrl: existing.url };
         }
-        await chrome.tabs.update(existing.id, { url: COLAB_CREATE_URL, active: true });
+        await chrome.tabs.update(existing.id, { url: targetUrl, active: true });
         const loaded = await waitForTabComplete(existing.id);
-        return { tabId: existing.id, needsHuman: loaded.needsHuman };
+        return {
+          tabId: existing.id,
+          needsHuman: loaded.needsHuman,
+          usedPinnedUrl,
+          targetUrl,
+          tabUrl: loaded.tab?.url || targetUrl,
+        };
       }
     } catch {
       st.controlledTabId = null;
     }
   }
 
-  const created = await chrome.tabs.create({ url: COLAB_CREATE_URL, active: true });
+  const created = await chrome.tabs.create({ url: targetUrl, active: true });
   st.controlledTabId = created.id;
   await saveState(st);
   const loaded = await waitForTabComplete(created.id);
-  return { tabId: created.id, needsHuman: loaded.needsHuman };
+  return {
+    tabId: created.id,
+    needsHuman: loaded.needsHuman,
+    usedPinnedUrl,
+    targetUrl,
+    tabUrl: loaded.tab?.url || targetUrl,
+  };
 }
 
 async function sendMessageWithInjectFallback(tabId, message) {
@@ -509,8 +660,22 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
   }
 }
 
-async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false } = {}) {
+async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false, _retriedFrom404 = false } = {}) {
   const cmd = st.activeCmd;
+
+  async function maybeCapturePinnedFromTab(tabId, hintUrl = null) {
+    if (extractCanonicalDriveNotebookUrl(st.pinnedNotebookUrl)) return;
+    let canon = extractCanonicalDriveNotebookUrl(hintUrl);
+    if (!canon && typeof tabId === "number" && chrome?.tabs?.get) {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        canon = extractCanonicalDriveNotebookUrl(t?.url);
+      } catch {}
+    }
+    if (canon) {
+      st.pinnedNotebookUrl = canon;
+    }
+  }
 
   const targetGpu = SUPPORTED_GPUS.has(String(cmd.gpu || "").toUpperCase())
     ? String(cmd.gpu).toUpperCase()
@@ -523,22 +688,23 @@ async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false } = {})
   st.nextWaitSec = null;
   st.nextAttemptAt = null;
 
-  if (!fromWarmAlarm) {
+  if (!fromWarmAlarm && !_retriedFrom404) {
     st.attempt = Number(st.attempt || 0) + 1;
   }
 
+  const pinnedShort = formatPinnedNotebookShort(st.pinnedNotebookUrl);
   pushEvent(
     st,
     "opening_tab",
     fromWarmAlarm
       ? `T4 暖机完成，准备在原标签页热切至 ${targetGpu}${effectiveHighMem ? "（高内存）" : ""}...`
-      : `主机 Chrome 正在第 ${st.attempt}/${st.maxAttempts} 轮准备申请 ${targetGpu}${effectiveHighMem ? "（高内存）" : ""}...`,
+      : `主机 Chrome 正在第 ${st.attempt}/${st.maxAttempts} 轮准备申请 ${targetGpu}${effectiveHighMem ? "（高内存）" : ""}${pinnedShort ? `（复用自动挂盘启动本 ${pinnedShort}）` : ""}...`,
     cfg
   );
   await saveState(st);
   await pushHostStatus(cfg, st, "opening_tab");
 
-  const forceFreshTab = !fromWarmAlarm && !st.t4Warmed && cmd.fresh_tab !== false;
+  const forceFreshTab = _retriedFrom404 || (!fromWarmAlarm && !st.t4Warmed && cmd.fresh_tab !== false);
   const tabInfo = await ensureControlledColabTab(st, { forceFresh: forceFreshTab });
   if (tabInfo.needsHuman) {
     await clearTaskAlarms();
@@ -586,7 +752,22 @@ async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false } = {})
       return;
     }
 
+    if (warmRes?.reason === "notebook_not_found" && tabInfo.usedPinnedUrl && !_retriedFrom404) {
+      st.pinnedNotebookUrl = null;
+      pushEvent(
+        st,
+        "opening_tab",
+        "检测到固定启动本报 404 / Notebook not found，已自动清空 pinned_notebook_url 并回退 #create=true 自愈建新本！",
+        cfg
+      );
+      await saveState(st);
+      await pushHostStatus(cfg, st, "pinned_notebook_404_fallback");
+      await _executeAcquireStepInner(cfg, st, { fromWarmAlarm: false, _retriedFrom404: true });
+      return;
+    }
+
     if (warmRes?.ok) {
+      await maybeCapturePinnedFromTab(tabInfo.tabId, warmRes.notebookUrl);
       st.t4Warmed = true;
       const warmWaitSec = Math.round((35 + Math.random() * 15) * 10) / 10;
       const whenMs = Date.now() + Math.round(warmWaitSec * 1000);
@@ -632,17 +813,34 @@ async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false } = {})
     return;
   }
 
+  if (res?.reason === "notebook_not_found" && tabInfo.usedPinnedUrl && !_retriedFrom404) {
+    st.pinnedNotebookUrl = null;
+    pushEvent(
+      st,
+      "opening_tab",
+      "检测到固定启动本报 404 / Notebook not found，已自动清空 pinned_notebook_url 并回退 #create=true 自愈建新本！",
+      cfg
+    );
+    await saveState(st);
+    await pushHostStatus(cfg, st, "pinned_notebook_404_fallback");
+    await _executeAcquireStepInner(cfg, st, { fromWarmAlarm: false, _retriedFrom404: true });
+    return;
+  }
+
   const hwSnapNote = res?.hardwareSnapshot ? ` [弹窗选项: ${res.hardwareSnapshot}]` : "";
 
   if (res?.ok) {
     await clearTaskAlarms();
+    await maybeCapturePinnedFromTab(tabInfo.tabId, res.notebookUrl);
     st.nextWaitSec = null;
     st.nextAttemptAt = null;
     st.t4Warmed = false;
+    const boundShort = formatPinnedNotebookShort(st.pinnedNotebookUrl);
+    const pinNote = boundShort ? ` [固定挂盘本: ${boundShort}]` : "";
     pushEvent(
       st,
       "connected",
-      `🎉 主机 Chrome 已完成连接（目标 ${targetGpu}）${hwSnapNote}！等待本机 :8765 权威核验真卡并自动收编。`,
+      `🎉 主机 Chrome 已完成连接（目标 ${targetGpu}）${hwSnapNote}${pinNote}！等待本机 :8765 权威核验真卡并自动收编。`,
       cfg
     );
     await saveState(st);
@@ -682,6 +880,10 @@ async function handleIncomingCommand(cfg, st, cmd) {
   }
 
   st.lastHandledCmdId = cmd.cmd_id;
+  const pinRemote = applyRemotePinnedNotebookConfig(st, cmd, cfg);
+  if (pinRemote.changed) {
+    await saveState(st);
+  }
   const action = String(cmd.action || "idle").toLowerCase();
 
   if (action === "idle" || action === "ack") {
@@ -764,6 +966,9 @@ async function pollRelayOnce({ forceHeartbeat = false } = {}) {
     return st;
   }
 
+  // V4.6.0: Read-only scan of open Colab tabs to auto-bind pinned_notebook_url (NEVER reloads/closes/activates tabs!).
+  const pinCap = await capturePinnedNotebookFromOpenTabs(st, cfg);
+
   try {
     const res = await fetchCommandWithEtag(cfg, st.cmdEtag);
     st.relayOk = true;
@@ -781,8 +986,9 @@ async function pollRelayOnce({ forceHeartbeat = false } = {}) {
     }
 
     const elapsed = Date.now() - Number(st.lastHeartbeatMs || 0);
-    if (forceHeartbeat || elapsed >= HEARTBEAT_INTERVAL_MS) {
-      await pushHostStatus(cfg, st, forceHeartbeat ? "manual_ping" : "heartbeat");
+    if (forceHeartbeat || pinCap.captured || elapsed >= HEARTBEAT_INTERVAL_MS) {
+      const reason = forceHeartbeat ? "manual_ping" : (pinCap.captured ? "pinned_notebook_captured" : "heartbeat");
+      await pushHostStatus(cfg, st, reason);
       await saveState(st);
     }
   } catch (err) {
@@ -861,6 +1067,8 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onInstalle
       serialize(async () => {
         const cfg = await loadRelayConfig();
         const st = await loadState();
+        await capturePinnedNotebookFromOpenTabs(st, cfg);
+        const pinnedUrl = extractCanonicalDriveNotebookUrl(st.pinnedNotebookUrl);
         return {
           configured: Boolean(cfg),
           version: getRunningExtensionVersion(),
@@ -874,6 +1082,8 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onInstalle
           attempt: Number(st.attempt || 0),
           maxAttempts: Number(st.maxAttempts || 30),
           targetGpu: st.targetGpu || null,
+          pinnedNotebookUrl: pinnedUrl,
+          pinnedNotebookShort: formatPinnedNotebookShort(pinnedUrl),
           nextWaitSec: st.nextWaitSec ?? null,
           nextAttemptAt: st.nextAttemptAt || null,
           lastHeartbeatMs: st.lastHeartbeatMs || 0,
@@ -924,11 +1134,17 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onInstalle
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     STORAGE_KEY,
+    COLAB_CREATE_URL,
     SAFE_RELOAD_STATES,
     defaultState,
     getRunningExtensionVersion,
     canAutoReloadNow,
     checkDiskManifestForHotReload,
+    extractCanonicalDriveNotebookUrl,
+    formatPinnedNotebookShort,
+    resolveAcquireTargetUrl,
+    capturePinnedNotebookFromOpenTabs,
+    applyRemotePinnedNotebookConfig,
     ensureControlledColabTab,
     handleIncomingCommand,
     executeAcquireStep,

@@ -107,6 +107,38 @@ _DOM_SELECTOR_KEYS: tuple[str, ...] = (
     "extra_safety_selectors",
 )
 
+_CANONICAL_DRIVE_NOTEBOOK_RE = re.compile(
+    r"^https://colab\.research\.google\.com/drive/([A-Za-z0-9_-]{15,})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_pinned_notebook_url(raw: Any) -> str | None:
+    """Extract canonical ``https://colab.research.google.com/drive/<ID>?hl=en`` (never ``#create=true``)."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    m = _CANONICAL_DRIVE_NOTEBOOK_RE.match(s)
+    if not m:
+        return None
+    return f"https://colab.research.google.com/drive/{m.group(1)}?hl=en"
+
+
+def format_pinned_notebook_short(raw: Any) -> str | None:
+    """Format a compact UI label like ``/drive/1AbCdE...xYz9`` without exposing full URL clutter."""
+    canon = sanitize_pinned_notebook_url(raw)
+    if not canon:
+        return None
+    m = _CANONICAL_DRIVE_NOTEBOOK_RE.match(canon)
+    if not m:
+        return None
+    nid = m.group(1)
+    if len(nid) <= 12:
+        return f"/drive/{nid}"
+    return f"/drive/{nid[:6]}...{nid[-4:]}"
+
 
 def sanitize_dom_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Validate pure-JSON remote selector & timing config (100% MV3 CSP safe, zero eval)."""
@@ -132,6 +164,14 @@ def sanitize_dom_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                         cleaned.append(s)
             if cleaned or key in ("ignore_safety_selectors", "extra_safety_selectors"):
                 out[key] = cleaned
+    if "pinned_notebook_url" in raw:
+        raw_pin = raw["pinned_notebook_url"]
+        if raw_pin is None or (isinstance(raw_pin, str) and raw_pin.strip().lower() in ("", "reset", "clear", "none")):
+            out["pinned_notebook_url"] = ""
+        else:
+            canon_pin = sanitize_pinned_notebook_url(raw_pin)
+            if canon_pin:
+                out["pinned_notebook_url"] = canon_pin
     return out
 
 
@@ -228,7 +268,7 @@ def get_local_extension_version(root_dir: Path | None = None) -> str:
     data = read_json_safe(manifest_path, default=None)
     if isinstance(data, dict) and data.get("version"):
         return str(data["version"]).strip()
-    return "4.5.0"
+    return "4.6.0"
 
 
 def _sha256_utf8_hex(text: str) -> str:
@@ -612,6 +652,8 @@ def initial_host_status_payload() -> dict[str, Any]:
         "host_online": False,
         "heartbeat_at": None,
         "chrome_ua_short": None,
+        "pinned_notebook_url": None,
+        "pinned_notebook_short": None,
         "active_cmd_id": None,
         "state": "idle",
         "attempt": 0,
@@ -947,6 +989,9 @@ class GitHubRelayClient:
         base = initial_host_status_payload()
         if isinstance(data, dict):
             base.update(data)
+        pinned_url = sanitize_pinned_notebook_url(base.get("pinned_notebook_url"))
+        base["pinned_notebook_url"] = pinned_url
+        base["pinned_notebook_short"] = format_pinned_notebook_short(pinned_url)
         base["host_online"] = bool(is_heartbeat_fresh(base.get("heartbeat_at")))
         return base, not_mod
 
@@ -1447,10 +1492,10 @@ def _render_host_enable_ota_cmd() -> str:
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title Colab Pilot V4.5.0 - 一键开启主机全自动云端更新（以后永免传文件、免点刷新）
+title Colab Pilot V4.6.0 - 一键开启主机全自动云端更新（以后永免传文件、免点刷新）
 
 echo ============================================================================
-echo   Colab Pilot V4.5.0 — 一键开启主机全自动云端更新（OTA 闭环）
+echo   Colab Pilot V4.6.0 — 一键开启主机全自动云端更新（OTA 闭环）
 echo ============================================================================
 echo.
 echo   [开启后你将彻底告别手动更新！]
@@ -1468,7 +1513,7 @@ if not exist "%SRC_EXT%\manifest.json" (
     exit /b 1
 )
 if not exist "%SRC_OTA%\host_ota_updater.ps1" (
-    echo [错误] 未找到 ota\host_ota_updater.ps1，请使用 V4.5.0+ 重新生成的安装包！
+    echo [错误] 未找到 ota\host_ota_updater.ps1，请使用 V4.6.0+ 重新生成的安装包！
     pause
     exit /b 1
 )
@@ -1480,7 +1525,7 @@ if exist "D:\" (
 set "TARGET_EXT=%BASE_DIR%\chrome_extension"
 set "TARGET_OTA=%BASE_DIR%\ota"
 
-echo [步骤 1/3] 正在升级主机扩展到 V4.5.0 并安装云端自更新守护脚本...
+echo [步骤 1/3] 正在升级主机扩展到 V4.6.0 并安装云端自更新守护脚本...
 if not exist "%TARGET_EXT%" mkdir "%TARGET_EXT%"
 if not exist "%TARGET_OTA%" mkdir "%TARGET_OTA%"
 xcopy /E /I /Y /Q "%SRC_EXT%\*" "%TARGET_EXT%\" >nul
@@ -1506,7 +1551,7 @@ start "" wscript.exe //B //Nologo "%OTA_VBS%"
 echo   [完成] 已注册开机无黑框自启（HKCU\...\Run\ColabPilotHostOTA）并已在后台静默启动！
 echo.
 
-echo [步骤 3/3] 正在打开 Chrome 扩展管理页完成最后一次手工刷新升至 v4.5.0...
+echo [步骤 3/3] 正在打开 Chrome 扩展管理页完成最后一次手工刷新升至 v4.6.0...
 set "CHROME_EXE="
 if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
 if not defined CHROME_EXE if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
@@ -1517,11 +1562,11 @@ if defined CHROME_EXE (
 
 echo.
 echo ============================================================================
-echo   【最后一次动手：只需点一下刷新小圆圈升到 v4.5.0！】
+echo   【最后一次动手：只需点一下刷新小圆圈升到 v4.6.0！】
 echo ============================================================================
 echo.
 echo   在 Chrome 扩展页找到「Colab Pilot 主机代开卡助手」，点右下角【刷新】小圆圈：
-echo     - 确认版本号变为  4.5.0  后即可关闭远程桌面！
+echo     - 确认版本号变为  4.6.0  后即可关闭远程桌面！
 echo     - 从此以后，你永远不用再向主机传任何文件、也永远不用再点刷新按钮！
 echo.
 echo ============================================================================
@@ -1531,21 +1576,21 @@ endlocal
 
 
 def _render_host_installer_cmd() -> str:
-    """Generate pure-Windows zero-dependency one-click installer CMD for the host PC (V4.5.0 + Auto OTA)."""
+    """Generate pure-Windows zero-dependency one-click installer CMD for the host PC (V4.6.0 + Auto OTA)."""
     return r"""@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title Colab Pilot V4.5 - 主机真 Chrome 代开卡助手一键安装（只需做一次，内置全自动云端更新）
+title Colab Pilot V4.6 - 主机真 Chrome 代开卡助手一键安装（只需做一次，内置固定自动挂盘启动本与全自动云端更新）
 
 echo ============================================================================
-echo   Colab Pilot V4.5.0 — 主机真 Chrome 代开卡助手 · 一键傻瓜安装工具
+echo   Colab Pilot V4.6.0 — 主机真 Chrome 代开卡助手 · 一键傻瓜安装工具
 echo ============================================================================
 echo.
 echo   [特点]
 echo     - 全程使用你这台电脑的原装已登录 Chrome，0 换 IP、0 重新登录、0 爬虫指纹
 echo     - 闲时对 Google 零请求；收到你笔记本 :8765 指令才按真人节奏温和开卡
-echo     - V4.5.0 内置「同源 /tun/m/assignments 真卡验真 + 新轮次干净标签页 + 全自动云端热更新 (OTA)」
+echo     - V4.6.0 内置「自动锁定复用永久自动挂盘启动本（0 人工点击原生挂载 /content/drive）+ 全自动云端热更新 (OTA)」
 echo     - 只需在主机安装这一次，今后在笔记本发布新版，主机 1~2 分钟自动升级！
 echo.
 
@@ -1565,7 +1610,7 @@ if exist "D:\" (
 set "TARGET_DIR=%BASE_DIR%\chrome_extension"
 set "TARGET_OTA=%BASE_DIR%\ota"
 
-echo [步骤 1/5] 正在将 V4.5.0 扩展固定保存到安全目录（避免以后误删桌面安装包导致扩展失效）...
+echo [步骤 1/5] 正在将 V4.6.0 扩展固定保存到安全目录（避免以后误删桌面安装包导致扩展失效）...
 echo   目标目录: %TARGET_DIR%
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 xcopy /E /I /Y /Q "%SRC_EXT%\*" "%TARGET_DIR%\" >nul
@@ -1574,7 +1619,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo   [完成] V4.5.0 扩展与私人加密信箱配置已自动就位（无需填任何 Token 或端口）。
+echo   [完成] V4.6.0 扩展与私人加密信箱配置已自动就位（无需填任何 Token 或端口）。
 echo.
 
 echo [步骤 2/5] 正在安装无黑框全自动云端热更新守护（ColabPilotHostOTA）...
@@ -1636,8 +1681,8 @@ echo.
 echo   请在刚刚打开的 Chrome 窗口中依次操作：
 echo     1. 打开页面右上角的【开发者模式】开关
 echo     2. 点击左上角【加载已解压的扩展程序】，在弹窗顶部地址栏直接按 Ctrl+V 回车，然后点【选择文件夹】
-echo        （若以前已装过旧版，直接点插件卡片右下角的刷新小圆圈即可升到 4.5.0！）
-echo     3. 点一下 Chrome 右上角的「Colab Pilot 主机代开卡助手」图标，确认版本为 v4.5.0 且看到绿灯「已连接私人加密信箱」
+echo        （若以前已装过旧版，直接点插件卡片右下角的刷新小圆圈即可升到 4.6.0！）
+echo     3. 点一下 Chrome 右上角的「Colab Pilot 主机代开卡助手」图标，确认版本为 v4.6.0 且看到绿灯「已连接私人加密信箱」
 echo        （以后升级将由后台自动拉取并热重载，永远不用再手动传文件和点刷新！）
 echo.
 echo ============================================================================
@@ -1647,15 +1692,15 @@ endlocal
 
 
 def _render_host_hot_update_cmd() -> str:
-    """Generate a 5-second one-click in-place hot-update CMD that also activates full-auto OTA (V4.5.0)."""
+    """Generate a 5-second one-click in-place hot-update CMD that also activates full-auto OTA (V4.6.0)."""
     return r"""@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title Colab Pilot V4.5.0 - 一键热更新已装插件并开启全自动云端更新
+title Colab Pilot V4.6.0 - 一键热更新已装插件并开启全自动云端更新
 
 echo ============================================================================
-echo   Colab Pilot V4.5.0 — 一键覆盖热更新已装主机 Chrome 插件 + 开启自动 OTA
+echo   Colab Pilot V4.6.0 — 一键覆盖热更新已装主机 Chrome 插件 + 开启自动 OTA
 echo ============================================================================
 echo.
 
@@ -1676,7 +1721,7 @@ if exist "D:\" (
     echo [同步 1] 正在覆盖更新到: D:\ColabPilotHost\chrome_extension
     xcopy /E /I /Y /Q "%SRC_EXT%\*" "D:\ColabPilotHost\chrome_extension\" >nul
     if not errorlevel 1 (
-        echo   [完成] D:\ColabPilotHost\chrome_extension 已更新至 V4.5.0！
+        echo   [完成] D:\ColabPilotHost\chrome_extension 已更新至 V4.6.0！
         set "UPDATED_ANY=1"
     )
 )
@@ -1686,7 +1731,7 @@ if exist "%DST_L%" (
     echo [同步 2] 检测到备选目录，同时覆盖更新到: %DST_L%
     xcopy /E /I /Y /Q "%SRC_EXT%\*" "%DST_L%\" >nul
     if not errorlevel 1 (
-        echo   [完成] %DST_L% 已更新至 V4.5.0！
+        echo   [完成] %DST_L% 已更新至 V4.6.0！
         set "UPDATED_ANY=1"
     )
 ) else if "%UPDATED_ANY%"=="0" (
@@ -1694,7 +1739,7 @@ if exist "%DST_L%" (
     echo [同步 1] 正在覆盖更新到: %DST_L%
     xcopy /E /I /Y /Q "%SRC_EXT%\*" "%DST_L%\" >nul
     if not errorlevel 1 (
-        echo   [完成] %DST_L% 已更新至 V4.5.0！
+        echo   [完成] %DST_L% 已更新至 V4.6.0！
         set "UPDATED_ANY=1"
     )
 )
@@ -1731,7 +1776,7 @@ echo   在 Chrome 扩展页 (chrome://extensions/) 找到：
 echo     「Colab Pilot 主机代开卡助手」
 echo.
 echo   点一下卡片右下角那个小圆圈【刷新】图标，
-echo   确认版本号变成  4.5.0  即可立刻关闭远程桌面！
+echo   确认版本号变成  4.6.0  即可立刻关闭远程桌面！
 echo   （今后你在笔记本跑 colab-pilot host-bundle --publish，主机将自动无感升级！）
 echo.
 echo ============================================================================
@@ -1743,26 +1788,26 @@ endlocal
 def _render_host_readme_txt(repo: str, branch: str) -> str:
     return (
         "====================================================================\n"
-        "  Colab Pilot V4.5.0 — 主机真 Chrome 代开卡助手使用说明（全自动 OTA 版）\n"
+        "  Colab Pilot V4.6.0 — 主机真 Chrome 代开卡助手使用说明（自动挂盘 + OTA 版）\n"
         "====================================================================\n\n"
         "【这套工具做什么？】\n"
         "  你在自己的工作电脑（http://127.0.0.1:8765/）点「申请 A100/H100/L4」后，\n"
         "  会通过你私人的加密 GitHub 孤儿信箱通知主机原装已登录的 Chrome，\n"
         "  以真人节奏帮你点开 Colab 显卡；抢到后你的工作电脑会自动收编接管！\n\n"
-        "【V4.5.0 重磅升级：彻底根治陈旧标签页假连接 + 全自动云端更新！】\n"
-        "  1. 同源 /tun/m/assignments 真实例硬校验：上报 connected 前必须亲眼确认 Google\n"
-        "     后端返回真实活跃 VM 且界面不处于 Reconnect/Connect/Connecting 状态，零假报！\n"
-        "  2. 新轮次干净标签页隔离：每次新一轮申请或失败重试自动新建干净 Colab 页并关闭旧页。\n"
-        "  3. 全自动云端热更新守护（ColabPilotHostOTA）：纯 Windows 原生后台无黑框运行，\n"
-        "     每 90 秒带 ETag(304 零额度) 检查私人中继分支，HMAC-SHA256 验签写盘并空闲自动重载！\n\n"
-        "【已装过 4.2.0 旧版 → 开启全自动更新（最后一次动手！）】\n"
+        "【V4.6.0 重磅升级：永久自动挂盘启动本 + 0 人工点击原生挂载 /content/drive！】\n"
+        "  1. 固定启动本自动锁定（pinned_notebook_url）：启动/热重载时静默只读捕获当前已打开的\n"
+        "     /drive/<ID> 笔记本（绝不刷新或关闭正在跑任务的标签页），未来每次开新卡自动复用这本笔记，\n"
+        "     由 Google Colab 原生自动挂载 /content/drive，100% 零人工点击、零风控！\n"
+        "  2. 若该笔记某天被误删报 404 / Notebook not found，插件自动清空绑定并回退 #create=true 自愈。\n"
+        "  3. 同源 /tun/m/assignments 真实例硬校验 + 新轮次干净标签页隔离 + 全自动云端 OTA 热更新。\n\n"
+        "【已装过旧版 → 开启全自动更新（最后一次动手！）】\n"
         "  1. 把本文件夹覆盖复制到主机后，双击「一键开启主机全自动云端更新.cmd」。\n"
-        "  2. 在弹出的 chrome://extensions 页面点这最后一次刷新小圆圈升到 4.5.0。\n"
+        "  2. 在弹出的 chrome://extensions 页面点这最后一次刷新小圆圈升到 4.6.0。\n"
         "  3. 以后你在工作电脑跑 colab-pilot host-bundle --publish，主机 1~2 分钟全自动升级！\n\n"
         "【首次全新安装（只需 10 秒）】\n"
         "  1. 双击运行「一键安装主机代开卡助手.cmd」（自动安装扩展并开启全自动云端更新）。\n"
         "  2. 按窗口里的 3 行中文提示，在弹出的 Chrome 扩展页按 Ctrl+V 加载扩展。\n"
-        "  3. 点一下右上角扩展图标，看到 v4.5.0 与绿灯「已连接私人加密信箱」，即可关闭远控！\n\n"
+        "  3. 点一下右上角扩展图标，看到 v4.6.0 与绿灯「已连接私人加密信箱」，即可关闭远控！\n\n"
         f"【私人加密中继】仓库：{repo}（独立孤儿分支：{branch}，绝不触碰 main/master）\n"
         "【安全提示】请勿将本安装包文件夹分享给他人或上传到公开网盘/仓库。\n"
     )

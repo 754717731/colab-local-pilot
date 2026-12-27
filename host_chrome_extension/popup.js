@@ -45,6 +45,13 @@ function render(st) {
   $("st-state").textContent = st.paused ? "⏹ 已紧急暂停" : (STATE_LABELS[st.state] || st.state || "待命中");
   $("st-gpu").textContent = st.targetGpu || "–";
   $("st-attempt").textContent = `${st.attempt || 0} / ${st.maxAttempts || 30}`;
+  const pinnedEl = $("st-pinned");
+  if (pinnedEl) {
+    pinnedEl.textContent = st.pinnedNotebookShort
+      ? `📌 已绑定自动挂盘启动本: ${st.pinnedNotebookShort}`
+      : "待首次自动捕获（已开 Colab 页时静默读取）";
+    pinnedEl.title = st.pinnedNotebookUrl || "尚无已绑定的固定自动挂盘启动本";
+  }
   $("st-hb").textContent = st.lastHeartbeatMs ? fmtTime(st.lastHeartbeatMs) : "尚未发送";
   $("st-repo").textContent = st.repo ? `${st.repo} (${st.branch || "pilot-host-relay"})` : "请用一键包生成";
   $("st-msg").textContent = st.relayError ? `连接提示：${st.relayError}` : (st.lastMessage || "一切正常");

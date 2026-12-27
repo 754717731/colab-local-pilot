@@ -120,6 +120,8 @@ EXCLUDED_FILE_PATTERNS: tuple[str, ...] = EXCLUDED_ALWAYS_PATTERNS + EXCLUDED_SE
 ACTIVE_JOB_STATES: frozenset[str] = frozenset({"starting", "submitting", "running", "unpacking"})
 DEFAULT_DRIVE_SYNC_INTERVAL_SEC = 300
 DEFAULT_KERNEL_KEEPALIVE_SEC = 480
+DEFAULT_DRIVE_AUTO_MOUNT_WAIT_SEC = 20.0
+DEFAULT_DRIVE_AUTO_MOUNT_POLL_SEC = 3.0
 
 _BINARY_SKIP_CONTENT_SCAN_EXTS: frozenset[str] = frozenset(
     {
@@ -1292,6 +1294,53 @@ def build_detached_launch_snippet(job_id: str, remote_root: str = "/content/pilo
 # ---------------------------------------------------------------------------
 
 
+def build_drive_auto_mount_probe_script(
+    *,
+    wait_sec: float = DEFAULT_DRIVE_AUTO_MOUNT_WAIT_SEC,
+    poll_sec: float = DEFAULT_DRIVE_AUTO_MOUNT_POLL_SEC,
+) -> str:
+    """Build remote Python probe that waits up to ``wait_sec`` (polling every ``poll_sec``)
+    for Colab's native pinned-notebook auto-mount of ``/content/drive`` before falling back to ``drivemount``.
+
+    Only removes an empty local ``/content/drive`` placeholder AFTER the wait window expires
+    so an in-progress native FUSE mount is never disrupted.
+    """
+    safe_wait = max(0.0, min(60.0, float(wait_sec)))
+    safe_poll = max(0.1, min(10.0, float(poll_sec)))
+    return (
+        "import json, os, pathlib, time\n"
+        "mp = pathlib.Path('/content/drive')\n"
+        f"wait_max = {safe_wait!r}\n"
+        f"poll_iv = {safe_poll!r}\n"
+        "t0 = time.monotonic()\n"
+        "checks = 1\n"
+        "mounted = bool(os.path.ismount(str(mp)) and (mp / 'MyDrive').is_dir())\n"
+        "while not mounted and (time.monotonic() - t0) < wait_max:\n"
+        "    rem = wait_max - (time.monotonic() - t0)\n"
+        "    if rem <= 0:\n"
+        "        break\n"
+        "    time.sleep(min(poll_iv, rem))\n"
+        "    checks += 1\n"
+        "    mounted = bool(os.path.ismount(str(mp)) and (mp / 'MyDrive').is_dir())\n"
+        "waited_sec = round(time.monotonic() - t0, 2)\n"
+        "cleaned_empty = False\n"
+        "if not mounted and mp.exists() and mp.is_dir() and not os.path.ismount(str(mp)):\n"
+        "    try:\n"
+        "        if not any(mp.iterdir()):\n"
+        "            mp.rmdir()\n"
+        "            cleaned_empty = True\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print(json.dumps({\n"
+        "    'mounted': mounted,\n"
+        "    'cleaned_empty': cleaned_empty,\n"
+        "    'waited_sec': waited_sec,\n"
+        "    'checks': checks,\n"
+        "    'auto_mounted': bool(mounted and checks > 1),\n"
+        "}))\n"
+    )
+
+
 class JobManager:
     """Manages local metadata and remote submission/status/logs for cloud offline jobs."""
 
@@ -1361,9 +1410,12 @@ class JobManager:
         safe_drive_dir: str,
         job_id: str,
         run_env: dict[str, str],
+        auto_mount_wait_sec: float = DEFAULT_DRIVE_AUTO_MOUNT_WAIT_SEC,
+        auto_mount_poll_sec: float = DEFAULT_DRIVE_AUTO_MOUNT_POLL_SEC,
     ) -> dict[str, Any]:
-        """Step 1: check ismount('/content/drive') & clean empty local dir;
-        Step 2: auto-run ``colab drivemount`` if unmounted;
+        """Step 1: wait up to 20s (polling every 3s) for Colab's native pinned-notebook auto-mount
+        of ``/content/drive``; if mounted, pass immediately without calling ``colab.exe drivemount``;
+        Step 2: only if still unmounted after 20s, clean empty local dir and fall back to ``colab drivemount``;
         Step 3: re-verify ismount('/content/drive') + atomic write ``_mount_verified.json``.
         Hard gate: raises RuntimeError if FUSE mount is not genuinely active!
         """
@@ -1381,25 +1433,15 @@ class JobManager:
                         continue
             return {}
 
-        check_code = (
-            "import json, os, pathlib\n"
-            "mp = pathlib.Path('/content/drive')\n"
-            "mounted = bool(os.path.ismount(str(mp)) and (mp / 'MyDrive').is_dir())\n"
-            "cleaned_empty = False\n"
-            "if not mounted and mp.exists() and mp.is_dir() and not os.path.ismount(str(mp)):\n"
-            "    try:\n"
-            "        if not any(mp.iterdir()):\n"
-            "            mp.rmdir()\n"
-            "            cleaned_empty = True\n"
-            "    except OSError:\n"
-            "        pass\n"
-            "print(json.dumps({'mounted': mounted, 'cleaned_empty': cleaned_empty}))\n"
+        check_code = build_drive_auto_mount_probe_script(
+            wait_sec=auto_mount_wait_sec,
+            poll_sec=auto_mount_poll_sec,
         )
         chk1 = self.runner_fn(
-            [colab_exe, "exec", "-s", target_session, "--timeout", "25"],
+            [colab_exe, "exec", "-s", target_session, "--timeout", "45"],
             env=run_env,
             input_text=check_code,
-            timeout=45.0,
+            timeout=65.0,
         )
         info1 = _parse_json_line(chk1.stdout) if chk1.returncode == 0 else {}
         already_mounted = bool(info1.get("mounted"))
@@ -1468,6 +1510,9 @@ class JobManager:
             return {
                 "verified": True,
                 "mount_attempted": mount_attempted,
+                "native_auto_mounted": bool(already_mounted and not mount_attempted),
+                "waited_sec": info1.get("waited_sec"),
+                "probe_checks": info1.get("checks"),
                 "cleaned_empty": bool(info1.get("cleaned_empty")),
                 "probe_path": info2.get("probe_path") or f"/content/drive/MyDrive/{safe_drive_dir}/_mount_verified.json",
             }
@@ -1707,6 +1752,8 @@ class JobManager:
                 record["drive_mount_verified"] = True
                 record["drive_mount_probe_path"] = mount_info.get("probe_path")
                 record["drive_mount_auto_triggered"] = bool(mount_info.get("mount_attempted"))
+                record["drive_mount_native_auto"] = bool(mount_info.get("native_auto_mounted"))
+                record["drive_mount_wait_sec"] = mount_info.get("waited_sec")
             except Exception as exc:
                 record["state"] = "submit_failed"
                 record["drive_mount_verified"] = False
