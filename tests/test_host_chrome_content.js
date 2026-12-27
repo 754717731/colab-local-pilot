@@ -629,7 +629,83 @@ async function runTests() {
     console.log("PASS [12/12]: Capacity/downgrade dialog NEVER clicks OK/primary button; closes via cancel/Escape");
   }
 
-  console.log("ALL 12 HOST CHROME V4.2 SHADOW-DOM, MWC RADIO & CLOSURE TESTS PASSED!");
+  // Test 13 (V4.5 stale tab + same-origin /tun/m/assignments authoritative verification):
+  // A stale reclaimed tab with residual <colab-usage-bar> (RAM/Disk) + visible "Reconnect" button
+  // and empty /tun/m/assignments MUST NEVER report `connected`, MUST click "Reconnect", and ONLY
+  // reports `connected` once UI is genuinely connected AND /tun/m/assignments returns a real GPU!
+  {
+    const doc = new FakeDoc();
+    const connectHost = new FakeEl("colab-connect-button");
+    const connectSr = connectHost.attachFakeShadow();
+    const staleUsageBar = new FakeEl("colab-usage-bar", {}, "RAM 1.4 GB Disk 28 GB");
+    const toolbarBtn = new FakeEl("colab-toolbar-button", { id: "connect" });
+    const toolbarSr = toolbarBtn.attachFakeShadow();
+    const reconnectMdBtn = new FakeEl("md-text-button", { id: "button" }, "Reconnect");
+    toolbarSr.append(reconnectMdBtn);
+    connectSr.append(staleUsageBar, toolbarBtn);
+    doc.body.append(connectHost);
+
+    let backendAssignments = [];
+    const fetchCalls = [];
+    const fakeFetch = async (url, init) => {
+      fetchCalls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `)]}'\n${JSON.stringify({ assignments: backendAssignments })}`,
+      };
+    };
+
+    // 13a: Stale usage-bar + Reconnect button -> isAlreadyConnected MUST be false!
+    assert.strictEqual(content.hasDisconnectedOrTransitioningUi(doc), true, "Visible Reconnect must mark UI disconnected");
+    assert.strictEqual(content.isAlreadyConnected(doc), false, "Stale tab with Reconnect MUST NOT look connected");
+
+    // 13b: Chinese/Japanese Reconnect labels also strictly treated as disconnected!
+    reconnectMdBtn._text = "重新连接";
+    assert.strictEqual(content.isAlreadyConnected(doc), false, "重新连接 MUST NOT look connected");
+    reconnectMdBtn._text = "再接続";
+    assert.strictEqual(content.isAlreadyConnected(doc), false, "再接続 MUST NOT look connected");
+    reconnectMdBtn._text = "Reconnect";
+
+    // 13c: Even if Reconnect button is gone leaving ONLY stale usage-bar, empty /tun/m/assignments MUST reject!
+    toolbarBtn.style.display = "none";
+    assert.strictEqual(content.isAlreadyConnected(doc), true, "UI-only check sees residual usage-bar");
+    const emptyCheck = await content.verifyConnectedWithBackend(doc, { fetchFn: fakeFetch });
+    assert.strictEqual(emptyCheck.connected, false, "Empty /tun/m/assignments MUST NEVER report connected!");
+    assert.strictEqual(emptyCheck.reason, "no_backend_assignments");
+    assert.ok(fetchCalls.some((c) => String(c.url).includes("/tun/m/assignments?authuser=0")));
+    toolbarBtn.style.display = "block";
+
+    // 13d: clickConnectAndMonitor on stale tab with empty backend MUST click Reconnect and NEVER false-report connected!
+    const resEmpty = await content.clickConnectAndMonitor(
+      doc,
+      { hostname: "colab.research.google.com", href: "https://colab.research.google.com/drive/stale123" },
+      { ...fastOpts, connectTimeoutMs: 40, pollMs: 10, fetchFn: fakeFetch }
+    );
+    assert.strictEqual(resEmpty.ok, false, "MUST NEVER falsely report connected when /tun/m/assignments is empty!");
+    assert.strictEqual(resEmpty.reason, "connect_timeout");
+    assert.strictEqual(reconnectMdBtn.clickedCount, 1, "MUST click Reconnect button on stale reclaimed tab!");
+
+    // 13e: When clicking Reconnect actually allocates a real GPU VM (UI switches to RAM/Disk + backend returns A100),
+    // clickConnectAndMonitor succeeds and returns the verified backend assignment!
+    reconnectMdBtn._onClick = () => {
+      toolbarBtn.style.display = "none"; // Reconnect button replaced by connected usage bar
+      backendAssignments = [{ endpoint: "m-s-real-a100-v45", accelerator: "A100", variant: 1 }];
+    };
+    const resReal = await content.clickConnectAndMonitor(
+      doc,
+      { hostname: "colab.research.google.com", href: "https://colab.research.google.com/drive/stale123" },
+      { ...fastOpts, connectTimeoutMs: 100, pollMs: 10, fetchFn: fakeFetch }
+    );
+    assert.strictEqual(resReal.ok, true, "Must report connected once Reconnect triggers real backend A100 assignment");
+    assert.strictEqual(resReal.reason, "connected");
+    assert.strictEqual(reconnectMdBtn.clickedCount, 2, "Must click Reconnect to trigger real allocation");
+    assert.strictEqual(resReal.assignments.length, 1);
+    assert.strictEqual(resReal.assignments[0].endpoint, "m-s-real-a100-v45");
+    console.log("PASS [13/13]: V4.5 stale-tab Reconnect click + /tun/m/assignments authoritative verification");
+  }
+
+  console.log("ALL 13 HOST CHROME V4.5 SHADOW-DOM, MWC RADIO, CLOSURE & BACKEND VERIFICATION TESTS PASSED!");
 }
 
 runTests().catch((err) => {

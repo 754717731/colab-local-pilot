@@ -2366,10 +2366,10 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     assert (out_dir / "使用说明_只需做一次.txt").is_file()
     assert (out_dir / "chrome_extension" / "manifest.json").is_file()
     manifest_data = json.loads((out_dir / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest_data["version"] == "4.3.0"
+    assert manifest_data["version"] == "4.5.0"
     hot_txt = (out_dir / "一键热更新已装插件.cmd").read_text(encoding="utf-8")
     assert "D:\\ColabPilotHost\\chrome_extension" in hot_txt
-    assert "4.3.0" in hot_txt
+    assert "4.5.0" in hot_txt
     assert "ColabPilotHostOTA" in hot_txt
     ota_cmd_txt = (out_dir / "一键开启主机全自动云端更新.cmd").read_text(encoding="utf-8")
     assert "ColabPilotHostOTA" in ota_cmd_txt
@@ -2499,7 +2499,7 @@ def test_v42_host_relay_cpu_downgrade_auto_unassign_retry_and_baseline_protectio
     # (a) Wrong CPU was immediately unassigned; baseline L4 was 100% untouched!
     assert unassigned_eps == ["m-s-wrong-cpu-999"]
     assert [x.endpoint for x in cloud_list] == ["m-s-existing-baseline-l4"]
-    # (b) Controller did NOT get stuck in "connected" ("正在自动收编")!
+    # (b) Controller did NOT get stuck in "connected" ("正在自动收编") and immediately sent `close_tab`!
     assert snap1["state"] == "downgrade_rejected"
     assert snap1["active"] is True
     assert snap1["adopted_session"] is None
@@ -2507,25 +2507,27 @@ def test_v42_host_relay_cpu_downgrade_auto_unassign_retry_and_baseline_protectio
     assert snap1["next_attempt_at"] is not None
     assert "防降级止损" in snap1["last_message"]
     assert "CPU" in snap1["last_message"]
+    assert len(sent_commands) == 2
+    assert sent_commands[-1]["action"] == "close_tab"
 
-    # 3. Polling while still inside the 145s random wait MUST NOT revert state back to `connected`!
+    # 3. Polling while still inside the 145s random wait MUST NOT revert state back to `connected` or send premature acquire!
     now_clock[0] += 50.0
     snap_mid = ctrl.poll_once(force=True)
     assert snap_mid["state"] == "downgrade_rejected"
-    assert len(sent_commands) == 1  # Still waiting, no premature re-dispatch!
+    assert [c["action"] for c in sent_commands] == ["acquire", "close_tab"]
 
     # 4. Once 145s random wait elapses, controller automatically dispatches fresh acquire cmd_id with attempt_offset=2!
     now_clock[0] += 100.0
     snap2 = ctrl.poll_once(force=True)
     assert snap2["state"] == "dispatched"
-    assert len(sent_commands) == 2
-    assert sent_commands[-1]["action"] == "acquire"
+    assert [c["action"] for c in sent_commands] == ["acquire", "close_tab", "acquire"]
     assert sent_commands[-1]["gpu"] == "A100"
     assert sent_commands[-1]["attempt_offset"] == 2
+    assert sent_commands[-1]["fresh_tab"] is True
     cmd2 = sent_commands[-1]["cmd_id"]
     assert cmd2 != cmd1
 
-    # 5. Case 3: Phantom connect (>30s `connected` with 0 new assignments) MUST NOT hang forever!
+    # 5. Case 3: Phantom connect (>30s `connected` with 0 new assignments) MUST close dirty tab and NOT hang forever!
     remote_status["active_cmd_id"] = cmd2
     remote_status["state"] = "connected"
     remote_status["attempt"] = 3
@@ -2537,7 +2539,9 @@ def test_v42_host_relay_cpu_downgrade_auto_unassign_retry_and_baseline_protectio
     assert snap_p2["state"] == "waiting_random"
     assert snap_p2["active"] is True
     assert "假连接" in snap_p2["last_message"]
+    assert "close_tab" in snap_p2["last_message"]
     assert 120.0 <= snap_p2["next_wait_sec"] <= 180.0
+    assert sent_commands[-1]["action"] == "close_tab"
     assert unassigned_eps == ["m-s-wrong-cpu-999"]  # Baseline L4 still 100% untouched!
 
 
@@ -2555,7 +2559,7 @@ def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Pat
         fake_secret,
         forbidden_secrets=(fake_pat, fake_secret),
     )
-    assert payload["version"] == "4.3.0"
+    assert payload["version"] == "4.5.0"
     assert sorted(payload["files"].keys()) == sorted(relay.EXTENSION_RELEASE_FILES)
     assert "relay_config.json" not in payload["files"]
 
@@ -2618,7 +2622,7 @@ def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Pat
     )
     pub_res = client.publish_extension_release(payload)
     assert pub_res["ok"] is True
-    assert pub_res["version"] == "4.3.0"
+    assert pub_res["version"] == "4.5.0"
     assert pub_res["sha"] == "ota-sha-430"
     assert len(uploaded_payloads) == 1
     ok_up, reason_up = relay.verify_extension_release(uploaded_payloads[0], fake_secret)
@@ -3123,6 +3127,126 @@ def test_v44_monitor_active_job_stay_awake_10min_keepalive_and_reclaimed_reconci
     assert len(probe_calls) == 2
     assert jm.has_active_jobs() is False
     assert dash.should_stay_awake() is False
+
+
+def test_v45_host_relay_fake_connect_auto_close_tab_then_fresh_acquire(tmp_path: Path) -> None:
+    """V4.5: [假连接兜底] must immediately send `close_tab`, wait for host `idle` ack (or 35s grace)
+    plus the 120~180s random backoff, and only then dispatch the next clean `acquire` (`fresh_tab=True`).
+    Also verifies `clean_tab_first` pre-cleanup honors the 35s grace / immediate host `idle` ack gate.
+    """
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    sent_commands: list[dict] = []
+    now_clock = [2000.0]
+
+    remote_status = {
+        "host_online": True,
+        "extension_version": "4.2.0",
+        "heartbeat_at": cp.now_iso(),
+        "chrome_ua_short": "Chrome/159 Windows",
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "max_attempts": 10,
+        "target_gpu": None,
+        "next_wait_sec": None,
+        "next_attempt_at": None,
+        "last_message": "主机待命中",
+        "events": [],
+    }
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-v45-{len(sent_commands)+1}", "action": action, **kwargs}
+            sent_commands.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_status), False
+
+    ctrl = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: [],
+        adopt_fn=lambda **kw: {"session": "host-a100-real", "accelerator": "A100"},
+        clock=lambda: now_clock[0],
+        random_fn=lambda lo, hi: 135.0,
+        fake_connect_timeout_sec=30.0,
+        close_tab_wait_timeout_sec=35.0,
+    )
+
+    # 1. Start A100 acquire
+    code, res = ctrl.acquire({"gpu": "A100", "high_mem": False, "max_attempts": 10})
+    assert code == 200 and res["ok"] is True
+    assert sent_commands[-1]["action"] == "acquire"
+    assert sent_commands[-1]["fresh_tab"] is True
+    cmd1 = res["cmd_id"]
+
+    # 2. Host v4.2.0 falsely reports `connected` after 10s while Google backend has 0 assignments
+    remote_status["active_cmd_id"] = cmd1
+    remote_status["state"] = "connected"
+    remote_status["attempt"] = 1
+    snap_wait = ctrl.poll_once(force=True)
+    assert snap_wait["state"] == "connected"
+    assert len(sent_commands) == 1
+
+    # 3. After 31s with 0 assignments -> [假连接兜底] triggers AND immediately sends `close_tab`!
+    now_clock[0] += 31.0
+    snap_fake = ctrl.poll_once(force=True)
+    assert snap_fake["state"] == "waiting_random"
+    assert "假连接" in snap_fake["last_message"]
+    assert "close_tab" in snap_fake["last_message"]
+    assert [c["action"] for c in sent_commands] == ["acquire", "close_tab"]
+    close_cmd_id = sent_commands[-1]["cmd_id"]
+
+    # 4. Host Chrome consumes `close_tab` within 25s and reports `idle` -> controller records ack cleanly
+    now_clock[0] += 25.0
+    remote_status["active_cmd_id"] = close_cmd_id
+    remote_status["state"] = "idle"
+    snap_acked = ctrl.poll_once(force=True)
+    assert snap_acked["state"] == "waiting_random"  # Still honoring 135s anti-ban random wait
+    assert any("已确认关闭旧 Colab 标签页" in ev.get("message", "") for ev in snap_acked["events"])
+    assert [c["action"] for c in sent_commands] == ["acquire", "close_tab"]
+
+    # 5. Random 135s wait elapses -> controller dispatches next clean `acquire` (`fresh_tab=True`, attempt_offset=1)
+    now_clock[0] += 115.0
+    snap_next = ctrl.poll_once(force=True)
+    assert snap_next["state"] == "dispatched"
+    assert [c["action"] for c in sent_commands] == ["acquire", "close_tab", "acquire"]
+    assert sent_commands[-1]["fresh_tab"] is True
+    assert sent_commands[-1]["attempt_offset"] == 1
+
+    # 6. Verify `clean_tab_first=True` holds acquire until host acks `idle` OR 35s grace elapses!
+    c_clean, r_clean = ctrl.acquire({"gpu": "A100", "high_mem": False, "clean_tab_first": True})
+    assert c_clean == 200 and r_clean["ok"] is True and r_clean["cleaning_tab_first"] is True
+    assert sent_commands[-1]["action"] == "close_tab"
+    pre_close_id = sent_commands[-1]["cmd_id"]
+    remote_status["active_cmd_id"] = "still-old-cmd"
+    remote_status["state"] = "connected"
+
+    # At +15s (<35s, unacked): MUST NOT overwrite `close_tab` yet!
+    now_clock[0] += 15.0
+    snap_hold = ctrl.poll_once(force=True)
+    assert snap_hold["state"] == "cleaning_tab"
+    assert sent_commands[-1]["action"] == "close_tab"
+
+    # At +20s, host confirms `idle` for pre_close_id -> IMMEDIATELY dispatches fresh `acquire`!
+    now_clock[0] += 5.0
+    remote_status["active_cmd_id"] = pre_close_id
+    remote_status["state"] = "idle"
+    snap_go = ctrl.poll_once(force=True)
+    assert snap_go["state"] == "dispatched"
+    assert sent_commands[-1]["action"] == "acquire"
+    assert sent_commands[-1]["fresh_tab"] is True
+    assert sent_commands[-1]["attempt_offset"] == 0
+
 
 
 

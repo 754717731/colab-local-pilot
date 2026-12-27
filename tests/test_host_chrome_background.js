@@ -19,6 +19,12 @@ function createChromeEnv({ runningVersion = "4.2.0", diskVersion = "4.2.0" } = {
   let reloadCount = 0;
   const statusPushes = [];
 
+  const createdTabs = [];
+  const removedTabIds = [];
+  const updatedTabs = [];
+  const liveTabs = new Map();
+  let nextTabId = 100;
+
   const env = {
     runningVersion,
     diskVersion,
@@ -27,6 +33,10 @@ function createChromeEnv({ runningVersion = "4.2.0", diskVersion = "4.2.0" } = {
     },
     statusPushes,
     store,
+    createdTabs,
+    removedTabIds,
+    updatedTabs,
+    liveTabs,
   };
 
   globalThis.chrome = {
@@ -49,6 +59,29 @@ function createChromeEnv({ runningVersion = "4.2.0", diskVersion = "4.2.0" } = {
       get: async () => null,
       create: async () => {},
       clear: async () => true,
+    },
+    tabs: {
+      create: async (opts) => {
+        const tab = { id: nextTabId++, url: opts.url, status: "complete", active: Boolean(opts.active) };
+        liveTabs.set(tab.id, tab);
+        createdTabs.push(tab);
+        return tab;
+      },
+      get: async (tabId) => {
+        if (!liveTabs.has(tabId)) throw new Error("Tab not found");
+        return liveTabs.get(tabId);
+      },
+      update: async (tabId, opts) => {
+        const cur = liveTabs.get(tabId);
+        if (!cur) throw new Error("Tab not found");
+        Object.assign(cur, opts);
+        updatedTabs.push({ tabId, opts });
+        return cur;
+      },
+      remove: async (tabId) => {
+        removedTabIds.push(tabId);
+        liveTabs.delete(tabId);
+      },
     },
   };
 
@@ -157,7 +190,31 @@ async function runTests() {
     console.log("PASS [3/3]: Busy selecting_gpu state defers reload safely and reloads once idle");
   }
 
-  console.log("ALL 3 HOST CHROME V4.3 BACKGROUND OTA AUTO-RELOAD TESTS PASSED!");
+  // Test 4 (V4.5): New acquire / retry opens brand-new clean Colab tab FIRST then closes stale tab;
+  // warm_t4_first hot-switch (forceFresh=false) keeps the existing tab intact!
+  {
+    const env = createChromeEnv({ runningVersion: "4.5.0", diskVersion: "4.5.0" });
+    bg._resetTestState();
+    env.liveTabs.set(42, { id: 42, url: "https://colab.research.google.com/drive/stale-session", status: "complete" });
+    const st = { ...bg.defaultState(), controlledTabId: 42 };
+
+    // 4a: forceFresh=true -> creates fresh tab first (id=100), then removes stale tab 42!
+    const freshRes = await bg.ensureControlledColabTab(st, { forceFresh: true });
+    assert.strictEqual(freshRes.tabId, 100, "Must create a brand-new clean Colab tab");
+    assert.strictEqual(st.controlledTabId, 100);
+    assert.deepStrictEqual(env.removedTabIds, [42], "Must close the old stale controlled tab after creating new one");
+    assert.strictEqual(env.createdTabs.length, 1);
+    assert.ok(env.createdTabs[0].url.includes("notebook?hl=en#create=true"));
+
+    // 4b: forceFresh=false (during warm_t4_first hot-switch) -> reuses tab 100 without closing it
+    const reuseRes = await bg.ensureControlledColabTab(st, { forceFresh: false });
+    assert.strictEqual(reuseRes.tabId, 100, "Warm T4 hot-switch must reuse the warmed tab");
+    assert.strictEqual(env.createdTabs.length, 1, "Must not spawn extra tabs during warm_t4_first");
+    assert.deepStrictEqual(env.removedTabIds, [42], "Must not close warmed tab");
+    console.log("PASS [4/4]: V4.5 fresh tab replaces stale Colab tab cleanly while preserving warm_t4_first reuse");
+  }
+
+  console.log("ALL 4 HOST CHROME V4.5 BACKGROUND OTA & CLEAN-TAB TESTS PASSED!");
 }
 
 runTests().catch((err) => {

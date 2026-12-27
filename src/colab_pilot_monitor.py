@@ -1292,13 +1292,16 @@ class WatchProcessManager:
 class HostRelayController:
     """Thread-safe controller bridging local :8765 console <-> GitHub orphan relay <-> host Chrome.
 
-    V4.2 authoritative verification & anti-downgrade loop:
+    V4.5 authoritative verification, anti-downgrade & remote stale-tab self-healing loop:
       - Snapshots ``baseline_endpoints`` before task start so pre-existing cloud sessions are NEVER touched.
       - Verifies every brand-new assignment against ``target_gpu`` (and optional ``fallback_gpu``).
       - Matching real GPU -> auto-adopt + ``nvidia-smi`` probe + send ``idle`` ack to host + alert!
       - Wrong GPU / CPU (``NONE``) -> IMMEDIATELY ``unassign`` the new wrong instance (NEVER baseline!),
-        record clear stop-loss log, and auto-requeue after 120~180s random delay (NEVER stuck in "正在自动收编").
-      - Phantom connect (>30s ``connected`` with 0 new assignments) -> auto-requeue after 120~180s random delay.
+        immediately send ``close_tab`` to close the dirty Colab tab on host Chrome (works even on v4.2.0!),
+        wait for host ``idle`` confirmation (or 35s grace) within the 120~180s random delay, then dispatch a
+        clean ``acquire`` (``fresh_tab=True``).
+      - Phantom connect (>30s ``connected`` with 0 new assignments) -> IMMEDIATELY send ``close_tab`` so
+        host Chrome destroys the stale reclaimed-session tab and opens a brand-new notebook on next round!
     """
 
     def __init__(
@@ -1315,6 +1318,7 @@ class HostRelayController:
         clock: Callable[[], float] | None = None,
         random_fn: Callable[[float, float], float] | None = None,
         fake_connect_timeout_sec: float = 30.0,
+        close_tab_wait_timeout_sec: float = 35.0,
     ) -> None:
         self.root_dir = (root_dir or PROJECT_ROOT).resolve()
         self._lock = threading.Lock()
@@ -1328,6 +1332,7 @@ class HostRelayController:
         self._clock = clock or time.monotonic
         self._random_fn = random_fn or random.uniform
         self._fake_connect_timeout_sec = max(1.0, float(fake_connect_timeout_sec))
+        self._close_tab_wait_timeout_sec = max(1.0, float(close_tab_wait_timeout_sec))
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1337,6 +1342,10 @@ class HostRelayController:
         self._unassigned_bad_endpoints: set[str] = set()
         self._connected_since_mono: float | None = None
         self._retry_due_mono: float | None = None
+        self._pending_close_tab_cmd_id: str | None = None
+        self._close_tab_sent_mono: float | None = None
+        self._close_tab_acked: bool = False
+        self._dirty_tab_suspected: bool = False
         self._last_dom_config: dict[str, Any] | None = None
         self._notified_human_cmd_id: str | None = None
 
@@ -1449,6 +1458,8 @@ class HostRelayController:
         high_mem_clamped = bool(req_high_mem and not high_mem)
         warm_t4_first = bool(params.get("warm_t4_first", False)) and gpu != "T4"
         desktop_notify = bool(params.get("desktop_notify", True))
+        fresh_tab = bool(params.get("fresh_tab", True))
+        clean_tab_first = bool(params.get("clean_tab_first", False))
 
         def _opt_int(val: Any) -> int | None:
             if val is None or str(val).strip() == "":
@@ -1492,6 +1503,71 @@ class HostRelayController:
         else:
             eff_dom_cfg = base_dom_cfg
 
+        with self._lock:
+            need_pre_close = clean_tab_first or self._dirty_tab_suspected
+
+        now = _now_iso()
+        now_m = self._clock()
+        if need_pre_close:
+            try:
+                close_cmd = client.write_command("close_tab", gpu=gpu)
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"清理主机旧标签页失败：{_redact(str(exc))}"}
+            msg = (
+                f"检测到上一轮可能残留旧 Colab 标签页，已先下发 close_tab 远程关闭旧页"
+                f"（等待主机确认待机或最多 {int(self._close_tab_wait_timeout_sec)} 秒后自动开启全新页面申请 {gpu}）..."
+            )
+            with self._lock:
+                self._baseline_endpoints = set(pre_eps)
+                self._pre_endpoints = self._baseline_endpoints
+                self._unassigned_bad_endpoints = set()
+                self._connected_since_mono = None
+                self._pending_close_tab_cmd_id = close_cmd["cmd_id"]
+                self._close_tab_sent_mono = now_m
+                self._close_tab_acked = False
+                self._retry_due_mono = now_m
+                self._last_dom_config = dict(eff_dom_cfg)
+                self._state_data.update(
+                    {
+                        "active": True,
+                        "active_cmd_id": close_cmd["cmd_id"],
+                        "state": "cleaning_tab",
+                        "attempt": 0,
+                        "max_attempts": max_attempts,
+                        "target_gpu": gpu,
+                        "fallback_gpu": fallback_gpu,
+                        "high_mem": high_mem,
+                        "warm_t4_first": warm_t4_first,
+                        "fresh_tab": fresh_tab,
+                        "min_interval_sec": lo,
+                        "max_interval_sec": hi,
+                        "next_wait_sec": None,
+                        "next_attempt_at": None,
+                        "last_message": msg,
+                        "adopted_session": None,
+                        "adopted_endpoint": None,
+                        "nvidia_smi": None,
+                        "desktop_notify": desktop_notify,
+                        "last_error": None,
+                        "events": [{"at": now, "state": "cleaning_tab", "attempt": 0, "message": msg}],
+                    }
+                )
+            self._wake_event.set()
+            return 200, {
+                "ok": True,
+                "cmd_id": close_cmd["cmd_id"],
+                "cleaning_tab_first": True,
+                "gpu": gpu,
+                "high_mem": high_mem,
+                "high_mem_clamped": high_mem_clamped,
+                "warm_t4_first": warm_t4_first,
+                "fresh_tab": fresh_tab,
+                "min_interval_sec": lo,
+                "max_interval_sec": hi,
+                "interval_clamped": interval_clamped,
+                "host_relay": self.snapshot(),
+            }
+
         try:
             cmd = client.write_command(
                 "acquire",
@@ -1502,11 +1578,11 @@ class HostRelayController:
                 max_interval_sec=hi,
                 max_attempts=max_attempts,
                 dom_config=eff_dom_cfg,
+                fresh_tab=fresh_tab,
             )
         except Exception as exc:
             return 502, {"ok": False, "error": f"向主机 Chrome 下发开卡指令失败：{_redact(str(exc))}"}
 
-        now = _now_iso()
         msg = (
             f"已通过私人加密信箱通知主机真 Chrome 代开 {gpu}"
             f"{'（高内存）' if high_mem else ''}"
@@ -1518,6 +1594,10 @@ class HostRelayController:
             self._unassigned_bad_endpoints = set()
             self._connected_since_mono = None
             self._retry_due_mono = None
+            self._pending_close_tab_cmd_id = None
+            self._close_tab_sent_mono = None
+            self._close_tab_acked = False
+            self._dirty_tab_suspected = False
             self._last_dom_config = dict(eff_dom_cfg)
             self._state_data.update(
                 {
@@ -1530,6 +1610,7 @@ class HostRelayController:
                     "fallback_gpu": fallback_gpu,
                     "high_mem": high_mem,
                     "warm_t4_first": warm_t4_first,
+                    "fresh_tab": fresh_tab,
                     "min_interval_sec": lo,
                     "max_interval_sec": hi,
                     "next_wait_sec": None,
@@ -1551,6 +1632,7 @@ class HostRelayController:
             "high_mem": high_mem,
             "high_mem_clamped": high_mem_clamped,
             "warm_t4_first": warm_t4_first,
+            "fresh_tab": fresh_tab,
             "min_interval_sec": lo,
             "max_interval_sec": hi,
             "interval_clamped": interval_clamped,
@@ -1560,18 +1642,39 @@ class HostRelayController:
     def cancel(self, *, close_tab: bool = False) -> tuple[int, dict[str, Any]]:
         client = self._get_client(auto_init=False)
         action = "close_tab" if close_tab else "cancel"
+        sent_cmd: dict[str, Any] | None = None
         if client is not None:
             try:
-                client.write_command(action, gpu=self._state_data.get("target_gpu") or "A100")
+                sent_cmd = client.write_command(action, gpu=self._state_data.get("target_gpu") or "A100")
             except Exception as exc:
                 return 502, {"ok": False, "error": f"发送取消指令失败：{_redact(str(exc))}"}
 
         now = _now_iso()
-        msg = "已向主机 Chrome 发送停止/取消指令（已开启的云端显卡完全不受影响）。"
+        now_m = self._clock()
+        msg = (
+            "已向主机 Chrome 发送远程关闭旧 Colab 标签页指令（close_tab），等待主机回到零请求待机状态（现有已开启的云端显卡完全不受影响）。"
+            if close_tab
+            else "已向主机 Chrome 发送停止/取消指令（已开启的云端显卡完全不受影响）。"
+        )
         with self._lock:
+            was_active = bool(self._state_data.get("active"))
+            prev_state = str(self._state_data.get("state") or "")
             self._connected_since_mono = None
             self._retry_due_mono = None
             self._unassigned_bad_endpoints.clear()
+            if close_tab:
+                self._dirty_tab_suspected = False
+                self._pending_close_tab_cmd_id = sent_cmd.get("cmd_id") if isinstance(sent_cmd, dict) else None
+                self._close_tab_sent_mono = now_m
+                self._close_tab_acked = False
+                if isinstance(sent_cmd, dict) and sent_cmd.get("cmd_id"):
+                    self._state_data["active_cmd_id"] = sent_cmd["cmd_id"]
+            else:
+                self._pending_close_tab_cmd_id = None
+                self._close_tab_sent_mono = None
+                self._close_tab_acked = False
+                if was_active or prev_state in ("connected", "selecting_gpu", "opening_tab", "waiting_random", "downgrade_rejected"):
+                    self._dirty_tab_suspected = True
             self._state_data["active"] = False
             self._state_data["state"] = "cancelled"
             self._state_data["next_wait_sec"] = None
@@ -1581,7 +1684,12 @@ class HostRelayController:
             evs.append({"at": now, "state": "cancelled", "attempt": int(self._state_data.get("attempt") or 0), "message": msg})
             self._state_data["events"] = evs
         self._wake_event.set()
-        return 200, {"ok": True, "host_relay": self.snapshot()}
+        return 200, {
+            "ok": True,
+            "action": action,
+            "cmd_id": sent_cmd.get("cmd_id") if isinstance(sent_cmd, dict) else None,
+            "host_relay": self.snapshot(),
+        }
 
     def get_dom_config(self) -> tuple[int, dict[str, Any]]:
         from colab_pilot_relay import load_dom_config
@@ -1631,6 +1739,7 @@ class HostRelayController:
         reason_prefix: str,
         state_name: str,
         now_m: float,
+        close_dirty_tab: bool = True,
     ) -> None:
         now_iso_str = _now_iso()
         with self._lock:
@@ -1639,10 +1748,38 @@ class HostRelayController:
             lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
             hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
             target_gpu = str(self._state_data.get("target_gpu") or "A100").upper()
+
+        # V4.5 remote self-healing: immediately send `close_tab` BEFORE scheduling the next acquire so even
+        # a host running v4.2.0 destroys the stale reclaimed-session tab and opens a brand-new notebook!
+        close_cmd_id: str | None = None
+        close_err: str | None = None
+        if close_dirty_tab and client is not None:
+            try:
+                close_cmd = client.write_command("close_tab", gpu=target_gpu)
+                close_cmd_id = close_cmd.get("cmd_id") if isinstance(close_cmd, dict) else None
+            except Exception as exc:
+                close_err = _redact(str(exc))
+
+        close_note = (
+            "，已立即下发 close_tab 远程关闭主机旧标签页"
+            if close_cmd_id
+            else (f"，尝试下发 close_tab 异常（{close_err}）" if close_err else "")
+        )
+
+        with self._lock:
             self._connected_since_mono = None
+            self._dirty_tab_suspected = True
+            if close_cmd_id:
+                self._pending_close_tab_cmd_id = close_cmd_id
+                self._close_tab_sent_mono = now_m
+                self._close_tab_acked = False
+            else:
+                self._pending_close_tab_cmd_id = None
+                self._close_tab_sent_mono = None
+                self._close_tab_acked = False
 
             if attempt >= max_attempts:
-                msg = f"{reason_prefix}；已达最大尝试次数 {max_attempts}，安全收工。"
+                msg = f"{reason_prefix}{close_note}；已达最大尝试次数 {max_attempts}，安全收工。"
                 self._retry_due_mono = None
                 self._state_data.update(
                     {
@@ -1665,7 +1802,9 @@ class HostRelayController:
                 next_at = (
                     datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=wait_sec)
                 ).isoformat()
-                msg = f"{reason_prefix}，随机等待 {wait_sec:.0f} 秒后继续第 {attempt + 1}/{max_attempts} 轮申请..."
+                msg = (
+                    f"{reason_prefix}{close_note}，随机等待 {wait_sec:.0f} 秒后以全新干净页面继续第 {attempt + 1}/{max_attempts} 轮申请..."
+                )
                 self._state_data.update(
                     {
                         "active": True,
@@ -1681,7 +1820,8 @@ class HostRelayController:
                 self._state_data["events"] = evs
                 exhausted = False
 
-        if exhausted and client is not None:
+        # Avoid overwriting the `close_tab` command we just wrote (close_tab already returns host to idle).
+        if exhausted and client is not None and not close_cmd_id:
             try:
                 client.write_command("idle", gpu=target_gpu)
             except Exception:
@@ -1692,10 +1832,11 @@ class HostRelayController:
             target_gpu = str(self._state_data.get("target_gpu") or "A100").upper()
             high_mem = bool(self._state_data.get("high_mem", False))
             warm_t4_first = bool(self._state_data.get("warm_t4_first", False))
+            fresh_tab = bool(self._state_data.get("fresh_tab", True))
             lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
             hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
             max_attempts = max(1, int(self._state_data.get("max_attempts") or 30))
-            attempt = max(1, int(self._state_data.get("attempt") or 1))
+            attempt = max(0, int(self._state_data.get("attempt") or 0))
             dom_cfg = dict(self._last_dom_config) if isinstance(self._last_dom_config, dict) else None
 
         try:
@@ -1709,6 +1850,7 @@ class HostRelayController:
                 max_attempts=max_attempts,
                 dom_config=dom_cfg,
                 attempt_offset=attempt,
+                fresh_tab=fresh_tab,
             )
         except Exception as exc:
             with self._lock:
@@ -1718,10 +1860,18 @@ class HostRelayController:
             return
 
         now_iso_str = _now_iso()
-        msg = f"随机等待结束，已向主机 Chrome 重新下发第 {attempt + 1}/{max_attempts} 轮申请 {target_gpu} 指令..."
+        msg = (
+            f"旧标签页清理完成，已向主机 Chrome 下发全新页面申请 {target_gpu} 指令（第 1/{max_attempts} 轮）..."
+            if attempt == 0
+            else f"随机等待结束，已向主机 Chrome 重新下发第 {attempt + 1}/{max_attempts} 轮申请 {target_gpu} 指令..."
+        )
         with self._lock:
             self._retry_due_mono = None
             self._connected_since_mono = None
+            self._pending_close_tab_cmd_id = None
+            self._close_tab_sent_mono = None
+            self._close_tab_acked = False
+            self._dirty_tab_suspected = False
             self._state_data.update(
                 {
                     "active": True,
@@ -1820,6 +1970,10 @@ class HostRelayController:
                 desktop_notify = bool(self._state_data.get("desktop_notify", True))
                 self._connected_since_mono = None
                 self._retry_due_mono = None
+                self._pending_close_tab_cmd_id = None
+                self._close_tab_sent_mono = None
+                self._close_tab_acked = False
+                self._dirty_tab_suspected = False
                 self._state_data.update(
                     {
                         "active": False,
@@ -1906,10 +2060,11 @@ class HostRelayController:
                 reason_prefix=reason_prefix,
                 state_name="downgrade_rejected",
                 now_m=now_val,
+                close_dirty_tab=True,
             )
             return None
 
-        # Case 3: Host reported `connected` for >30s with ZERO new assignments -> phantom connect, auto-retry!
+        # Case 3: Host reported `connected` for >30s with ZERO new assignments -> phantom connect, close dirty tab & auto-retry!
         if host_reports_connected:
             with self._lock:
                 if self._connected_since_mono is None:
@@ -1924,6 +2079,7 @@ class HostRelayController:
                     ),
                     state_name="waiting_random",
                     now_m=now_val,
+                    close_dirty_tab=True,
                 )
         return None
 
@@ -1936,27 +2092,60 @@ class HostRelayController:
             return self.snapshot()
         self._last_poll_mono = now_m
 
-        # Check if a local anti-downgrade / fake-connect random wait has elapsed and is ready to re-dispatch
+        # Check if a local anti-downgrade / fake-connect random wait (or pre-close_tab cleanup) is active
         with self._lock:
             pending_active = bool(self._state_data.get("active"))
             retry_due = self._retry_due_mono
+            pending_close_id = self._pending_close_tab_cmd_id
+            close_sent_mono = self._close_tab_sent_mono
+            close_acked = self._close_tab_acked
+
         if pending_active and retry_due is not None:
+            # Refresh host heartbeat metadata & check whether host Chrome has consumed `close_tab` -> `idle`
+            if now_m < retry_due or (pending_close_id is not None and not close_acked):
+                try:
+                    hs_meta, _ = client.read_host_status(use_etag=not force)
+                    with self._lock:
+                        self._state_data["host_online"] = bool(hs_meta.get("host_online"))
+                        if hs_meta.get("extension_version"):
+                            self._state_data["extension_version"] = hs_meta.get("extension_version")
+                        self._state_data["heartbeat_at"] = hs_meta.get("heartbeat_at")
+                        self._state_data["chrome_ua_short"] = hs_meta.get("chrome_ua_short")
+                        self._state_data["last_error"] = None
+                        if (
+                            self._pending_close_tab_cmd_id
+                            and not self._close_tab_acked
+                            and hs_meta.get("active_cmd_id") == self._pending_close_tab_cmd_id
+                            and str(hs_meta.get("state") or "") == "idle"
+                        ):
+                            self._close_tab_acked = True
+                            self._dirty_tab_suspected = False
+                            close_acked = True
+                            ack_msg = "主机 Chrome 已确认关闭旧 Colab 标签页并回到待机态，将在倒计时结束后开启全新空白页申请。"
+                            evs = list(self._state_data.get("events") or [])[-14:]
+                            evs.append(
+                                {
+                                    "at": _now_iso(),
+                                    "state": str(self._state_data.get("state") or "waiting_random"),
+                                    "attempt": int(self._state_data.get("attempt") or 0),
+                                    "message": ack_msg,
+                                }
+                            )
+                            self._state_data["events"] = evs
+                except Exception as exc:
+                    with self._lock:
+                        self._state_data["last_error"] = _redact(str(exc))
+
             if now_m >= retry_due:
-                self._dispatch_next_retry_command(client)
-                return self.snapshot()
-            # Still inside 120~180s local random wait: refresh host heartbeat metadata only without overwriting countdown
-            try:
-                hs_meta, _ = client.read_host_status(use_etag=not force)
-                with self._lock:
-                    self._state_data["host_online"] = bool(hs_meta.get("host_online"))
-                    if hs_meta.get("extension_version"):
-                        self._state_data["extension_version"] = hs_meta.get("extension_version")
-                    self._state_data["heartbeat_at"] = hs_meta.get("heartbeat_at")
-                    self._state_data["chrome_ua_short"] = hs_meta.get("chrome_ua_short")
-                    self._state_data["last_error"] = None
-            except Exception as exc:
-                with self._lock:
-                    self._state_data["last_error"] = _redact(str(exc))
+                # Never overwrite `close_tab` in command.json until host confirms `idle` OR 35s grace passes
+                waiting_for_close = (
+                    pending_close_id is not None
+                    and not close_acked
+                    and close_sent_mono is not None
+                    and (now_m - close_sent_mono) < self._close_tab_wait_timeout_sec
+                )
+                if not waiting_for_close:
+                    self._dispatch_next_retry_command(client)
             return self.snapshot()
 
         try:

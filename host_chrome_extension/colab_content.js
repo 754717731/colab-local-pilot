@@ -1,20 +1,18 @@
 "use strict";
 
 /**
- * Colab Pilot V4.2 — Live-Verified Shadow-DOM + MWC Radio + Closure UI Engine (EN/ZH/JA)
+ * Colab Pilot V4.5 — Live-Verified Shadow-DOM + MWC Radio + Closure UI + Same-Origin Backend Verification Engine (EN/ZH/JA)
  *
- * Key V4.2 fixes (verified on live 2026 Google Colab DOM):
- *  1. Material Web (`<mwc-radio>` / `<md-radio>`) shadow-input activation (`innerInput.click()`,
- *     `simulateRealMouseClick(innerInput)`, `<label>` click, and composed `change` fallback)
- *     with MANDATORY pre-Save verification (`targetRadio.checked === true && cpuRadio.checked === false`).
- *     If the target GPU radio cannot be selected, NEVER clicks Save or Connect — immediately
- *     cancels and returns `radio_not_selectable` with a full hardware-option X-Ray snapshot!
- *  2. Zero false positives on Colab's built-in invisible reCAPTCHA Enterprise badge
- *     (.grecaptcha-badge, recaptcha/api2|enterprise/anchor, hidden/offscreen bframe).
- *  3. Strict anti-downgrade capacity dialog handler: NEVER clicks OK / primary / "Connect without GPU"
- *     buttons; ONLY clicks Cancel/Close or dismisses via Escape / `dialog.close('cancel')`.
- *  4. Full Closure Library (`goog.ui.MenuButton` / `goog.ui.MenuItem`) pointer+mouse click sequence
- *     + 30s Colab toolbar readiness wait + pure-JSON remote `dom_config` hot-tuning.
+ * Key V4.5 fixes (eliminating stale-tab phantom connects):
+ *  1. Authoritative same-origin `/tun/m/assignments?authuser=0` check BEFORE ever reporting `connected`:
+ *     even if a stale tab still carries residual `colab-usage-bar` (`RAM / Disk`) DOM from an earlier
+ *     reclaimed VM, `connected` is NEVER returned while backend `assignments` is empty.
+ *  2. Full `Reconnect / 重新连接 / 再接続` button detection & disconnected/transitioning UI guard:
+ *     whenever `Connect / Reconnect / Connecting / Initializing / Allocating` is visible, `isAlreadyConnected()`
+ *     strictly returns `false` and clicks the Connect/Reconnect button instead of falsely succeeding.
+ *  3. Material Web (`<mwc-radio>` / `<md-radio>`) shadow-input activation with MANDATORY pre-Save verification
+ *     (`targetRadio.checked === true && cpuRadio.checked === false`), invisible reCAPTCHA Enterprise badge exclusion,
+ *     strict anti-downgrade Cancel-only capacity dismissal, and Closure pointer+mouse click sequences.
  */
 
 (function initColabPilotContent(globalScope) {
@@ -35,6 +33,13 @@
     /verify\s+it['’]?s\s+you|unusual\s+traffic|i['’]?m\s+not\s+a\s+robot|complete\s+the\s+captcha|进行人机验证|人机身份验证|确认是您本人|验证您的身份|terms\s+of\s+service|accept\s+terms|服务条款|sign\s+in\s+to\s+continue|请登录以继续/i;
   const HUMAN_GATE_BODY_TEXT_RE =
     /verify\s+it['’]?s\s+you|unusual\s+traffic\s+from\s+your\s+computer|our\s+systems\s+have\s+detected\s+unusual\s+traffic|进行人机验证|确认是您本人/i;
+  const DISCONNECTED_OR_TRANSITIONING_RE =
+    /\b(connect|reconnect|connecting|initializing|allocating|disconnected)\b|重新连接|正在连接|正在初始化|正在分配|未连接|再接続|接続中|初期化中|割り当て中/i;
+  const DISCONNECTED_BTN_EXACT_RE =
+    /^(connect|reconnect|connecting|initializing|allocating|连接|重新连接|正在连接|正在初始化|正在分配|接続|再接続|接続中|初期化中|割り当て中)$/i;
+  const CONNECT_OR_RECONNECT_BTN_RE =
+    /^(connect|reconnect|connect\s+to.*|reconnect\s+to.*|连接|重新连接|接続|再接続)$/i;
+  const ASSIGNMENTS_API_URL = "/tun/m/assignments?authuser=0";
 
   const DEFAULT_DOM_CONFIG = Object.freeze({
     ready_timeout_ms: 30000,
@@ -151,6 +156,7 @@
 
   function getParentAcrossShadow(node) {
     if (!node) return null;
+    if (node.nodeType === 11 && node.host) return node.host;
     if (node.parentElement) return node.parentElement;
     if (node.parentNode) {
       if (node.parentNode.nodeType === 1) return node.parentNode;
@@ -667,28 +673,233 @@
     return false;
   }
 
-  function isAlreadyConnected(doc = globalScope.document) {
+  function visibleDirectText(el) {
+    if (!el || !isVisible(el)) return "";
+    const parts = [];
+    if (el.childNodes && el.childNodes.length) {
+      for (let i = 0; i < el.childNodes.length; i++) {
+        const ch = el.childNodes[i];
+        if (ch && ch.nodeType === 3 && typeof ch.nodeValue === "string" && ch.nodeValue.trim()) {
+          parts.push(ch.nodeValue.trim());
+        }
+      }
+    } else if (typeof el._text === "string" && el._text.trim()) {
+      parts.push(el._text.trim());
+    } else if (
+      (!el.children || el.children.length === 0) &&
+      !el.shadowRoot &&
+      typeof el.textContent === "string" &&
+      el.textContent.trim()
+    ) {
+      parts.push(el.textContent.trim());
+    }
+    if (typeof el.getAttribute === "function") {
+      for (const attr of ["aria-label", "label", "title"]) {
+        const v = el.getAttribute(attr);
+        if (v && String(v).trim()) parts.push(String(v).trim());
+      }
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function visibleDeepText(root) {
+    if (!root || !isVisible(root)) return "";
+    const parts = [];
+    const own = visibleDirectText(root);
+    if (own) parts.push(own);
+    const all = deepQueryAll(root);
+    for (const el of all) {
+      if (!isVisible(el)) continue;
+      const t = visibleDirectText(el);
+      if (t) parts.push(t);
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function hasDisconnectedOrTransitioningUi(doc = globalScope.document) {
     const connectWidgets = deepQueryAll(doc, (el) => {
       const tag = tagOf(el);
       const id = String(el.id || "").toLowerCase();
-      return tag === "colab-connect-button" || id === "connect" || tag === "colab-usage-display";
-    });
+      return (
+        tag === "colab-connect-button" ||
+        id === "connect" ||
+        tag === "colab-usage-display" ||
+        tag === "colab-usage-bar"
+      );
+    }).filter((el) => isVisible(el));
+
     for (const w of connectWidgets) {
-      const txt = deepText(w);
+      const txt = visibleDeepText(w);
+      if (DISCONNECTED_OR_TRANSITIONING_RE.test(txt)) {
+        return true;
+      }
+      const innerBtns = findButtonsIn(w);
+      for (const b of innerBtns) {
+        const bId = String(b.id || "").toLowerCase();
+        if (bId === "connect-dropdown" || bId.includes("connect-dropdown")) continue;
+        const lbl = visibleDeepText(b) || normText(b);
+        if (DISCONNECTED_BTN_EXACT_RE.test(lbl) || DISCONNECTED_OR_TRANSITIONING_RE.test(lbl)) {
+          return true;
+        }
+      }
+    }
+
+    // Also guard against standalone visible Connect/Reconnect/Connecting/Allocating toolbar buttons
+    const standaloneBtns = deepQueryAll(doc, (el) => {
+      const tag = tagOf(el);
+      const id = String(el.id || "").toLowerCase();
+      if (id === "connect-dropdown" || id.includes("connect-dropdown")) return false;
+      return (
+        id === "connect" ||
+        tag === "button" ||
+        tag === "md-text-button" ||
+        tag === "md-filled-button" ||
+        tag === "colab-toolbar-button"
+      );
+    }).filter((el) => isVisible(el));
+
+    for (const b of standaloneBtns) {
+      const lbl = visibleDeepText(b) || normText(b);
+      if (DISCONNECTED_BTN_EXACT_RE.test(lbl)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isAlreadyConnected(doc = globalScope.document) {
+    // Hard UI guard: whenever Connect / Reconnect / Connecting / Initializing / Allocating
+    // is visible (e.g., stale reclaimed tab with residual usage-bar DOM), NEVER treat as connected!
+    if (hasDisconnectedOrTransitioningUi(doc)) {
+      return false;
+    }
+
+    const connectWidgets = deepQueryAll(doc, (el) => {
+      const tag = tagOf(el);
+      const id = String(el.id || "").toLowerCase();
+      return (
+        tag === "colab-connect-button" ||
+        id === "connect" ||
+        tag === "colab-usage-display" ||
+        tag === "colab-usage-bar"
+      );
+    }).filter((el) => isVisible(el));
+
+    for (const w of connectWidgets) {
+      const txt = visibleDeepText(w);
       if (/\bram\b/i.test(txt) && /\bdisk\b/i.test(txt)) return true;
       if (/内存/.test(txt) && /磁盘/.test(txt)) return true;
-      if (/connected|已连接|接続済み/i.test(txt) && !/reconnect|connecting|正在连接|重新连接|connect to a new runtime/i.test(txt)) {
+      if (
+        /connected|已连接|接続済み/i.test(txt) &&
+        !DISCONNECTED_OR_TRANSITIONING_RE.test(txt) &&
+        !/connect to a new runtime/i.test(txt)
+      ) {
         return true;
       }
     }
     const meters = deepQueryAll(doc, (el) => {
-      const txt = normText(el);
-      return (
-        (/\bsystem ram\b/i.test(txt) || /\bgpu ram\b/i.test(txt) || /\bconnected to\b/i.test(txt)) &&
-        isVisible(el)
-      );
+      if (!isVisible(el)) return false;
+      const txt = visibleDirectText(el);
+      return /\bsystem ram\b/i.test(txt) || /\bgpu ram\b/i.test(txt) || /\bconnected to\b/i.test(txt);
     });
     return meters.length > 0;
+  }
+
+  function parseAssignmentsResponseText(rawText) {
+    const cleaned = String(rawText ?? "").replace(/^\s*\)\]\}'\s*/, "").trim();
+    if (!cleaned) return [];
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && Array.isArray(parsed.assignments)) return parsed.assignments;
+    return [];
+  }
+
+  async function verifyBackendAssignments(opts = {}) {
+    const fetchFn = typeof opts.fetchFn === "function" ? opts.fetchFn : globalScope.fetch;
+    if (typeof fetchFn !== "function") {
+      return {
+        ok: false,
+        available: false,
+        assignments: [],
+        count: 0,
+        error: "fetch_unavailable",
+      };
+    }
+    const url = typeof opts.assignmentsUrl === "string" && opts.assignmentsUrl ? opts.assignmentsUrl : ASSIGNMENTS_API_URL;
+    try {
+      const resp = await fetchFn(url, {
+        method: "GET",
+        credentials: "include",
+        cache: "no-store",
+      });
+      if (!resp || !resp.ok) {
+        return {
+          ok: false,
+          available: true,
+          assignments: [],
+          count: 0,
+          status: resp?.status ?? null,
+          error: `http_${resp?.status ?? "error"}`,
+        };
+      }
+      const rawText = typeof resp.text === "function" ? await resp.text() : JSON.stringify(await resp.json());
+      const assignments = parseAssignmentsResponseText(rawText);
+      return {
+        ok: true,
+        available: true,
+        assignments,
+        count: assignments.length,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        available: true,
+        assignments: [],
+        count: 0,
+        error: String(err?.message || err),
+      };
+    }
+  }
+
+  /**
+   * Authoritative V4.5 connection verification:
+   *  1. Page UI MUST NOT show Connect / Reconnect / Connecting / Initializing / Allocating.
+   *  2. Page UI MUST look connected (RAM/Disk or connected indicator).
+   *  3. Same-origin `GET /tun/m/assignments?authuser=0` MUST return a non-empty `assignments` array!
+   */
+  async function verifyConnectedWithBackend(doc = globalScope.document, opts = {}) {
+    if (hasDisconnectedOrTransitioningUi(doc)) {
+      return { connected: false, reason: "ui_disconnected_or_transitioning", assignments: [] };
+    }
+    if (!isAlreadyConnected(doc)) {
+      return { connected: false, reason: "ui_not_connected", assignments: [] };
+    }
+    const backend = await verifyBackendAssignments(opts);
+    if (!backend.ok) {
+      return {
+        connected: false,
+        reason: "backend_check_failed",
+        assignments: [],
+        error: backend.error || null,
+      };
+    }
+    if (backend.count <= 0) {
+      return {
+        connected: false,
+        reason: "no_backend_assignments",
+        assignments: [],
+      };
+    }
+    // Final UI double-check in case page flipped to Reconnect while fetch was in flight
+    if (hasDisconnectedOrTransitioningUi(doc)) {
+      return { connected: false, reason: "ui_disconnected_or_transitioning", assignments: backend.assignments };
+    }
+    return {
+      connected: true,
+      reason: "verified_backend_assignment",
+      assignments: backend.assignments,
+    };
   }
 
   function isColabNotebookToolbarReady(doc, domCfg) {
@@ -1368,32 +1579,54 @@
   }
 
   function findClickableConnectButton(doc, domCfg) {
+    const isDropdownBtn = (el) => {
+      const id = String(el?.id || "").toLowerCase();
+      if (id === "connect-dropdown" || id.includes("connect-dropdown")) return true;
+      return /additional connection options|其他连接选项|追加の接続オプション/i.test(normText(el));
+    };
+
     // Live 2026 Colab structure:
     // <colab-connect-button> -> shadowRoot -> <colab-toolbar-button id="connect"> -> shadowRoot -> <md-text-button id="button">
+    // Also handles reclaimed-session `Reconnect` / `重新连接` / `再接続` buttons!
     const hostWidget = deepQueryAll(doc, (el) => tagOf(el) === "colab-connect-button").find((el) => isVisible(el));
     if (hostWidget) {
-      const innerToolbarBtn = deepQueryAll(hostWidget, (el) => String(el.id || "").toLowerCase() === "connect").find((el) =>
-        isVisible(el)
-      );
+      const innerToolbarBtn = deepQueryAll(hostWidget, (el) => {
+        if (isDropdownBtn(el)) return false;
+        const id = String(el.id || "").toLowerCase();
+        return id === "connect" || id === "reconnect";
+      }).find((el) => isVisible(el));
       if (innerToolbarBtn) {
         const innerMdBtn = deepQueryAll(innerToolbarBtn, (el) => {
+          if (isDropdownBtn(el)) return false;
           const t = tagOf(el);
           return t === "md-text-button" || t === "md-filled-button" || t === "button";
         }).find((el) => isVisible(el));
         return innerMdBtn || innerToolbarBtn;
       }
+      const labeledInnerBtn = findButtonsIn(hostWidget).find(
+        (el) => !isDropdownBtn(el) && CONNECT_OR_RECONNECT_BTN_RE.test(normText(el))
+      );
+      if (labeledInnerBtn) return labeledInnerBtn;
       return hostWidget;
     }
 
-    const bySel = deepQuerySelectors(doc, domCfg.connect_button_selectors).find((el) => isVisible(el));
+    const bySel = deepQuerySelectors(doc, domCfg.connect_button_selectors).find(
+      (el) => isVisible(el) && !isDropdownBtn(el)
+    );
     if (bySel) return bySel;
 
     return deepQueryAll(doc, (el) => {
+      if (isDropdownBtn(el)) return false;
       const tag = tagOf(el);
       const id = String(el.id || "").toLowerCase();
-      if (id === "connect") return true;
-      if (tag === "button" || tag === "md-text-button" || tag === "md-filled-button") {
-        return /^(connect|reconnect|连接|重新连接|接続)$/i.test(normText(el));
+      if (id === "connect" || id === "reconnect") return true;
+      if (
+        tag === "button" ||
+        tag === "md-text-button" ||
+        tag === "md-filled-button" ||
+        tag === "colab-toolbar-button"
+      ) {
+        return CONNECT_OR_RECONNECT_BTN_RE.test(normText(el));
       }
       return false;
     }).find((el) => isVisible(el));
@@ -1418,7 +1651,9 @@
       };
     }
 
-    if (!isAlreadyConnected(doc)) {
+    // V4.5 authoritative pre-check: NEVER skip clicking Connect/Reconnect due to stale DOM!
+    const initialVerify = await verifyConnectedWithBackend(doc, opts);
+    if (!initialVerify.connected) {
       const connectBtn = findClickableConnectButton(doc, domCfg);
       if (connectBtn) {
         clickEl(connectBtn);
@@ -1440,8 +1675,14 @@
         };
       }
       confirmTerminateSessionDialogIfPresent(doc);
-      if (isAlreadyConnected(doc)) {
-        return { ok: true, reason: "connected", message: "Colab 运行时已成功连接！" };
+      const verified = await verifyConnectedWithBackend(doc, opts);
+      if (verified.connected) {
+        return {
+          ok: true,
+          reason: "connected",
+          assignments: verified.assignments,
+          message: `Colab 运行时已成功连接（同源后端验真 ${verified.assignments.length} 台活跃实例）！`,
+        };
       }
       await sleepMs(pollMs);
     }
@@ -1522,7 +1763,11 @@
     checkSafetyGate: detectHumanAttentionRequired,
     detectCapacityDialog,
     confirmTerminateSessionDialogIfPresent,
+    hasDisconnectedOrTransitioningUi,
     isAlreadyConnected,
+    parseAssignmentsResponseText,
+    verifyBackendAssignments,
+    verifyConnectedWithBackend,
     waitForColabReady,
     findRuntimeSettingsDialog,
     openChangeRuntimeDialog,

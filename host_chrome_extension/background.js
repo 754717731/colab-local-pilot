@@ -26,7 +26,7 @@ const COLAB_CREATE_URL = "https://colab.research.google.com/notebook?hl=en#creat
 const EXTENSION_VERSION =
   (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
     ? chrome.runtime.getManifest()?.version
-    : null) || "4.3.0";
+    : null) || "4.5.0";
 const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
 const SAFE_RELOAD_STATES = new Set(["idle", "cancelled", "exhausted", "error", "needs_human_attention"]);
 
@@ -401,8 +401,25 @@ async function waitForTabComplete(tabId, timeoutMs = 30000) {
   }
 }
 
-async function ensureControlledColabTab(st) {
-  // Reuse existing single controlled tab whenever possible (NEVER spawn tab floods!)
+async function ensureControlledColabTab(st, { forceFresh = false } = {}) {
+  // V4.5: When starting a brand-new `acquire` cmd_id or retrying a failed round (outside warm_t4_first hot-switch),
+  // ALWAYS open a brand-new clean Colab notebook tab FIRST and then close the stale tab so residual Shadow DOM
+  // (`colab-usage-bar` / `Reconnect`) from reclaimed VMs can NEVER poison the next round (and Chrome never closes).
+  if (forceFresh) {
+    const oldTabId = typeof st.controlledTabId === "number" ? st.controlledTabId : null;
+    const created = await chrome.tabs.create({ url: COLAB_CREATE_URL, active: true });
+    st.controlledTabId = created.id;
+    await saveState(st);
+    if (oldTabId !== null && oldTabId !== created.id) {
+      try {
+        await chrome.tabs.remove(oldTabId);
+      } catch {}
+    }
+    const loaded = await waitForTabComplete(created.id);
+    return { tabId: created.id, needsHuman: loaded.needsHuman };
+  }
+
+  // Reuse existing single controlled tab (e.g., during warm_t4_first hot-switch)
   if (typeof st.controlledTabId === "number") {
     try {
       const existing = await chrome.tabs.get(st.controlledTabId);
@@ -521,7 +538,8 @@ async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false } = {})
   await saveState(st);
   await pushHostStatus(cfg, st, "opening_tab");
 
-  const tabInfo = await ensureControlledColabTab(st);
+  const forceFreshTab = !fromWarmAlarm && !st.t4Warmed && cmd.fresh_tab !== false;
+  const tabInfo = await ensureControlledColabTab(st, { forceFresh: forceFreshTab });
   if (tabInfo.needsHuman) {
     await clearTaskAlarms();
     pushEvent(
@@ -911,6 +929,9 @@ if (typeof module !== "undefined" && module.exports) {
     getRunningExtensionVersion,
     canAutoReloadNow,
     checkDiskManifestForHotReload,
+    ensureControlledColabTab,
+    handleIncomingCommand,
+    executeAcquireStep,
     pollRelayOnce,
     buildStatusPayload,
     verifyCommandSignature,
