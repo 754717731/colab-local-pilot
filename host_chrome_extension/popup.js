@@ -25,7 +25,11 @@ function fmtTime(isoOrMs) {
 
 function render(st) {
   const verEl = $("ext-ver");
-  if (verEl && st.version) verEl.textContent = `v${st.version}`;
+  if (verEl && st.version) {
+    verEl.textContent = st.pendingOtaVersion
+      ? `v${st.version} (待重载 v${st.pendingOtaVersion})`
+      : `v${st.version}`;
+  }
   const pill = $("relay-pill");
   if (!st.configured) {
     pill.className = "pill warn";

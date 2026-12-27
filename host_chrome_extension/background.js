@@ -26,11 +26,13 @@ const COLAB_CREATE_URL = "https://colab.research.google.com/notebook?hl=en#creat
 const EXTENSION_VERSION =
   (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
     ? chrome.runtime.getManifest()?.version
-    : null) || "4.2.0";
+    : null) || "4.3.0";
 const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
+const SAFE_RELOAD_STATES = new Set(["idle", "cancelled", "exhausted", "error", "needs_human_attention"]);
 
 let _cfgCache = null;
 let _opChain = Promise.resolve();
+let _isExecutingStep = false;
 
 function serialize(fn) {
   const next = _opChain.then(fn, fn);
@@ -78,9 +80,87 @@ function defaultState() {
     targetGpu: null,
     nextWaitSec: null,
     nextAttemptAt: null,
+    pendingOtaVersion: null,
     lastMessage: "主机 Chrome 助手已就绪（闲时对 Google 零请求）",
     events: [],
   };
+}
+
+function getRunningExtensionVersion() {
+  try {
+    const ver =
+      typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
+        ? chrome.runtime.getManifest()?.version
+        : null;
+    if (ver) return String(ver).trim();
+  } catch {}
+  return EXTENSION_VERSION;
+}
+
+function canAutoReloadNow(st) {
+  if (_isExecutingStep) return false;
+  const stateName = String(st?.state || "idle");
+  return SAFE_RELOAD_STATES.has(stateName);
+}
+
+async function checkDiskManifestForHotReload(cfg, st) {
+  if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.getURL !== "function") {
+    return { updated: false, reloaded: false, deferred: false };
+  }
+  let diskVersion = null;
+  try {
+    const manifestUrl = chrome.runtime.getURL("manifest.json");
+    const resp = await fetch(manifestUrl, { cache: "no-store" });
+    if (!resp.ok) {
+      return { updated: false, reloaded: false, deferred: false };
+    }
+    const diskManifest = await resp.json();
+    diskVersion = String(diskManifest?.version || "").trim() || null;
+  } catch {
+    return { updated: false, reloaded: false, deferred: false };
+  }
+
+  const runningVersion = getRunningExtensionVersion();
+  if (!diskVersion || diskVersion === runningVersion) {
+    if (st.pendingOtaVersion) {
+      st.pendingOtaVersion = null;
+      await saveState(st);
+    }
+    return { updated: false, reloaded: false, deferred: false, runningVersion, diskVersion };
+  }
+
+  if (!canAutoReloadNow(st)) {
+    if (st.pendingOtaVersion !== diskVersion) {
+      st.pendingOtaVersion = diskVersion;
+      pushEvent(
+        st,
+        st.state || "selecting_gpu",
+        `检测到新版本 v${diskVersion} 已自动同步至主机磁盘，当前正忙（${st.state}），将在空闲后自动无感热重载。`,
+        cfg
+      );
+      await saveState(st);
+    }
+    return { updated: true, reloaded: false, deferred: true, runningVersion, diskVersion };
+  }
+
+  st.pendingOtaVersion = null;
+  pushEvent(
+    st,
+    st.state || "idle",
+    `检测到新版本 v${diskVersion} 已自动同步至主机磁盘，Chrome 扩展正在自动无感热重载...`,
+    cfg
+  );
+  await saveState(st);
+  if (cfg) {
+    try {
+      await pushHostStatus(cfg, st, "ota_reloading");
+      await saveState(st);
+    } catch {}
+  }
+  if (typeof chrome.runtime.reload === "function") {
+    chrome.runtime.reload();
+  }
+  return { updated: true, reloaded: true, deferred: false, runningVersion, diskVersion };
 }
 
 async function loadState() {
@@ -218,7 +298,7 @@ async function fetchFileSha(cfg, path) {
 function buildStatusPayload(st, cfg) {
   return {
     host_online: true,
-    extension_version: EXTENSION_VERSION,
+    extension_version: getRunningExtensionVersion(),
     heartbeat_at: nowIso(),
     chrome_ua_short: shortChromeUa(),
     active_cmd_id: st.activeCmd?.cmd_id || st.lastHandledCmdId || null,
@@ -404,6 +484,16 @@ async function executeAcquireStep(cfg, st, { fromWarmAlarm = false } = {}) {
   if (st.state === "needs_human_attention" || st.state === "connected" || st.state === "cancelled" || st.state === "exhausted") {
     return;
   }
+  _isExecutingStep = true;
+  try {
+    await _executeAcquireStepInner(cfg, st, { fromWarmAlarm });
+  } finally {
+    _isExecutingStep = false;
+  }
+}
+
+async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false } = {}) {
+  const cmd = st.activeCmd;
 
   const targetGpu = SUPPORTED_GPUS.has(String(cmd.gpu || "").toUpperCase())
     ? String(cmd.gpu).toUpperCase()
@@ -646,6 +736,13 @@ async function pollRelayOnce({ forceHeartbeat = false } = {}) {
     st.relayOk = false;
     st.relayError = "尚未注入有效 relay_config.json（请使用一键安装包生成）";
     await saveState(st);
+    await checkDiskManifestForHotReload(null, st);
+    return st;
+  }
+
+  // Check for disk-level OTA update first when idle so new code takes effect automatically without manual clicks.
+  const otaBefore = await checkDiskManifestForHotReload(cfg, st);
+  if (otaBefore.reloaded) {
     return st;
   }
 
@@ -658,6 +755,11 @@ async function pollRelayOnce({ forceHeartbeat = false } = {}) {
 
     if (!res.notModified && res.data) {
       await handleIncomingCommand(cfg, st, res.data);
+    }
+
+    const otaAfter = await checkDiskManifestForHotReload(cfg, st);
+    if (otaAfter.reloaded) {
+      return st;
     }
 
     const elapsed = Date.now() - Number(st.lastHeartbeatMs || 0);
@@ -680,107 +782,146 @@ async function ensurePollAlarm() {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  serialize(async () => {
-    await ensurePollAlarm();
-    await pollRelayOnce({ forceHeartbeat: true });
-  });
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  serialize(async () => {
-    await ensurePollAlarm();
-    await pollRelayOnce({ forceHeartbeat: true });
-  });
-});
-
-chrome.alarms.onAlarm.addListener((alarm) => {
-  serialize(async () => {
-    if (alarm.name === ALARM_POLL) {
-      await pollRelayOnce({ forceHeartbeat: false });
-      return;
-    }
-    const cfg = await loadRelayConfig();
-    const st = await loadState();
-    if (!cfg || st.paused) return;
-    if (alarm.name === ALARM_T4_WARM) {
-      await executeAcquireStep(cfg, st, { fromWarmAlarm: true });
-    } else if (alarm.name === ALARM_RETRY) {
-      await executeAcquireStep(cfg, st, { fromWarmAlarm: false });
-    }
-  });
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  serialize(async () => {
-    const st = await loadState();
-    if (st.controlledTabId === tabId) {
-      st.controlledTabId = null;
-      await saveState(st);
-    }
-  });
-});
-
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || !msg.type) return false;
-  if (msg.type === "PILOT_POPUP_GET_STATE") {
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener((details) => {
     serialize(async () => {
+      await ensurePollAlarm();
       const cfg = await loadRelayConfig();
       const st = await loadState();
-      return {
-        configured: Boolean(cfg),
-        version: EXTENSION_VERSION,
-        repo: cfg?.repo || null,
-        branch: cfg?.branch || "pilot-host-relay",
-        relayOk: Boolean(st.relayOk),
-        relayError: st.relayError || null,
-        paused: Boolean(st.paused),
-        state: st.state || "idle",
-        attempt: Number(st.attempt || 0),
-        maxAttempts: Number(st.maxAttempts || 30),
-        targetGpu: st.targetGpu || null,
-        nextWaitSec: st.nextWaitSec ?? null,
-        nextAttemptAt: st.nextAttemptAt || null,
-        lastHeartbeatMs: st.lastHeartbeatMs || 0,
-        lastMessage: st.lastMessage || "",
-        events: (st.events || []).slice(-12),
-      };
-    }).then(sendResponse);
-    return true;
-  }
+      const curVer = getRunningExtensionVersion();
+      if (details?.reason === "update" || (details?.previousVersion && details.previousVersion !== curVer)) {
+        pushEvent(
+          st,
+          st.state || "idle",
+          `🎉 主机扩展已全自动热重载升至 v${curVer}${details?.previousVersion ? `（原 v${details.previousVersion}）` : ""}！`,
+          cfg
+        );
+        st.pendingOtaVersion = null;
+        await saveState(st);
+      }
+      await pollRelayOnce({ forceHeartbeat: true });
+    });
+  });
 
-  if (msg.type === "PILOT_POPUP_PING_NOW") {
+  chrome.runtime.onStartup.addListener(() => {
     serialize(async () => {
-      const st = await pollRelayOnce({ forceHeartbeat: true });
-      return { ok: Boolean(st.relayOk), error: st.relayError || null, state: st.state };
-    }).then(sendResponse);
-    return true;
-  }
+      await ensurePollAlarm();
+      await pollRelayOnce({ forceHeartbeat: true });
+    });
+  });
 
-  if (msg.type === "PILOT_POPUP_TOGGLE_PAUSE") {
+  chrome.alarms.onAlarm.addListener((alarm) => {
     serialize(async () => {
+      if (alarm.name === ALARM_POLL) {
+        await pollRelayOnce({ forceHeartbeat: false });
+        return;
+      }
       const cfg = await loadRelayConfig();
       const st = await loadState();
-      st.paused = !st.paused;
-      if (st.paused) {
-        await clearTaskAlarms();
-        st.nextWaitSec = null;
-        st.nextAttemptAt = null;
-        pushEvent(st, "cancelled", "已在主机扩展面板点击【紧急暂停】，已停止全部自动尝试。", cfg);
-      } else {
-        pushEvent(st, "idle", "已解除暂停，恢复监听私人加密信箱（闲时对 Google 零请求）。", cfg);
+      if (!cfg || st.paused) return;
+      if (alarm.name === ALARM_T4_WARM) {
+        await executeAcquireStep(cfg, st, { fromWarmAlarm: true });
+      } else if (alarm.name === ALARM_RETRY) {
+        await executeAcquireStep(cfg, st, { fromWarmAlarm: false });
       }
-      await saveState(st);
-      if (cfg) {
-        try {
-          await pushHostStatus(cfg, st, st.paused ? "manual_pause" : "manual_resume");
-          await saveState(st);
-        } catch {}
-      }
-      return { ok: true, paused: st.paused };
-    }).then(sendResponse);
-    return true;
-  }
+    });
+  });
 
-  return false;
-});
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    serialize(async () => {
+      const st = await loadState();
+      if (st.controlledTabId === tabId) {
+        st.controlledTabId = null;
+        await saveState(st);
+      }
+    });
+  });
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+    if (msg.type === "PILOT_POPUP_GET_STATE") {
+      serialize(async () => {
+        const cfg = await loadRelayConfig();
+        const st = await loadState();
+        return {
+          configured: Boolean(cfg),
+          version: getRunningExtensionVersion(),
+          pendingOtaVersion: st.pendingOtaVersion || null,
+          repo: cfg?.repo || null,
+          branch: cfg?.branch || "pilot-host-relay",
+          relayOk: Boolean(st.relayOk),
+          relayError: st.relayError || null,
+          paused: Boolean(st.paused),
+          state: st.state || "idle",
+          attempt: Number(st.attempt || 0),
+          maxAttempts: Number(st.maxAttempts || 30),
+          targetGpu: st.targetGpu || null,
+          nextWaitSec: st.nextWaitSec ?? null,
+          nextAttemptAt: st.nextAttemptAt || null,
+          lastHeartbeatMs: st.lastHeartbeatMs || 0,
+          lastMessage: st.lastMessage || "",
+          events: (st.events || []).slice(-12),
+        };
+      }).then(sendResponse);
+      return true;
+    }
+
+    if (msg.type === "PILOT_POPUP_PING_NOW") {
+      serialize(async () => {
+        const st = await pollRelayOnce({ forceHeartbeat: true });
+        return { ok: Boolean(st.relayOk), error: st.relayError || null, state: st.state };
+      }).then(sendResponse);
+      return true;
+    }
+
+    if (msg.type === "PILOT_POPUP_TOGGLE_PAUSE") {
+      serialize(async () => {
+        const cfg = await loadRelayConfig();
+        const st = await loadState();
+        st.paused = !st.paused;
+        if (st.paused) {
+          await clearTaskAlarms();
+          st.nextWaitSec = null;
+          st.nextAttemptAt = null;
+          pushEvent(st, "cancelled", "已在主机扩展面板点击【紧急暂停】，已停止全部自动尝试。", cfg);
+        } else {
+          pushEvent(st, "idle", "已解除暂停，恢复监听私人加密信箱（闲时对 Google 零请求）。", cfg);
+        }
+        await saveState(st);
+        if (cfg) {
+          try {
+            await pushHostStatus(cfg, st, st.paused ? "manual_pause" : "manual_resume");
+            await saveState(st);
+          } catch {}
+        }
+        return { ok: true, paused: st.paused };
+      }).then(sendResponse);
+      return true;
+    }
+
+    return false;
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    STORAGE_KEY,
+    SAFE_RELOAD_STATES,
+    defaultState,
+    getRunningExtensionVersion,
+    canAutoReloadNow,
+    checkDiskManifestForHotReload,
+    pollRelayOnce,
+    buildStatusPayload,
+    verifyCommandSignature,
+    redactSecrets,
+    _resetTestState: () => {
+      _cfgCache = null;
+      _isExecutingStep = false;
+      _opChain = Promise.resolve();
+    },
+    _setExecutingStepForTest: (v) => {
+      _isExecutingStep = Boolean(v);
+    },
+  };
+}

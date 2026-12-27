@@ -106,7 +106,17 @@ colab-pilot watch --gpu A100 --interval-sec 30 --dry-run
 
 ---
 
-## 四、目录结构与自动化测试
+## 四、V4.3 主机真 Chrome 代开卡 + 全自动云端热更新 (OTA) + WMI 脱离常驻
+
+- **WMI Job-Object 彻底脱离常驻（Windows）**：`colab-pilot monitor --daemon` 优先通过 `Invoke-CimMethod -ClassName Win32_Process -MethodName Create` 由系统 `WmiPrvSE.exe` 独立拉起无窗口 `pythonw.exe`（失败回退 `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`），彻底杜绝在终端/子代理退出时 `:8765` 被 Windows Job Object 连带杀掉。
+- **主机 Chrome 插件全自动云端 OTA 热更新（免传文件、免点刷新）**：
+  1. 本机执行 `colab-pilot host-bundle --build --publish`（后续仅需 `colab-pilot host-bundle --publish`），将脱敏后的 5 个扩展源码文件（绝不含 `relay_config.json`）用本地 `relay_secret` 计算 **HMAC-SHA256 防篡改签名**，推送至私有孤儿分支 `pilot-host-relay` 的 `extension_release.json`；
+  2. 主机双击一次 `一键开启主机全自动云端更新.cmd`（亦已集成进 `一键安装主机代开卡助手.cmd`），注册 `HKCU\...\Run\ColabPilotHostOTA` 无黑框静默守护（纯 Windows 原生 `wscript.exe` + PowerShell 5.1，每 90 秒带 ETag 304 零额度轮询，先验签再原子写盘且完整保留 `relay_config.json`，最后写入 `manifest.json`）；
+  3. 插件 `background.js` 在空闲态检测到磁盘 `manifest.json` 版本号变化后自动调用 `chrome.runtime.reload()` 无感热重载并立即上报新版本心跳（选卡忙碌态自动延迟到空闲再重载）。
+
+---
+
+## 五、目录结构与自动化测试
 
 ```text
 colab_pilot/
@@ -115,13 +125,18 @@ colab_pilot/
 ├── scripts/
 │   └── bootstrap_runtime.ps1    # 一键初始化 _runtime 隔离 Python 3.12 与上游组件
 ├── src/
-│   ├── colab_pilot.py           # 主控 CLI（doctor / login / status / watch / monitor / autostart / job / queue / stop / colab）
+│   ├── colab_pilot.py           # 主控 CLI（doctor / login / status / watch / monitor / autostart / job / queue / adopt / host-bundle / stop / colab）
+│   ├── colab_pilot_fs.py        # Windows NTFS 跨进程防碰撞原子读写基础库
 │   ├── colab_pilot_jobs.py      # 代码智能打包器、云端脱机守护生成器、双分流存储与多 Agent 借卡队列
 │   ├── colab_pilot_keyring.py   # 零 C 盘文件型 Keyring 后端与 refresh_token 静默续期原子持久化
-│   ├── colab_pilot_monitor.py   # 全中文操作台后端（智能休眠、显存探测、云端文件转存、二次确认退卡、防空烧保护）
+│   ├── colab_pilot_monitor.py   # 全中文操作台后端（智能休眠、主机中继自动收编、显存探测、云端文件转存、二次确认退卡、防空烧保护）
+│   ├── colab_pilot_relay.py     # GitHub 私有孤儿分支中继客户端、HMAC-SHA256 云端 OTA 发布器与主机安装包生成器
 │   └── monitor_ui/              # 版本受控的全中文前端资源（index.html / app.js / app.css）
+├── host_chrome_extension/       # 主机原装 Chrome MV3 扩展源码模板（V4.3.0，含空闲态自动热重载，零真实密钥）
 ├── tests/
-│   └── test_colab_pilot.py      # 全量自动化单测与 Mock/集成测试
+│   ├── test_colab_pilot.py           # 全量 Python 自动化单测与 Mock/集成测试
+│   ├── test_host_chrome_content.js   # Node Shadow-DOM / MWC Radio / Closure 选卡与护号单测
+│   └── test_host_chrome_background.js # Node 后台 OTA 版本检测与空闲态自动热重载单测
 ├── .gitignore                   # 严格忽略 _runtime/、*.env、*token*、*secret*、大体积权重
 └── _runtime/                    # [gitignored] 全部运行态隔离目录（venv / 缓存 / 凭证 / 日志 / 作业 / 队列）
 ```
@@ -130,11 +145,13 @@ colab_pilot/
 
 ```bat
 _runtime\venv\Scripts\python.exe -m pytest -v tests\test_colab_pilot.py
+node tests\test_host_chrome_content.js
+node tests\test_host_chrome_background.js
 ```
 
 ---
 
-## 五、开源致谢与合规声明
+## 六、开源致谢与合规声明
 
 - 基于 Google 官方 [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) 与社区 [`colab-monitor`](https://github.com/hohieuai/colab-monitor) 构建；
 - 严格遵守 Google Colab 服务条款，**不使用**任何无头浏览器自动化点击或 CAPTCHA 绕过机制，仅通过官方认证接口提供温和限速、防降级与防空烧安全护栏。

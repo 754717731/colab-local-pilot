@@ -2040,17 +2040,40 @@ class HostRelayController:
 
         return self.snapshot()
 
+    def publish_ota(self) -> tuple[int, dict[str, Any]]:
+        from colab_pilot_relay import publish_host_extension_release
+
+        try:
+            pub = publish_host_extension_release(
+                root_dir=self.root_dir,
+                relay_client=self._relay_client,
+            )
+            return 200, {"ok": True, "ota_publish": _redact_obj(pub), "host_relay": self.snapshot()}
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"云端 OTA 发布失败：{_redact(str(exc))}"}
+
     def snapshot(self) -> dict[str, Any]:
-        from colab_pilot_relay import DEFAULT_HOST_BUNDLE_DIR, DEFAULT_RELAY_BRANCH, load_relay_config
+        from colab_pilot_relay import (
+            DEFAULT_HOST_BUNDLE_DIR,
+            DEFAULT_RELAY_BRANCH,
+            get_local_extension_version,
+            load_ota_release_meta,
+            load_relay_config,
+        )
 
         cfg = load_relay_config(self.root_dir)
+        ota_meta = load_ota_release_meta(self.root_dir)
+        local_ver = get_local_extension_version(self.root_dir)
         bundle_dir = DEFAULT_HOST_BUNDLE_DIR.resolve()
         bundle_ready = (
             (bundle_dir / "chrome_extension" / "relay_config.json").is_file()
             and (bundle_dir / "一键安装主机代开卡助手.cmd").is_file()
         )
+        ota_published_ver = ota_meta.get("version") if isinstance(ota_meta, dict) else None
+        ota_published_at = ota_meta.get("published_at") if isinstance(ota_meta, dict) else None
         with self._lock:
             st = dict(self._state_data)
+        host_ver = st.get("extension_version")
         return _redact_obj(
             {
                 **st,
@@ -2059,6 +2082,10 @@ class HostRelayController:
                 "branch": (cfg["branch"] if cfg else getattr(self._relay_client, "branch", DEFAULT_RELAY_BRANCH)),
                 "bundle_dir": str(bundle_dir),
                 "bundle_ready": bundle_ready,
+                "local_extension_version": local_ver,
+                "ota_published_version": ota_published_ver,
+                "ota_published_at": ota_published_at,
+                "ota_up_to_date": bool(host_ver and local_ver and str(host_ver).strip() == str(local_ver).strip()),
             }
         )
 
@@ -2515,6 +2542,8 @@ class PilotDashboard(Dashboard):
             return self.host_relay.ping()
         if path == "/api/host/dom-config":
             return self.host_relay.update_dom_config(payload)
+        if path == "/api/host/publish-ota":
+            return self.host_relay.publish_ota()
         if path == "/api/sessions/transfer-drive":
             return self.transfer_to_shared_drive(
                 str(payload.get("session") or ""),

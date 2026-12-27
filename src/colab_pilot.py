@@ -14,6 +14,7 @@ dashboard inside a 100% non-system-drive isolated runtime (``_runtime/``) with:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import json
 import os
@@ -2248,29 +2249,199 @@ def _find_listening_pids_on_port(port: int) -> list[int]:
     return pids
 
 
+def _is_pid_alive_local(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                False,
+                int(pid),
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _monitor_daemon_meta_path(paths: dict[str, Path], port: int) -> Path:
+    if int(port) == DEFAULT_MONITOR_PORT:
+        return paths["monitor_daemon"]
+    return paths["logs"] / f"monitor_daemon_{int(port)}.json"
+
+
+def format_windows_command_line(argv: Sequence[str]) -> str:
+    """Format an argument sequence into a Windows CreateProcess-safe command line."""
+    return subprocess.list2cmdline([str(a) for a in argv])
+
+
+def build_windows_wmi_breakaway_script(command_line: str, cwd: str) -> str:
+    """Build PowerShell script invoking WMI ``Win32_Process.Create`` (100% outside caller Job Object)."""
+    esc_cmd = str(command_line).replace("'", "''")
+    esc_cwd = str(cwd).replace("'", "''")
+    return (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{\n"
+        f"  CommandLine = '{esc_cmd}'\n"
+        f"  CurrentDirectory = '{esc_cwd}'\n"
+        "}\n"
+        "Write-Output (\"{0}|{1}\" -f $res.ReturnValue, $res.ProcessId)\n"
+    )
+
+
+def build_windows_wmi_breakaway_ps_argv(target_argv: Sequence[str], cwd: Path | str) -> list[str]:
+    """Build ``powershell.exe -EncodedCommand`` argv that spawns ``target_argv`` via ``WmiPrvSE.exe``."""
+    cmd_line = format_windows_command_line(target_argv)
+    script = build_windows_wmi_breakaway_script(cmd_line, str(cwd))
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        encoded,
+    ]
+
+
+def _parse_wmi_create_output(stdout_text: str) -> tuple[int, int] | None:
+    for raw_line in reversed((stdout_text or "").splitlines()):
+        line = raw_line.strip()
+        if "|" in line:
+            left, right = line.split("|", 1)
+            try:
+                return int(left.strip()), int(right.strip())
+            except ValueError:
+                continue
+    return None
+
+
+def launch_detached_monitor_daemon(
+    target_argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_file: Path,
+    wmi_runner: Callable[..., CmdResult] | None = None,
+    popen_fn: Callable[..., Any] | None = None,
+    platform_name: str | None = None,
+) -> tuple[int, str]:
+    """Launch monitor daemon permanently detached from terminal/agent Windows Job Objects.
+
+    On Windows:
+      1. Primary: WMI ``Win32_Process.Create`` (spawned by system ``WmiPrvSE.exe``, completely
+         outside any Orca/agent Job Object with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``).
+      2. Fallback: ``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB``
+         (retrying without ``CREATE_BREAKAWAY_FROM_JOB`` if the current job forbids breakaway).
+    """
+    eff_os = platform_name if platform_name is not None else os.name
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    if eff_os == "nt":
+        ps_argv = build_windows_wmi_breakaway_ps_argv(target_argv, cwd)
+        run_wmi = wmi_runner or default_subprocess_runner
+        try:
+            wmi_res = run_wmi(ps_argv, env=env, timeout=15.0)
+            if wmi_res.returncode == 0:
+                parsed = _parse_wmi_create_output(wmi_res.stdout)
+                if parsed is not None and parsed[0] == 0 and parsed[1] > 0:
+                    return parsed[1], "wmi_breakaway"
+        except Exception:
+            pass
+
+        base_flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        spawn = popen_fn or subprocess.Popen
+        with open(log_file, "ab") as lf:
+            try:
+                proc = spawn(
+                    list(target_argv),
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    creationflags=base_flags | breakaway_flag,
+                    close_fds=True,
+                )
+                return int(proc.pid), "popen_breakaway"
+            except OSError:
+                proc = spawn(
+                    list(target_argv),
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    creationflags=base_flags,
+                    close_fds=True,
+                )
+                return int(proc.pid), "popen_detached"
+
+    spawn = popen_fn or subprocess.Popen
+    with open(log_file, "ab") as lf:
+        proc = spawn(
+            list(target_argv),
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+            close_fds=True,
+        )
+    return int(proc.pid), "posix_setsid"
+
+
 def _stop_monitor_daemon(paths: dict[str, Path], host: str, port: int) -> int:
-    daemon_file = paths["monitor_daemon"]
+    daemon_file = _monitor_daemon_meta_path(paths, port)
     killed: list[int] = []
 
     if daemon_file.exists():
-        try:
-            meta = read_json_safe(daemon_file, default=None)
-            pid = int(meta.get("pid", 0)) if isinstance(meta, dict) else 0
-            if pid > 0:
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True,
-                    timeout=10.0,
-                )
-                killed.append(pid)
-        except Exception:
-            pass
-        try:
-            daemon_file.unlink()
-        except OSError:
-            pass
+        meta = read_json_safe(daemon_file, default=None)
+        meta_port = int(meta.get("port", 0)) if isinstance(meta, dict) and meta.get("port") else 0
+        if meta_port in (0, int(port)):
+            for key in ("pid", "launcher_pid"):
+                try:
+                    pid = int(meta.get(key, 0)) if isinstance(meta, dict) and meta.get(key) else 0
+                    if pid > 0 and pid not in killed:
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            capture_output=True,
+                            timeout=10.0,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+                        )
+                        killed.append(pid)
+                except Exception:
+                    pass
+            try:
+                daemon_file.unlink()
+            except OSError:
+                pass
 
-    # If the port is still held by a colab-monitor server (e.g. started manually), stop it too.
+    # If the port is still held by a colab-monitor server (e.g. started manually or via trampoline), stop it too.
     if _probe_monitor_http(host, port, timeout=1.0):
         for pid in _find_listening_pids_on_port(port):
             if pid not in killed:
@@ -2278,6 +2449,7 @@ def _stop_monitor_daemon(paths: dict[str, Path], host: str, port: int) -> int:
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
                     capture_output=True,
                     timeout=10.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                 )
                 killed.append(pid)
 
@@ -2347,7 +2519,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
 
     url = f"http://{args.host}:{args.port}/"
 
-    # Windowless foreground mode used by HKCU Run autostart (pythonw.exe)
+    # Windowless foreground mode used by HKCU Run autostart & WMI-breakaway daemon (pythonw.exe)
     if getattr(args, "foreground_quiet", False) and subcmd == "serve":
         os.environ.update(env)
         log_fh = _redirect_quiet_stdio(paths["monitor_daemon_log"])
@@ -2355,7 +2527,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
             if _probe_monitor_http(args.host, args.port, timeout=1.0):
                 return EXIT_OK
             write_json_atomic(
-                paths["monitor_daemon"],
+                _monitor_daemon_meta_path(paths, args.port),
                 {
                     "pid": os.getpid(),
                     "host": args.host,
@@ -2382,7 +2554,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
 
     daemon_py = paths["venv_pythonw"] if (os.name == "nt" and paths["venv_pythonw"].exists()) else paths["venv_python"]
     cmd = [
-        str(daemon_py if (args.daemon and subcmd == "serve") else paths["venv_python"]),
+        str(paths["venv_python"]),
         "-m",
         "colab_pilot_monitor",
         *monitor_argv,
@@ -2398,31 +2570,32 @@ def cmd_monitor(args: argparse.Namespace) -> int:
             return EXIT_OK
 
         log_file = paths["monitor_daemon_log"]
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = (
-                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            )
-        with open(log_file, "ab") as lf:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(paths["root"]),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=lf,
-                creationflags=creationflags,
-                close_fds=True,
-            )
+        daemon_target_argv = [
+            str(daemon_py),
+            "-B",
+            str(paths["src"] / "colab_pilot.py"),
+            "monitor",
+            "--foreground-quiet",
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--interval",
+            str(max(60, int(args.interval))),
+        ]
+        if no_api:
+            daemon_target_argv.append("--no-api")
 
-        deadline = time.time() + 18.0
+        launcher_pid, launch_method = launch_detached_monitor_daemon(
+            daemon_target_argv,
+            cwd=paths["root"],
+            env=env,
+            log_file=log_file,
+        )
+
+        deadline = time.time() + 20.0
         ready = False
         while time.time() < deadline:
-            if proc.poll() is not None:
-                break
             if _probe_monitor_http(args.host, args.port, timeout=1.0):
                 ready = True
                 break
@@ -2432,10 +2605,14 @@ def cmd_monitor(args: argparse.Namespace) -> int:
             print(f"[colab-pilot] 警告：后台监控服务启动失败，请查看日志 {log_file}", file=sys.stderr)
             return EXIT_ERROR
 
+        listening_pids = _find_listening_pids_on_port(args.port) if os.name == "nt" else []
+        effective_pid = listening_pids[0] if listening_pids else launcher_pid
         write_json_atomic(
-            paths["monitor_daemon"],
+            _monitor_daemon_meta_path(paths, args.port),
             {
-                "pid": proc.pid,
+                "pid": effective_pid,
+                "launcher_pid": launcher_pid,
+                "launch_method": launch_method,
                 "host": args.host,
                 "port": args.port,
                 "url": url,
@@ -2447,7 +2624,13 @@ def cmd_monitor(args: argparse.Namespace) -> int:
             },
         )
         mode_txt = "无窗口 pythonw.exe" if "pythonw" in daemon_py.name.lower() else daemon_py.name
-        print(f"[colab-pilot] 全中文监控面板已在后台常驻启动：{url}（PID={proc.pid}，模式={mode_txt}）")
+        method_zh = {
+            "wmi_breakaway": "WMI 独立脱离常驻（绝不随终端关闭掉线）",
+            "popen_breakaway": "Job Breakaway 独立常驻",
+            "popen_detached": "Detached 后台常驻",
+            "posix_setsid": "setsid 后台常驻",
+        }.get(launch_method, launch_method)
+        print(f"[colab-pilot] 全中文监控面板已在后台常驻启动：{url}（PID={effective_pid}，模式={mode_txt}，方式={method_zh}）")
         print(f"[colab-pilot] 历史曲线持久化目录：{paths['monitor_usage_log']}")
         print(f"[colab-pilot] 如需停止后台面板，请运行：colab-pilot monitor --stop --port {args.port}")
         if args.open_browser:
@@ -2828,7 +3011,10 @@ def cmd_host_bundle(args: argparse.Namespace) -> int:
     from colab_pilot_relay import (
         DEFAULT_HOST_BUNDLE_DIR,
         build_host_bundle,
+        get_local_extension_version,
+        load_ota_release_meta,
         load_relay_config,
+        publish_host_extension_release,
     )
 
     paths = ensure_runtime_dirs()
@@ -2837,12 +3023,16 @@ def cmd_host_bundle(args: argparse.Namespace) -> int:
         if k in env:
             os.environ[k] = env[k]
 
-    if args.build:
+    do_build = bool(getattr(args, "build", False))
+    do_publish = bool(getattr(args, "publish", False))
+
+    if do_build:
         try:
             res = build_host_bundle(
                 root_dir=paths["root"],
                 output_dir=args.output,
                 init_github=not args.offline,
+                publish_ota=(do_publish and not args.offline),
             )
         except Exception as exc:
             msg = redact_secrets(str(exc))
@@ -2856,34 +3046,80 @@ def cmd_host_bundle(args: argparse.Namespace) -> int:
             print(json.dumps(redact_obj(res), indent=2, ensure_ascii=False))
         else:
             print("=" * 68)
-            print("  Colab Local Pilot V4 — 主机真 Chrome 代开卡一键安装包已生成")
+            print(f"  Colab Local Pilot V{res.get('version', '4.3.0')} — 主机真 Chrome 代开卡一键安装包已生成")
             print("=" * 68)
             print(f"  傻瓜包目录 : {res['output_dir']}")
-            print(f"  一键脚本   : {res['installer_cmd']}")
+            print(f"  一键安装   : {res['installer_cmd']}")
+            print(f"  全自动OTA  : {res['enable_ota_cmd']}")
             print(f"  扩展目录   : {res['extension_dir']}")
             print(f"  私人中继仓 : {res['repo']} (孤儿分支: {res['branch']})")
             if res.get("github_branch"):
                 gb = res["github_branch"]
                 print(f"  分支初始化 : {'新建孤儿分支成功' if gb.get('created') else '孤儿分支已就绪'} (sha={str(gb.get('sha') or '')[:10]})")
-            print("  零泄漏确认 : 真实 Token 仅写入 _runtime/auth/ 与上述本地主机包，Git 仓库零密钥！")
+            if res.get("ota_publish"):
+                op = res["ota_publish"]
+                print(
+                    f"  云端OTA发布: v{op['version']} 已签名推送至 {op['path']} "
+                    f"(sha={str(op.get('sha') or '')[:10]}, sig={op.get('sig_prefix')}...)"
+                )
+            print("  零泄漏确认 : 真实 Token 仅写入 _runtime/auth/ 与上述本地主机包，云端发布包与 Git 仓库零密钥！")
+            print("=" * 68)
+        return EXIT_OK
+
+    if do_publish:
+        if args.offline:
+            err_msg = "--publish 需要联网推送至私有 pilot-host-relay 分支，不能与 --offline 同用。"
+            if args.json:
+                print(json.dumps({"ok": False, "error": err_msg}, indent=2, ensure_ascii=False))
+            else:
+                print(f"[colab-pilot] {err_msg}", file=sys.stderr)
+            return EXIT_ERROR
+        try:
+            pub = publish_host_extension_release(root_dir=paths["root"])
+        except Exception as exc:
+            msg = redact_secrets(str(exc))
+            if args.json:
+                print(json.dumps({"ok": False, "error": msg}, indent=2, ensure_ascii=False))
+            else:
+                print(f"[colab-pilot] 云端 OTA 发布失败：{msg}", file=sys.stderr)
+            return EXIT_ERROR
+
+        if args.json:
+            print(json.dumps(redact_obj(pub), indent=2, ensure_ascii=False))
+        else:
+            print("=" * 68)
+            print(f"  Colab Local Pilot — 主机扩展云端 OTA v{pub['version']} 发布成功")
+            print("=" * 68)
+            print(f"  目标中继仓 : {pub['repo']} (孤儿分支: {pub['branch']})")
+            print(f"  发布清单   : {pub['path']} ({len(pub['files'])} 个脱敏文件，绝不含 relay_config.json)")
+            print(f"  HMAC 签名  : sha256:{pub['sig_prefix']}... (sha={str(pub.get('sha') or '')[:10]})")
+            print("  自动升级   : 已开启主机 OTA 守护的电脑将在 1~2 分钟内自动写盘并无感热重载！")
             print("=" * 68)
         return EXIT_OK
 
     cfg = load_relay_config(paths["root"])
+    ota_meta = load_ota_release_meta(paths["root"])
     out_dir = Path(args.output).resolve() if args.output else DEFAULT_HOST_BUNDLE_DIR.resolve()
     info = {
         "configured": cfg is not None,
+        "local_extension_version": get_local_extension_version(paths["root"]),
+        "ota_published_version": ota_meta.get("version") if isinstance(ota_meta, dict) else None,
+        "ota_published_at": ota_meta.get("published_at") if isinstance(ota_meta, dict) else None,
         "repo": cfg["repo"] if cfg else None,
         "branch": cfg["branch"] if cfg else "pilot-host-relay",
         "bundle_dir": str(out_dir),
         "bundle_ready": (out_dir / "chrome_extension" / "relay_config.json").is_file()
         and (out_dir / "一键安装主机代开卡助手.cmd").is_file(),
+        "ota_installer_ready": (out_dir / "一键开启主机全自动云端更新.cmd").is_file()
+        and (out_dir / "ota" / "host_ota_updater.ps1").is_file(),
     }
     if args.json:
         print(json.dumps(redact_obj(info), indent=2, ensure_ascii=False))
     else:
         print(
             f"[colab-pilot] 主机中继配置={'已就绪' if info['configured'] else '未初始化'} | "
+            f"本地扩展=v{info['local_extension_version']} | "
+            f"云端OTA={('v' + str(info['ota_published_version'])) if info['ota_published_version'] else '未发布'} | "
             f"仓库={info['repo'] or '-'} ({info['branch']}) | "
             f"傻瓜包={'已生成' if info['bundle_ready'] else '未生成'} -> {info['bundle_dir']}"
         )
@@ -3120,11 +3356,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_adopt.add_argument("--json", action="store_true", help="输出 JSON")
     p_adopt.set_defaults(func=cmd_adopt)
 
-    # host-bundle (V4 host Chrome extension one-click package builder)
-    p_hb = sub.add_parser("host-bundle", help="初始化 GitHub 孤儿中继分支并生成主机真 Chrome 代开卡傻瓜一键安装包")
-    hb_grp = p_hb.add_mutually_exclusive_group()
-    hb_grp.add_argument("--build", action="store_true", help="初始化 pilot-host-relay 孤儿分支并生成主机一键安装包")
-    hb_grp.add_argument("--status", action="store_true", help="查看当前主机中继配置与傻瓜包状态")
+    # host-bundle (V4.3 host Chrome extension one-click package builder & cloud OTA publisher)
+    p_hb = sub.add_parser("host-bundle", help="初始化 GitHub 孤儿中继分支、生成主机安装包或一键云端 OTA 发布主机插件")
+    p_hb.add_argument("--build", action="store_true", help="初始化 pilot-host-relay 孤儿分支并生成主机一键安装包（含全自动 OTA 守护）")
+    p_hb.add_argument("--publish", action="store_true", help="将脱敏扩展源码计算 HMAC-SHA256 签名后发布到 pilot-host-relay 私有分支（主机自动热更新）")
+    p_hb.add_argument("--status", action="store_true", help="查看当前主机中继配置、本地扩展版本与云端 OTA 状态")
     p_hb.add_argument("--output", default=None, help="可选：自定义安装包输出目录（严禁指向 C 盘，默认 D:\\Orca-main\\主机代开卡一键安装包）")
     p_hb.add_argument("--offline", action="store_true", help="仅本地生成安装包，跳过联网检查/初始化 GitHub 孤儿分支")
     p_hb.add_argument("--json", action="store_true", help="输出 JSON")

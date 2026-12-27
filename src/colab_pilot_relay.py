@@ -44,7 +44,27 @@ from colab_pilot_fs import (
 DEFAULT_RELAY_BRANCH = "pilot-host-relay"
 DEFAULT_COMMAND_PATH = "command.json"
 DEFAULT_STATUS_PATH = "host_status.json"
+DEFAULT_EXTENSION_RELEASE_PATH = "extension_release.json"
+HOST_OTA_META_FILENAME = "host_ota_release_meta.json"
 HOST_HEARTBEAT_TTL_SEC = 420.0  # 7 min grace over 3-min heartbeat interval
+
+# Strictly whitelisted, clean, UTF-8 extension source files eligible for cloud OTA release.
+# CRITICAL: `relay_config.json` is NEVER included here (host keeps its local credentials intact).
+EXTENSION_RELEASE_FILES: tuple[str, ...] = (
+    "manifest.json",
+    "background.js",
+    "colab_content.js",
+    "popup.html",
+    "popup.js",
+)
+_SAFE_OTA_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_OTA_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[.-][A-Za-z0-9]+)?$")
+_OTA_FORBIDDEN_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bya29\.[A-Za-z0-9._\-]{12,}\b"),
+    re.compile(r"\b1//[A-Za-z0-9._\-]{12,}\b"),
+)
 
 DEFAULT_HOST_DOM_CONFIG: dict[str, Any] = {
     "ready_timeout_ms": 30000,
@@ -197,6 +217,163 @@ def verify_relay_command(cmd: dict[str, Any], relay_secret: str) -> bool:
         return False
     expected = sign_relay_command(cmd, relay_secret)
     return hmac.compare_digest(sig.lower(), expected.lower())
+
+
+def get_local_extension_version(root_dir: Path | None = None) -> str:
+    """Read current extension version from git-tracked ``host_chrome_extension/manifest.json``."""
+    from colab_pilot import PROJECT_ROOT
+
+    project_root = (root_dir or PROJECT_ROOT).resolve()
+    manifest_path = project_root / "host_chrome_extension" / "manifest.json"
+    data = read_json_safe(manifest_path, default=None)
+    if isinstance(data, dict) and data.get("version"):
+        return str(data["version"]).strip()
+    return "4.3.0"
+
+
+def _sha256_utf8_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def canonical_extension_release_string(payload: dict[str, Any]) -> str:
+    """Deterministic cross-platform (Python 3 / PowerShell 5.1) canonical string for OTA HMAC-SHA256."""
+    version = str(payload.get("version") or "").strip()
+    published_at = str(payload.get("published_at") or "").strip()
+    files = payload.get("files")
+    if not isinstance(files, dict) or not files:
+        raise RelayError("扩展发布包缺少 files 字段，无法计算签名。")
+    parts: list[str] = []
+    for rel_name in sorted(files.keys()):
+        content = files[rel_name]
+        if not isinstance(content, str):
+            raise RelayError(f"扩展发布包文件 {rel_name} 内容必须为 UTF-8 字符串。")
+        parts.append(f"{rel_name}={_sha256_utf8_hex(content)}")
+    return f"v1|{version}|{published_at}|" + ";".join(parts)
+
+
+def sign_extension_release(payload: dict[str, Any], relay_secret: str) -> str:
+    """Compute HMAC-SHA256 hex signature over the entire extension release bundle."""
+    if not relay_secret or not relay_secret.strip():
+        raise RelayError("缺少 relay_secret，无法为扩展发布包计算 HMAC-SHA256 签名。")
+    canonical = canonical_extension_release_string(payload)
+    return hmac.new(
+        relay_secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_extension_release(payload: dict[str, Any], relay_secret: str) -> tuple[bool, str]:
+    """Validate structure, anti-tamper filename guards, manifest version match, and HMAC-SHA256 signature."""
+    if not isinstance(payload, dict):
+        return False, "invalid_payload_type"
+    if not relay_secret or not relay_secret.strip():
+        return False, "missing_relay_secret"
+
+    version = str(payload.get("version") or "").strip()
+    if not _OTA_VERSION_RE.match(version):
+        return False, "invalid_version"
+
+    files = payload.get("files")
+    if not isinstance(files, dict) or "manifest.json" not in files:
+        return False, "missing_manifest"
+
+    for rel_name, content in files.items():
+        if not isinstance(rel_name, str) or not _SAFE_OTA_FILENAME_RE.match(rel_name) or ".." in rel_name:
+            return False, f"unsafe_filename:{rel_name}"
+        if rel_name.lower() == "relay_config.json":
+            return False, "forbidden_relay_config_in_release"
+        if not isinstance(content, str):
+            return False, f"non_string_content:{rel_name}"
+
+    try:
+        manifest_obj = json.loads(files["manifest.json"])
+    except Exception:
+        return False, "invalid_manifest_json"
+    if str(manifest_obj.get("version") or "").strip() != version:
+        return False, "manifest_version_mismatch"
+
+    sig = str(payload.get("sig") or "").strip().lower()
+    if not sig:
+        return False, "missing_signature"
+    try:
+        expected = sign_extension_release(payload, relay_secret).lower()
+    except Exception:
+        return False, "sign_computation_failed"
+    if not hmac.compare_digest(sig, expected):
+        return False, "signature_mismatch"
+    return True, "ok"
+
+
+def build_extension_release_payload(
+    template_dir: Path,
+    relay_secret: str,
+    *,
+    published_at: str | None = None,
+    forbidden_secrets: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
+    """Package clean ``host_chrome_extension/`` files into a signed OTA release payload (ZERO secrets)."""
+    tpl = Path(template_dir).resolve()
+    manifest_file = tpl / "manifest.json"
+    if not manifest_file.is_file():
+        raise FileNotFoundError(f"未找到扩展源码模板 manifest.json：{manifest_file}")
+
+    files: dict[str, str] = {}
+    file_hashes: dict[str, str] = {}
+    secret_needles = [s for s in (relay_secret, *forbidden_secrets) if isinstance(s, str) and len(s.strip()) >= 12]
+
+    for rel_name in EXTENSION_RELEASE_FILES:
+        if rel_name.lower() == "relay_config.json":
+            raise RelayError("安全红线：禁止将 relay_config.json 打包进云端扩展发布包！")
+        src = tpl / rel_name
+        if not src.is_file():
+            raise FileNotFoundError(f"扩展发布包缺少必要文件：{src}")
+        raw_text = src.read_text(encoding="utf-8")
+        # Normalize CRLF -> LF for deterministic cross-platform SHA-256 & HMAC calculation
+        norm_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        for pat in _OTA_FORBIDDEN_SECRET_PATTERNS:
+            if pat.search(norm_text):
+                raise RelayError(f"安全红线拦截：扩展文件 {rel_name} 中检测到疑似真实密钥/Token，拒绝发布！")
+        for needle in secret_needles:
+            if needle in norm_text:
+                raise RelayError(f"安全红线拦截：扩展文件 {rel_name} 中检测到本地密钥字面量，拒绝发布！")
+        files[rel_name] = norm_text
+        file_hashes[rel_name] = _sha256_utf8_hex(norm_text)
+
+    manifest_obj = json.loads(files["manifest.json"])
+    version = str(manifest_obj.get("version") or "").strip()
+    if not _OTA_VERSION_RE.match(version):
+        raise RelayError(f"manifest.json 版本号格式非法：{version!r}")
+
+    pub_at = published_at or _now_iso()
+    payload: dict[str, Any] = {
+        "schema": 1,
+        "version": version,
+        "published_at": pub_at,
+        "sig_alg": "hmac-sha256-v1",
+        "files": files,
+        "file_hashes": file_hashes,
+    }
+    payload["sig"] = sign_extension_release(payload, relay_secret)
+    ok, reason = verify_extension_release(payload, relay_secret)
+    if not ok:
+        raise RelayError(f"内部自检失败：扩展发布包签名校验未通过 ({reason})")
+    return payload
+
+
+def resolve_ota_meta_path(root_dir: Path | None = None) -> Path:
+    from colab_pilot import ensure_runtime_dirs
+
+    paths = ensure_runtime_dirs(root_dir)
+    p = paths["auth"] / HOST_OTA_META_FILENAME
+    if is_c_drive_path(p):
+        raise RuntimeError(f"Zero-C-drive policy violation: ota meta cannot be on C: ({p})")
+    return p
+
+
+def load_ota_release_meta(root_dir: Path | None = None) -> dict[str, Any] | None:
+    raw = read_json_safe(resolve_ota_meta_path(root_dir), default=None)
+    return raw if isinstance(raw, dict) else None
 
 
 def parse_github_sync_env(env_path: Path) -> tuple[str, str] | None:
@@ -660,11 +837,12 @@ class GitHubRelayClient:
         message: str,
         *,
         max_retries: int = 3,
+        redact: bool = True,
     ) -> dict[str, Any]:
         """Write JSON file to orphan branch with automatic HTTP 409 SHA conflict retry."""
         clean_path = path.lstrip("/")
         endpoint = f"/repos/{self.repo}/contents/{urllib.parse.quote(clean_path, safe='/')}"
-        safe_data = _redact_obj(data)
+        safe_data = _redact_obj(data) if redact else data
         encoded = base64.b64encode((json.dumps(safe_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")).decode("ascii")
 
         attempts = max(1, int(max_retries))
@@ -769,45 +947,622 @@ class GitHubRelayClient:
         base["host_online"] = bool(is_heartbeat_fresh(base.get("heartbeat_at")))
         return base, not_mod
 
+    def read_extension_release(self, *, use_etag: bool = True) -> tuple[dict[str, Any] | None, bool]:
+        data, _, not_mod = self.read_json_file(DEFAULT_EXTENSION_RELEASE_PATH, use_etag=use_etag)
+        return data, not_mod
+
+    def publish_extension_release(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Publish a verified, zero-secret, HMAC-SHA256 signed ``extension_release.json`` to orphan branch."""
+        ok, reason = verify_extension_release(payload, self.relay_secret)
+        if not ok:
+            raise RelayError(f"拒绝发布未通过签名或安全校验的扩展包：{reason}")
+        version = str(payload["version"])
+        res = self.write_json_file(
+            DEFAULT_EXTENSION_RELEASE_PATH,
+            payload,
+            f"ota-release: host-extension v{version}",
+            redact=False,
+        )
+        return {
+            "ok": True,
+            "path": DEFAULT_EXTENSION_RELEASE_PATH,
+            "version": version,
+            "published_at": payload.get("published_at"),
+            "sha": res.get("sha"),
+            "files": sorted((payload.get("files") or {}).keys()),
+            "sig_prefix": str(payload.get("sig") or "")[:12],
+        }
+
+
+def publish_host_extension_release(
+    *,
+    root_dir: Path | None = None,
+    env_candidates: tuple[Path, ...] | list[Path] | None = None,
+    relay_client: GitHubRelayClient | None = None,
+) -> dict[str, Any]:
+    """Package clean ``host_chrome_extension/``, sign with HMAC-SHA256, and push ``extension_release.json``."""
+    from colab_pilot import PROJECT_ROOT
+
+    project_root = (root_dir or PROJECT_ROOT).resolve()
+    template_dir = project_root / "host_chrome_extension"
+    cfg = load_or_init_relay_config(root_dir=project_root, env_candidates=env_candidates)
+    client = relay_client or GitHubRelayClient.from_config(cfg)
+    branch_info = client.ensure_orphan_branch()
+
+    payload = build_extension_release_payload(
+        template_dir,
+        cfg["relay_secret"],
+        forbidden_secrets=(cfg["token"], cfg["relay_secret"]),
+    )
+    pub_res = client.publish_extension_release(payload)
+    meta = {
+        "version": pub_res["version"],
+        "published_at": pub_res["published_at"],
+        "sha": pub_res.get("sha"),
+        "files": pub_res["files"],
+        "repo": cfg["repo"],
+        "branch": cfg["branch"],
+        "sig_prefix": pub_res["sig_prefix"],
+        "updated_at": _now_iso(),
+    }
+    write_json_atomic_raw(resolve_ota_meta_path(project_root), meta)
+    return {
+        **pub_res,
+        "repo": cfg["repo"],
+        "branch": cfg["branch"],
+        "github_branch": branch_info,
+    }
+
 
 # ---------------------------------------------------------------------------
 # One-Click Host Chrome Bundle Builder (D:\Orca-main\主机代开卡一键安装包)
 # ---------------------------------------------------------------------------
 
 
-def _render_host_installer_cmd() -> str:
-    """Generate pure-Windows zero-dependency one-click installer CMD for the host PC."""
+def _render_host_ota_updater_ps1() -> str:
+    """Generate pure Windows PowerShell 5.1 silent cloud OTA updater daemon for the host PC."""
+    return r"""param(
+    [string]$ExtDir = "",
+    [int]$IntervalSec = 90,
+    [switch]$RunOnce,
+    [string]$ReleaseJsonPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($ExtDir)) {
+    $ParentDir = Split-Path -Parent $ScriptDir
+    $ExtDir = Join-Path $ParentDir "chrome_extension"
+}
+$ExtDir = [System.IO.Path]::GetFullPath($ExtDir)
+$OtaDir = if (Test-Path -LiteralPath $ScriptDir) { $ScriptDir } else { Join-Path (Split-Path -Parent $ExtDir) "ota" }
+if (-not (Test-Path -LiteralPath $OtaDir)) {
+    New-Item -ItemType Directory -Path $OtaDir -Force | Out-Null
+}
+
+$LogPath = Join-Path $OtaDir "ota_updater.log"
+$StatePath = Join-Path $OtaDir "ota_state.json"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Redact-OtaText {
+    param([string]$Text, [string]$Token = "", [string]$Secret = "")
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    $out = $Text
+    if (-not [string]::IsNullOrEmpty($Token)) { $out = $out.Replace($Token, "***TOKEN***") }
+    if (-not [string]::IsNullOrEmpty($Secret)) { $out = $out.Replace($Secret, "***TOKEN***") }
+    $out = [regex]::Replace($out, "\bgh[pousr]_[A-Za-z0-9_]{16,}\b", "***TOKEN***")
+    $out = [regex]::Replace($out, "\bgithub_pat_[A-Za-z0-9_]{20,}\b", "***TOKEN***")
+    $out = [regex]::Replace($out, "(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}", '$1***TOKEN***')
+    return $out
+}
+
+function Write-OtaLog {
+    param([string]$Message, [string]$Token = "", [string]$Secret = "")
+    try {
+        if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Length -gt 524288)) {
+            $oldLines = Get-Content -LiteralPath $LogPath -Tail 200 -Encoding UTF8 -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllLines($LogPath, @($oldLines), $Utf8NoBom)
+        }
+        $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $safe = Redact-OtaText -Text $Message -Token $Token -Secret $Secret
+        [System.IO.File]::AppendAllText($LogPath, "[$ts] $safe`r`n", $Utf8NoBom)
+    } catch {
+        # Best-effort logging only
+    }
+}
+
+function Get-Sha256HexUtf8 {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $Utf8NoBom.GetBytes($Text)
+        $hash = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hash).Replace("-", "").ToLowerInvariant())
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-HmacSha256HexUtf8 {
+    param([string]$Secret, [string]$Message)
+    $keyBytes = $Utf8NoBom.GetBytes($Secret)
+    $msgBytes = $Utf8NoBom.GetBytes($Message)
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$keyBytes)
+    try {
+        $mac = $hmac.ComputeHash($msgBytes)
+        return ([System.BitConverter]::ToString($mac).Replace("-", "").ToLowerInvariant())
+    } finally {
+        $hmac.Dispose()
+    }
+}
+
+function Compare-ConstantTimeHex {
+    param([string]$A, [string]$B)
+    if ([string]::IsNullOrEmpty($A) -or [string]::IsNullOrEmpty($B)) { return $false }
+    $x = $A.Trim().ToLowerInvariant()
+    $y = $B.Trim().ToLowerInvariant()
+    if ($x.Length -ne $y.Length) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $x.Length; $i++) {
+        $diff = $diff -bor ([int][char]$x[$i] -bxor [int][char]$y[$i])
+    }
+    return ($diff -eq 0)
+}
+
+function Read-JsonFileUtf8 {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    return ($raw | ConvertFrom-Json)
+}
+
+function Write-TextFileAtomic {
+    param([string]$TargetPath, [string]$Content)
+    $dir = Split-Path -Parent $TargetPath
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $tmpPath = "$TargetPath.ota.$([System.Guid]::NewGuid().ToString('N').Substring(0,8)).tmp"
+    [System.IO.File]::WriteAllText($tmpPath, $Content, $Utf8NoBom)
+    $replaced = $false
+    for ($i = 0; $i -lt 5; $i++) {
+        try {
+            if (Test-Path -LiteralPath $TargetPath) {
+                [System.IO.File]::Copy($tmpPath, $TargetPath, $true)
+                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+            } else {
+                [System.IO.File]::Move($tmpPath, $TargetPath)
+            }
+            $replaced = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds (120 * ($i + 1))
+        }
+    }
+    if (-not $replaced) {
+        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        throw "Failed to atomically write $TargetPath"
+    }
+}
+
+function Test-LocalPortOpen {
+    param([string]$HostName, [int]$Port, [int]$TimeoutMs = 250)
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($HostName, $Port, $null, $null)
+        $ok = $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)
+        if ($ok -and $client.Connected) {
+            $client.EndConnect($iar)
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
+function Invoke-GitHubContentsGet {
+    param(
+        [string]$Url,
+        [string]$Token,
+        [string]$Etag = "",
+        [string]$ProxyUrl = ""
+    )
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = "GET"
+    $req.Timeout = 20000
+    $req.ReadWriteTimeout = 20000
+    $req.UserAgent = "colab-pilot-host-ota-v4.3"
+    $req.Accept = "application/vnd.github+json"
+    $req.Headers["Authorization"] = "Bearer $Token"
+    $req.Headers["X-GitHub-Api-Version"] = "2022-11-28"
+    if (-not [string]::IsNullOrWhiteSpace($Etag)) {
+        $req.Headers["If-None-Match"] = $Etag
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ProxyUrl)) {
+        $req.Proxy = New-Object System.Net.WebProxy($ProxyUrl, $true)
+    } else {
+        $sysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+        if ($null -ne $sysProxy) {
+            $sysProxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
+            $req.Proxy = $sysProxy
+        }
+    }
+
+    try {
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        try {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try {
+                $body = $sr.ReadToEnd()
+            } finally {
+                $sr.Dispose()
+            }
+            return @{
+                Status = [int]$resp.StatusCode
+                Etag = [string]$resp.Headers["ETag"]
+                Body = $body
+                NotModified = $false
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch [System.Net.WebException] {
+        $wresp = $_.Exception.Response
+        if ($null -ne $wresp) {
+            $httpResp = [System.Net.HttpWebResponse]$wresp
+            $code = [int]$httpResp.StatusCode
+            $newEtag = [string]$httpResp.Headers["ETag"]
+            $httpResp.Close()
+            if ($code -eq 304) {
+                return @{
+                    Status = 304
+                    Etag = if ([string]::IsNullOrWhiteSpace($newEtag)) { $Etag } else { $newEtag }
+                    Body = ""
+                    NotModified = $true
+                }
+            }
+            return @{
+                Status = $code
+                Etag = $Etag
+                Body = ""
+                NotModified = $false
+            }
+        }
+        throw
+    }
+}
+
+function Fetch-ReleasePayloadWithProxyFallback {
+    param([object]$Cfg, [string]$Etag)
+    $repo = [string]$Cfg.repo
+    $branch = if ([string]::IsNullOrWhiteSpace([string]$Cfg.branch)) { "pilot-host-relay" } else { [string]$Cfg.branch }
+    $url = "https://api.github.com/repos/$repo/contents/extension_release.json?ref=$([System.Uri]::EscapeDataString($branch))"
+
+    $envProxy = if (-not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY)) { $env:HTTPS_PROXY } elseif (-not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY)) { $env:HTTP_PROXY } else { "" }
+    try {
+        return (Invoke-GitHubContentsGet -Url $url -Token ([string]$Cfg.token) -Etag $Etag -ProxyUrl $envProxy)
+    } catch {
+        # Fallback: probe common local desktop proxy ports if WinINET system proxy did not reach GitHub
+        foreach ($port in @(7897, 7890, 7891, 10809, 10808, 1080)) {
+            if (Test-LocalPortOpen -HostName "127.0.0.1" -Port $port) {
+                try {
+                    return (Invoke-GitHubContentsGet -Url $url -Token ([string]$Cfg.token) -Etag $Etag -ProxyUrl "http://127.0.0.1:$port")
+                } catch {
+                    # Try next proxy candidate
+                }
+            }
+        }
+        throw
+    }
+}
+
+function Test-ReleasePayloadSecurity {
+    param([object]$Release, [string]$RelaySecret)
+    if ($null -eq $Release) { return @{ Ok = $false; Reason = "null_release" } }
+    $version = [string]$Release.version
+    if ($version -notmatch '^\d+\.\d+\.\d+([.-][A-Za-z0-9]+)?$') {
+        return @{ Ok = $false; Reason = "invalid_version" }
+    }
+    $publishedAt = [string]$Release.published_at
+    $filesObj = $Release.files
+    if ($null -eq $filesObj) {
+        return @{ Ok = $false; Reason = "missing_files" }
+    }
+
+    $names = @($filesObj.PSObject.Properties.Name | Sort-Object)
+    if ($names.Count -eq 0 -or ($names -notcontains "manifest.json")) {
+        return @{ Ok = $false; Reason = "missing_manifest" }
+    }
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $names) {
+        if ($name -notmatch '^[A-Za-z0-9._-]+$' -or $name.Contains("..")) {
+            return @{ Ok = $false; Reason = "unsafe_filename:$name" }
+        }
+        if ($name.ToLowerInvariant() -eq "relay_config.json") {
+            return @{ Ok = $false; Reason = "forbidden_relay_config" }
+        }
+        $val = $filesObj.$name
+        if ($null -eq $val -or ($val -isnot [string])) {
+            return @{ Ok = $false; Reason = "non_string_file:$name" }
+        }
+        $norm = ([string]$val).Replace("`r`n", "`n").Replace("`r", "`n")
+        $h = Get-Sha256HexUtf8 -Text $norm
+        $parts.Add("$name=$h")
+    }
+
+    try {
+        $manifestParsed = ([string]$filesObj.'manifest.json') | ConvertFrom-Json
+    } catch {
+        return @{ Ok = $false; Reason = "invalid_manifest_json" }
+    }
+    if ([string]$manifestParsed.version -ne $version) {
+        return @{ Ok = $false; Reason = "manifest_version_mismatch" }
+    }
+
+    $sig = [string]$Release.sig
+    if ([string]::IsNullOrWhiteSpace($sig)) {
+        return @{ Ok = $false; Reason = "missing_signature" }
+    }
+    $canonical = "v1|$version|$publishedAt|" + ($parts -join ";")
+    $expectedSig = Get-HmacSha256HexUtf8 -Secret $RelaySecret -Message $canonical
+    if (-not (Compare-ConstantTimeHex -A $sig -B $expectedSig)) {
+        return @{ Ok = $false; Reason = "hmac_signature_mismatch" }
+    }
+    return @{ Ok = $true; Reason = "ok"; Version = $version; Names = $names }
+}
+
+function Invoke-OtaSyncOnce {
+    $cfgPath = Join-Path $ExtDir "relay_config.json"
+    $cfg = Read-JsonFileUtf8 -Path $cfgPath
+    if ($null -eq $cfg -or [string]::IsNullOrWhiteSpace([string]$cfg.relay_secret)) {
+        Write-OtaLog "Skip: relay_config.json missing or incomplete in $ExtDir"
+        return 2
+    }
+    $token = [string]$cfg.token
+    $secret = [string]$cfg.relay_secret
+
+    $state = Read-JsonFileUtf8 -Path $StatePath
+    $lastEtag = if ($null -ne $state -and $state.etag) { [string]$state.etag } else { "" }
+
+    $release = $null
+    $newEtag = $lastEtag
+    if (-not [string]::IsNullOrWhiteSpace($ReleaseJsonPath)) {
+        $rawRel = [System.IO.File]::ReadAllText($ReleaseJsonPath, [System.Text.Encoding]::UTF8)
+        $release = $rawRel | ConvertFrom-Json
+    } else {
+        if ([string]::IsNullOrWhiteSpace([string]$cfg.repo) -or [string]::IsNullOrWhiteSpace($token)) {
+            Write-OtaLog "Skip: repo or token missing in relay_config.json"
+            return 2
+        }
+        $http = Fetch-ReleasePayloadWithProxyFallback -Cfg $cfg -Etag $lastEtag
+        if ($http.NotModified) {
+            return 0
+        }
+        if ($http.Status -eq 404) {
+            return 0
+        }
+        if ($http.Status -ne 200) {
+            Write-OtaLog "GitHub API returned HTTP $($http.Status) checking extension_release.json" -Token $token -Secret $secret
+            return 1
+        }
+        $newEtag = [string]$http.Etag
+        $ghObj = $http.Body | ConvertFrom-Json
+        $cleanB64 = ([string]$ghObj.content) -replace '\s+', ''
+        $decodedJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($cleanB64))
+        $release = $decodedJson | ConvertFrom-Json
+    }
+
+    $verify = Test-ReleasePayloadSecurity -Release $release -RelaySecret $secret
+    if (-not $verify.Ok) {
+        Write-OtaLog "SECURITY REJECTED extension_release.json ($($verify.Reason)); disk untouched!" -Token $token -Secret $secret
+        return 3
+    }
+
+    $targetVer = [string]$verify.Version
+    $diskManifestPath = Join-Path $ExtDir "manifest.json"
+    $diskVer = ""
+    try {
+        $dm = Read-JsonFileUtf8 -Path $diskManifestPath
+        if ($null -ne $dm -and $dm.version) { $diskVer = [string]$dm.version }
+    } catch {}
+
+    if ($diskVer -ne $targetVer) {
+        # Write all JS/HTML files FIRST, and manifest.json VERY LAST so Chrome sees a complete tree before auto-reload!
+        $orderedNames = @($verify.Names | Where-Object { $_ -ne "manifest.json" }) + @("manifest.json")
+        foreach ($fname in $orderedNames) {
+            if ($fname.ToLowerInvariant() -eq "relay_config.json") { continue }
+            $dst = Join-Path $ExtDir $fname
+            $content = ([string]$release.files.$fname).Replace("`r`n", "`n").Replace("`r", "`n")
+            Write-TextFileAtomic -TargetPath $dst -Content $content
+        }
+        Write-OtaLog "OTA APPLIED: upgraded host extension on disk from v$diskVer -> v$targetVer ($($orderedNames.Count) files; relay_config.json preserved)." -Token $token -Secret $secret
+    }
+
+    $nextState = @{
+        etag = $newEtag
+        last_version = $targetVer
+        checked_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    } | ConvertTo-Json -Depth 4
+    Write-TextFileAtomic -TargetPath $StatePath -Content ($nextState + "`n")
+    return 0
+}
+
+if ($RunOnce) {
+    $rc = Invoke-OtaSyncOnce
+    exit $rc
+}
+
+# Single-instance named mutex so repeated installer runs never spawn duplicate daemons
+$mutexHash = (Get-Sha256HexUtf8 -Text $ExtDir.ToLowerInvariant()).Substring(0, 12)
+$mutexName = "Local\ColabPilotHostOTA_$mutexHash"
+$createdNew = $false
+$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+if (-not $createdNew) {
+    exit 0
+}
+
+try {
+    Write-OtaLog "Host OTA daemon started (ExtDir=$ExtDir, IntervalSec=$IntervalSec)."
+    $safeInterval = if ($IntervalSec -lt 30) { 30 } else { $IntervalSec }
+    while ($true) {
+        try {
+            [void](Invoke-OtaSyncOnce)
+        } catch {
+            Write-OtaLog "OTA check error: $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds $safeInterval
+    }
+} finally {
+    try { $mutex.ReleaseMutex() } catch {}
+    $mutex.Dispose()
+}
+"""
+
+
+def _render_host_ota_launcher_vbs() -> str:
+    """Generate zero-window VBScript launcher for ``host_ota_updater.ps1`` (no console flash)."""
+    return (
+        'Set fso = CreateObject("Scripting.FileSystemObject")\n'
+        'Set sh = CreateObject("WScript.Shell")\n'
+        'scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)\n'
+        'ps1Path = scriptDir & "\\host_ota_updater.ps1"\n'
+        'cmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1Path & """"\n'
+        'sh.Run cmd, 0, False\n'
+    )
+
+
+def _render_host_enable_ota_cmd() -> str:
+    """Generate standalone one-click CMD to activate full-auto cloud OTA updates on the host PC."""
     return r"""@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title Colab Pilot V4.2 - 主机真 Chrome 代开卡助手一键安装（只需做一次）
+title Colab Pilot V4.3.0 - 一键开启主机全自动云端更新（以后永免传文件、免点刷新）
 
 echo ============================================================================
-echo   Colab Pilot V4.2.0 — 主机真 Chrome 代开卡助手 · 一键傻瓜安装工具
+echo   Colab Pilot V4.3.0 — 一键开启主机全自动云端更新（OTA 闭环）
+echo ============================================================================
+echo.
+echo   [开启后你将彻底告别手动更新！]
+echo     1. 后台无黑框守护每 90 秒零额度（ETag 304）检查你的私人中继分支
+echo     2. 发现新版先用本地 relay_secret 校验 HMAC-SHA256 防篡改签名再写盘
+echo     3. Chrome 扩展在空闲态自动调用 chrome.runtime.reload() 无感热重载生效
+echo     4. 以后在笔记本跑一句 colab-pilot host-bundle --publish，主机 1~2 分钟自动升级！
+echo.
+
+set "SRC_EXT=%~dp0chrome_extension"
+set "SRC_OTA=%~dp0ota"
+if not exist "%SRC_EXT%\manifest.json" (
+    echo [错误] 未找到 chrome_extension\manifest.json，请确保完整复制了整个安装包文件夹！
+    pause
+    exit /b 1
+)
+if not exist "%SRC_OTA%\host_ota_updater.ps1" (
+    echo [错误] 未找到 ota\host_ota_updater.ps1，请使用 V4.3.0+ 重新生成的安装包！
+    pause
+    exit /b 1
+)
+
+set "BASE_DIR=%LOCALAPPDATA%\ColabPilotHost"
+if exist "D:\" (
+    set "BASE_DIR=D:\ColabPilotHost"
+)
+set "TARGET_EXT=%BASE_DIR%\chrome_extension"
+set "TARGET_OTA=%BASE_DIR%\ota"
+
+echo [步骤 1/3] 正在升级主机扩展到 V4.3.0 并安装云端自更新守护脚本...
+if not exist "%TARGET_EXT%" mkdir "%TARGET_EXT%"
+if not exist "%TARGET_OTA%" mkdir "%TARGET_OTA%"
+xcopy /E /I /Y /Q "%SRC_EXT%\*" "%TARGET_EXT%\" >nul
+if errorlevel 1 (
+    echo [错误] 写入 %TARGET_EXT% 失败，请检查权限！
+    pause
+    exit /b 1
+)
+xcopy /E /I /Y /Q "%SRC_OTA%\*" "%TARGET_OTA%\" >nul
+if errorlevel 1 (
+    echo [错误] 写入 %TARGET_OTA% 失败，请检查权限！
+    pause
+    exit /b 1
+)
+echo   [完成] 扩展目录: %TARGET_EXT%
+echo   [完成] 更新守护: %TARGET_OTA%
+echo.
+
+echo [步骤 2/3] 正在注册 Windows 开机无黑框自动启动并立即拉起后台守护...
+set "OTA_VBS=%TARGET_OTA%\host_ota_launcher.vbs"
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "ColabPilotHostOTA" /t REG_SZ /d "wscript.exe //B //Nologo \"%OTA_VBS%\"" /f >nul
+start "" wscript.exe //B //Nologo "%OTA_VBS%"
+echo   [完成] 已注册开机无黑框自启（HKCU\...\Run\ColabPilotHostOTA）并已在后台静默启动！
+echo.
+
+echo [步骤 3/3] 正在打开 Chrome 扩展管理页完成最后一次手工刷新升至 v4.3.0...
+set "CHROME_EXE="
+if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+if not defined CHROME_EXE if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
+if not defined CHROME_EXE if exist "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+if defined CHROME_EXE (
+    start "" "%CHROME_EXE%" "chrome://extensions/"
+)
+
+echo.
+echo ============================================================================
+echo   【最后一次动手：只需点一下刷新小圆圈升到 v4.3.0！】
+echo ============================================================================
+echo.
+echo   在 Chrome 扩展页找到「Colab Pilot 主机代开卡助手」，点右下角【刷新】小圆圈：
+echo     - 确认版本号变为  4.3.0  后即可关闭远程桌面！
+echo     - 从此以后，你永远不用再向主机传任何文件、也永远不用再点刷新按钮！
+echo.
+echo ============================================================================
+pause
+endlocal
+"""
+
+
+def _render_host_installer_cmd() -> str:
+    """Generate pure-Windows zero-dependency one-click installer CMD for the host PC (V4.3.0 + Auto OTA)."""
+    return r"""@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+
+title Colab Pilot V4.3 - 主机真 Chrome 代开卡助手一键安装（只需做一次，内置全自动云端更新）
+
+echo ============================================================================
+echo   Colab Pilot V4.3.0 — 主机真 Chrome 代开卡助手 · 一键傻瓜安装工具
 echo ============================================================================
 echo.
 echo   [特点]
 echo     - 全程使用你这台电脑的原装已登录 Chrome，0 换 IP、0 重新登录、0 爬虫指纹
 echo     - 闲时对 Google 零请求；收到你笔记本 :8765 指令才按真人节奏温和开卡
-echo     - V4.2.0 深度修复 MWC/Shadow DOM 选卡回读核验（绝不误开 CPU），并带硬件选项 X-Ray 诊断
-echo     - 支持远程热调优选择器（dom_config），今后无需反复折腾主机重装插件
+echo     - V4.3.0 内置「全自动云端热更新 (OTA) + HMAC-SHA256 防篡改签名 + 免点刷新自动重载」
+echo     - 只需在主机安装这一次，今后在笔记本发布新版，主机 1~2 分钟自动升级！
 echo.
 
 set "SRC_EXT=%~dp0chrome_extension"
+set "SRC_OTA=%~dp0ota"
 if not exist "%SRC_EXT%\manifest.json" (
     echo [错误] 未找到 chrome_extension\manifest.json，请确保完整解压/复制了整个安装包文件夹！
     pause
     exit /b 1
 )
 
-rem 1. 优先安装到主机 D:\ColabPilotHost\chrome_extension，若无 D 盘则回退到 LOCALAPPDATA
-set "TARGET_DIR=%LOCALAPPDATA%\ColabPilotHost\chrome_extension"
+rem 1. 优先安装到主机 D:\ColabPilotHost，若无 D 盘则回退到 LOCALAPPDATA
+set "BASE_DIR=%LOCALAPPDATA%\ColabPilotHost"
 if exist "D:\" (
-    set "TARGET_DIR=D:\ColabPilotHost\chrome_extension"
+    set "BASE_DIR=D:\ColabPilotHost"
 )
+set "TARGET_DIR=%BASE_DIR%\chrome_extension"
+set "TARGET_OTA=%BASE_DIR%\ota"
 
-echo [步骤 1/4] 正在将 V4.2.0 扩展固定保存到安全目录（避免以后误删桌面安装包导致扩展失效）...
+echo [步骤 1/5] 正在将 V4.3.0 扩展固定保存到安全目录（避免以后误删桌面安装包导致扩展失效）...
 echo   目标目录: %TARGET_DIR%
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 xcopy /E /I /Y /Q "%SRC_EXT%\*" "%TARGET_DIR%\" >nul
@@ -816,15 +1571,28 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo   [完成] V4.2.0 扩展与私人加密信箱配置已自动就位（无需填任何 Token 或端口）。
+echo   [完成] V4.3.0 扩展与私人加密信箱配置已自动就位（无需填任何 Token 或端口）。
 echo.
 
-echo [步骤 2/4] 正在设置插电不自动休眠断网（不影响正常息屏省电）...
+echo [步骤 2/5] 正在安装无黑框全自动云端热更新守护（ColabPilotHostOTA）...
+if exist "%SRC_OTA%\host_ota_updater.ps1" (
+    if not exist "%TARGET_OTA%" mkdir "%TARGET_OTA%"
+    xcopy /E /I /Y /Q "%SRC_OTA%\*" "%TARGET_OTA%\" >nul
+    set "OTA_VBS=%TARGET_OTA%\host_ota_launcher.vbs"
+    reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "ColabPilotHostOTA" /t REG_SZ /d "wscript.exe //B //Nologo \"%OTA_VBS%\"" /f >nul
+    start "" wscript.exe //B //Nologo "%OTA_VBS%"
+    echo   [完成] 已开启全自动云端热更新守护（开机无黑框自启，以后永免重传文件与手工刷新）。
+) else (
+    echo   [提示] 未发现 ota 目录，跳过自动更新守护安装。
+)
+echo.
+
+echo [步骤 3/5] 正在设置插电不自动休眠断网（不影响正常息屏省电）...
 powercfg /change standby-timeout-ac 0 >nul 2>&1
 echo   [完成] 已防止主机插电待机断网。
 echo.
 
-echo [步骤 3/4] 正在定位本机 Chrome 并配置开机后台托盘静默保活...
+echo [步骤 4/5] 正在定位本机 Chrome 并配置开机后台托盘静默保活...
 set "CHROME_EXE="
 if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
 if not defined CHROME_EXE if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
@@ -844,7 +1612,7 @@ if defined CHROME_EXE (
 )
 echo.
 
-echo [步骤 4/4] 正在将扩展路径复制到剪贴板，并自动打开 Chrome 扩展管理页...
+echo [步骤 5/5] 正在将扩展路径复制到剪贴板，并自动打开 Chrome 扩展管理页...
 powershell -NoProfile -Command "Set-Clipboard -Value '%TARGET_DIR%'" >nul 2>&1
 if errorlevel 1 (
     <nul set /p="%TARGET_DIR%" | clip
@@ -856,7 +1624,7 @@ if defined CHROME_EXE (
 
 echo.
 echo ============================================================================
-echo   【最后 3 步，总共只需 10 秒，做完一劳永逸】
+echo   【最后 3 步，总共只需 10 秒，做完一劳永逸（以后自动更新！）】
 echo ============================================================================
 echo.
 echo   扩展文件夹路径已自动复制到你的剪贴板：
@@ -865,9 +1633,9 @@ echo.
 echo   请在刚刚打开的 Chrome 窗口中依次操作：
 echo     1. 打开页面右上角的【开发者模式】开关
 echo     2. 点击左上角【加载已解压的扩展程序】，在弹窗顶部地址栏直接按 Ctrl+V 回车，然后点【选择文件夹】
-echo        （若以前已装过旧版，直接点插件卡片右下角的刷新小圆圈即可升到 4.2.0！）
-echo     3. 点一下 Chrome 右上角的「Colab Pilot 主机代开卡助手」图标，确认版本为 v4.2.0 且看到绿灯「已连接私人加密信箱」
-echo        （如已看到绿灯，直接关闭远程桌面即可，以后全程在自己电脑 :8765 一键遥控！）
+echo        （若以前已装过旧版，直接点插件卡片右下角的刷新小圆圈即可升到 4.3.0！）
+echo     3. 点一下 Chrome 右上角的「Colab Pilot 主机代开卡助手」图标，确认版本为 v4.3.0 且看到绿灯「已连接私人加密信箱」
+echo        （以后升级将由后台自动拉取并热重载，永远不用再手动传文件和点刷新！）
 echo.
 echo ============================================================================
 pause
@@ -876,19 +1644,20 @@ endlocal
 
 
 def _render_host_hot_update_cmd() -> str:
-    """Generate a 5-second one-click in-place hot-update CMD for already-installed host extensions."""
+    """Generate a 5-second one-click in-place hot-update CMD that also activates full-auto OTA (V4.3.0)."""
     return r"""@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
 
-title Colab Pilot V4.2.0 - 一键热更新已装插件（5 秒搞定，免重选文件夹）
+title Colab Pilot V4.3.0 - 一键热更新已装插件并开启全自动云端更新
 
 echo ============================================================================
-echo   Colab Pilot V4.2.0 — 一键覆盖热更新已装主机 Chrome 插件
+echo   Colab Pilot V4.3.0 — 一键覆盖热更新已装主机 Chrome 插件 + 开启自动 OTA
 echo ============================================================================
 echo.
 
 set "SRC_EXT=%~dp0chrome_extension"
+set "SRC_OTA=%~dp0ota"
 if not exist "%SRC_EXT%\manifest.json" (
     echo [错误] 未找到 chrome_extension\manifest.json，请确保完整复制了整个安装包文件夹！
     pause
@@ -896,14 +1665,15 @@ if not exist "%SRC_EXT%\manifest.json" (
 )
 
 set "UPDATED_ANY=0"
+set "PRIMARY_BASE=%LOCALAPPDATA%\ColabPilotHost"
 
 if exist "D:\" (
-    set "DST_D=D:\ColabPilotHost\chrome_extension"
+    set "PRIMARY_BASE=D:\ColabPilotHost"
     if not exist "D:\ColabPilotHost\chrome_extension" mkdir "D:\ColabPilotHost\chrome_extension"
     echo [同步 1] 正在覆盖更新到: D:\ColabPilotHost\chrome_extension
     xcopy /E /I /Y /Q "%SRC_EXT%\*" "D:\ColabPilotHost\chrome_extension\" >nul
     if not errorlevel 1 (
-        echo   [完成] D:\ColabPilotHost\chrome_extension 已更新至 V4.2.0！
+        echo   [完成] D:\ColabPilotHost\chrome_extension 已更新至 V4.3.0！
         set "UPDATED_ANY=1"
     )
 )
@@ -913,7 +1683,7 @@ if exist "%DST_L%" (
     echo [同步 2] 检测到备选目录，同时覆盖更新到: %DST_L%
     xcopy /E /I /Y /Q "%SRC_EXT%\*" "%DST_L%\" >nul
     if not errorlevel 1 (
-        echo   [完成] %DST_L% 已更新至 V4.2.0！
+        echo   [完成] %DST_L% 已更新至 V4.3.0！
         set "UPDATED_ANY=1"
     )
 ) else if "%UPDATED_ANY%"=="0" (
@@ -921,7 +1691,7 @@ if exist "%DST_L%" (
     echo [同步 1] 正在覆盖更新到: %DST_L%
     xcopy /E /I /Y /Q "%SRC_EXT%\*" "%DST_L%\" >nul
     if not errorlevel 1 (
-        echo   [完成] %DST_L% 已更新至 V4.2.0！
+        echo   [完成] %DST_L% 已更新至 V4.3.0！
         set "UPDATED_ANY=1"
     )
 )
@@ -930,6 +1700,15 @@ if "%UPDATED_ANY%"=="0" (
     echo [错误] 未能写入任何目标目录，请右键「以管理员身份运行」或检查目录权限。
     pause
     exit /b 1
+)
+
+if exist "%SRC_OTA%\host_ota_updater.ps1" (
+    set "TARGET_OTA=%PRIMARY_BASE%\ota"
+    if not exist "%TARGET_OTA%" mkdir "%TARGET_OTA%"
+    xcopy /E /I /Y /Q "%SRC_OTA%\*" "%TARGET_OTA%\" >nul
+    reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "ColabPilotHostOTA" /t REG_SZ /d "wscript.exe //B //Nologo \"%TARGET_OTA%\host_ota_launcher.vbs\"" /f >nul
+    start "" wscript.exe //B //Nologo "%TARGET_OTA%\host_ota_launcher.vbs"
+    echo [完成] 已同步开启全自动云端热更新守护（ColabPilotHostOTA），以后永远免传文件、免点刷新！
 )
 
 set "CHROME_EXE="
@@ -942,14 +1721,15 @@ if defined CHROME_EXE (
 
 echo.
 echo ============================================================================
-echo   【最后只需 1 步（5 秒搞定，无需重新选文件夹！）】
+echo   【最后只需点这最后 1 次刷新，以后全自动云端更新！】
 echo ============================================================================
 echo.
 echo   在 Chrome 扩展页 (chrome://extensions/) 找到：
 echo     「Colab Pilot 主机代开卡助手」
 echo.
 echo   点一下卡片右下角那个小圆圈【刷新】图标，
-echo   确认版本号变成  4.2.0  即可立刻关闭远程桌面！
+echo   确认版本号变成  4.3.0  即可立刻关闭远程桌面！
+echo   （今后你在笔记本跑 colab-pilot host-bundle --publish，主机将自动无感升级！）
 echo.
 echo ============================================================================
 pause
@@ -960,25 +1740,27 @@ endlocal
 def _render_host_readme_txt(repo: str, branch: str) -> str:
     return (
         "====================================================================\n"
-        "  Colab Pilot V4.2.0 — 主机真 Chrome 代开卡助手使用说明\n"
+        "  Colab Pilot V4.3.0 — 主机真 Chrome 代开卡助手使用说明（全自动 OTA 版）\n"
         "====================================================================\n\n"
         "【这套工具做什么？】\n"
         "  你在自己的工作电脑（http://127.0.0.1:8765/）点「申请 A100/H100/L4」后，\n"
         "  会通过你私人的加密 GitHub 孤儿信箱通知主机原装已登录的 Chrome，\n"
         "  以真人节奏帮你点开 Colab 显卡；抢到后你的工作电脑会自动收编接管！\n\n"
-        "【V4.2.0 核心升级】\n"
-        "  1. 穿透 MWC/MD 单选框 Shadow DOM 精准点击原生 <input type=\"radio\"> 并保存前强回读断言，\n"
-        "     若目标卡不可选中绝不点保存误开 CPU，并在日志中回传弹窗真实硬件选项 X-Ray 快照。\n"
-        "  2. 缺卡/降级弹窗绝不点击主按钮或无 GPU 连接，仅安全取消或 Escape 关闭。\n"
-        "  3. 本机 :8765 新增权威验卡 + 误开 CPU/降级卡秒退止损 + 120~180s 随机自动重试闭环，\n"
-        "     绝不卡在「正在自动收编」，且严格保护任务前原有在线显卡绝不误碰。\n\n"
-        "【已装过旧版 → 5 秒热更新（推荐）】\n"
-        "  1. 把本文件夹覆盖复制到主机后，双击「一键热更新已装插件.cmd」。\n"
-        "  2. 在 chrome://extensions 页面点一下插件卡片右下角的刷新小圆圈图标，看到版本变成 4.2.0 即完成！\n\n"
+        "【V4.3.0 重磅升级：以后永远免传文件、免点刷新！】\n"
+        "  1. 全自动云端热更新守护（ColabPilotHostOTA）：纯 Windows 原生后台无黑框运行，\n"
+        "     每 90 秒带 ETag(304 零额度) 检查你的私人中继分支 extension_release.json。\n"
+        "  2. HMAC-SHA256 防篡改签名校验：先用主机本地 relay_secret 验签，验签通过才\n"
+        "     原子写盘并完整保留 relay_config.json（绝不把密钥推上云端）。\n"
+        "  3. Chrome 空闲态自动热重载：插件每 30 秒比对磁盘 manifest.json 版本号，\n"
+        "     一旦发现新版且当前空闲，立即自动调用 chrome.runtime.reload() 生效！\n\n"
+        "【已装过 4.2.0 旧版 → 开启全自动更新（最后一次动手！）】\n"
+        "  1. 把本文件夹覆盖复制到主机后，双击「一键开启主机全自动云端更新.cmd」。\n"
+        "  2. 在弹出的 chrome://extensions 页面点这最后一次刷新小圆圈升到 4.3.0。\n"
+        "  3. 以后你在工作电脑跑 colab-pilot host-bundle --publish，主机 1~2 分钟全自动升级！\n\n"
         "【首次全新安装（只需 10 秒）】\n"
-        "  1. 双击运行「一键安装主机代开卡助手.cmd」。\n"
+        "  1. 双击运行「一键安装主机代开卡助手.cmd」（自动安装扩展并开启全自动云端更新）。\n"
         "  2. 按窗口里的 3 行中文提示，在弹出的 Chrome 扩展页按 Ctrl+V 加载扩展。\n"
-        "  3. 点一下右上角扩展图标，看到 v4.2.0 与绿灯「已连接私人加密信箱」，即可关闭远控！\n\n"
+        "  3. 点一下右上角扩展图标，看到 v4.3.0 与绿灯「已连接私人加密信箱」，即可关闭远控！\n\n"
         f"【私人加密中继】仓库：{repo}（独立孤儿分支：{branch}，绝不触碰 main/master）\n"
         "【安全提示】请勿将本安装包文件夹分享给他人或上传到公开网盘/仓库。\n"
     )
@@ -989,10 +1771,11 @@ def build_host_bundle(
     root_dir: Path | None = None,
     output_dir: Path | str | None = None,
     init_github: bool = True,
+    publish_ota: bool = False,
     env_candidates: tuple[Path, ...] | list[Path] | None = None,
     relay_client: GitHubRelayClient | None = None,
 ) -> dict[str, Any]:
-    """Build the ready-to-copy host installer package and optionally initialize orphan branch."""
+    """Build the ready-to-copy host installer package (with auto OTA daemon) and optionally publish cloud OTA."""
     from colab_pilot import PROJECT_ROOT
 
     project_root = (root_dir or PROJECT_ROOT).resolve()
@@ -1011,12 +1794,16 @@ def build_host_bundle(
     cfg = load_or_init_relay_config(root_dir=project_root, env_candidates=env_candidates)
 
     branch_info: dict[str, Any] | None = None
-    if init_github:
+    ota_publish_info: dict[str, Any] | None = None
+    client: GitHubRelayClient | None = None
+    if init_github or publish_ota:
         client = relay_client or GitHubRelayClient.from_config(cfg)
         branch_info = client.ensure_orphan_branch()
 
     ext_out = out_dir / "chrome_extension"
     ext_out.mkdir(parents=True, exist_ok=True)
+    ota_out = out_dir / "ota"
+    ota_out.mkdir(parents=True, exist_ok=True)
 
     # Copy all clean extension template files
     copied_files: list[str] = []
@@ -1043,23 +1830,44 @@ def build_host_bundle(
     }
     write_json_atomic_raw(ext_out / "relay_config.json", bundle_relay_cfg)
 
+    # Generate zero-dependency Windows silent OTA daemon scripts
+    ota_ps1_path = ota_out / "host_ota_updater.ps1"
+    ota_vbs_path = ota_out / "host_ota_launcher.vbs"
+    write_text_atomic(ota_ps1_path, _render_host_ota_updater_ps1().replace("\n", "\r\n"))
+    write_text_atomic(ota_vbs_path, _render_host_ota_launcher_vbs().replace("\n", "\r\n"))
+
     cmd_path = out_dir / "一键安装主机代开卡助手.cmd"
     hot_update_path = out_dir / "一键热更新已装插件.cmd"
+    enable_ota_path = out_dir / "一键开启主机全自动云端更新.cmd"
     readme_path = out_dir / "使用说明_只需做一次.txt"
     write_text_atomic(cmd_path, _render_host_installer_cmd().replace("\n", "\r\n"))
     write_text_atomic(hot_update_path, _render_host_hot_update_cmd().replace("\n", "\r\n"))
+    write_text_atomic(enable_ota_path, _render_host_enable_ota_cmd().replace("\n", "\r\n"))
     write_text_atomic(readme_path, _render_host_readme_txt(cfg["repo"], cfg["branch"]).replace("\n", "\r\n"))
+
+    if publish_ota:
+        ota_publish_info = publish_host_extension_release(
+            root_dir=project_root,
+            env_candidates=env_candidates,
+            relay_client=client,
+        )
 
     return {
         "ok": True,
+        "version": get_local_extension_version(project_root),
         "output_dir": str(out_dir),
         "extension_dir": str(ext_out),
+        "ota_dir": str(ota_out),
+        "ota_ps1": str(ota_ps1_path),
+        "ota_vbs": str(ota_vbs_path),
         "installer_cmd": str(cmd_path),
         "hot_update_cmd": str(hot_update_path),
+        "enable_ota_cmd": str(enable_ota_path),
         "readme_txt": str(readme_path),
         "repo": cfg["repo"],
         "branch": cfg["branch"],
         "config_path": cfg["config_path"],
         "copied_files": copied_files,
         "github_branch": branch_info,
+        "ota_publish": ota_publish_info,
     }

@@ -2348,13 +2348,20 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     assert res["ok"] is True
     assert (out_dir / "一键安装主机代开卡助手.cmd").is_file()
     assert (out_dir / "一键热更新已装插件.cmd").is_file()
+    assert (out_dir / "一键开启主机全自动云端更新.cmd").is_file()
+    assert (out_dir / "ota" / "host_ota_updater.ps1").is_file()
+    assert (out_dir / "ota" / "host_ota_launcher.vbs").is_file()
     assert (out_dir / "使用说明_只需做一次.txt").is_file()
     assert (out_dir / "chrome_extension" / "manifest.json").is_file()
     manifest_data = json.loads((out_dir / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest_data["version"] == "4.2.0"
+    assert manifest_data["version"] == "4.3.0"
     hot_txt = (out_dir / "一键热更新已装插件.cmd").read_text(encoding="utf-8")
     assert "D:\\ColabPilotHost\\chrome_extension" in hot_txt
-    assert "4.2.0" in hot_txt
+    assert "4.3.0" in hot_txt
+    assert "ColabPilotHostOTA" in hot_txt
+    ota_cmd_txt = (out_dir / "一键开启主机全自动云端更新.cmd").read_text(encoding="utf-8")
+    assert "ColabPilotHostOTA" in ota_cmd_txt
+    assert "host_ota_launcher.vbs" in ota_cmd_txt
     assert (out_dir / "chrome_extension" / "background.js").is_file()
     assert (out_dir / "chrome_extension" / "colab_content.js").is_file()
 
@@ -2520,6 +2527,192 @@ def test_v42_host_relay_cpu_downgrade_auto_unassign_retry_and_baseline_protectio
     assert "假连接" in snap_p2["last_message"]
     assert 120.0 <= snap_p2["next_wait_sec"] <= 180.0
     assert unassigned_eps == ["m-s-wrong-cpu-999"]  # Baseline L4 still 100% untouched!
+
+
+def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Path) -> None:
+    import base64 as _b64
+    import copy as _copy
+    import colab_pilot_relay as relay
+
+    fake_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f901122334455667788"
+    fake_pat = "github_pat_11OTA_TEST_NEVER_LEAK_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    tpl_dir = PROJECT_ROOT / "host_chrome_extension"
+
+    payload = relay.build_extension_release_payload(
+        tpl_dir,
+        fake_secret,
+        forbidden_secrets=(fake_pat, fake_secret),
+    )
+    assert payload["version"] == "4.3.0"
+    assert sorted(payload["files"].keys()) == sorted(relay.EXTENSION_RELEASE_FILES)
+    assert "relay_config.json" not in payload["files"]
+
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert fake_secret not in serialized
+    assert fake_pat not in serialized
+    for pat in relay._OTA_FORBIDDEN_SECRET_PATTERNS:
+        assert pat.search(serialized) is None, f"Unexpected real secret token match: {pat.pattern}"
+
+    # Valid signature passes
+    ok, reason = relay.verify_extension_release(payload, fake_secret)
+    assert ok is True and reason == "ok"
+
+    # Tampering any file content MUST be rejected
+    tampered_file = _copy.deepcopy(payload)
+    tampered_file["files"]["background.js"] += "\n// injected\n"
+    ok_f, reason_f = relay.verify_extension_release(tampered_file, fake_secret)
+    assert ok_f is False and reason_f == "signature_mismatch"
+
+    # Wrong relay_secret MUST be rejected
+    ok_s, reason_s = relay.verify_extension_release(payload, "wrong-secret-00000000000000000000")
+    assert ok_s is False and reason_s == "signature_mismatch"
+
+    # Injecting relay_config.json MUST be rejected even if re-signed
+    bad_cfg = _copy.deepcopy(payload)
+    bad_cfg["files"]["relay_config.json"] = "{}"
+    bad_cfg["sig"] = relay.sign_extension_release(bad_cfg, fake_secret)
+    ok_c, reason_c = relay.verify_extension_release(bad_cfg, fake_secret)
+    assert ok_c is False and reason_c == "forbidden_relay_config_in_release"
+
+    # Path traversal filename MUST be rejected even if re-signed
+    bad_path = _copy.deepcopy(payload)
+    bad_path["files"]["../evil.js"] = "alert(1)"
+    bad_path["sig"] = relay.sign_extension_release(bad_path, fake_secret)
+    ok_p, reason_p = relay.verify_extension_release(bad_path, fake_secret)
+    assert ok_p is False and reason_p.startswith("unsafe_filename:")
+
+    # Publishing via GitHubRelayClient preserves exact signed content (no redaction corruption!)
+    uploaded_payloads: list[dict] = []
+
+    def fake_request(method, url, headers, body, *, timeout=20.0, proxy_url=None):
+        if method == "GET" and "/contents/extension_release.json" in url:
+            return relay.RelayHttpResponse(status=404, headers={}, body=b"{}")
+        if method == "PUT" and "/contents/extension_release.json" in url:
+            req_json = json.loads(body.decode("utf-8"))
+            decoded = json.loads(_b64.b64decode(req_json["content"]).decode("utf-8"))
+            uploaded_payloads.append(decoded)
+            return relay.RelayHttpResponse(
+                status=201,
+                headers={"etag": '"ota-etag-1"'},
+                body=json.dumps({"content": {"sha": "ota-sha-430"}}).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    client = relay.GitHubRelayClient(
+        "754717731/neumann-a100-sync",
+        fake_pat,
+        fake_secret,
+        request_fn=fake_request,
+    )
+    pub_res = client.publish_extension_release(payload)
+    assert pub_res["ok"] is True
+    assert pub_res["version"] == "4.3.0"
+    assert pub_res["sha"] == "ota-sha-430"
+    assert len(uploaded_payloads) == 1
+    ok_up, reason_up = relay.verify_extension_release(uploaded_payloads[0], fake_secret)
+    assert ok_up is True and reason_up == "ok"
+
+
+def test_v43_windows_wmi_breakaway_daemon_command_and_fallback(tmp_path: Path) -> None:
+    import base64 as _b64
+
+    root = _make_isolated_tmp_root(tmp_path)
+    paths = cp.ensure_runtime_dirs(root)
+    env = cp.build_isolated_env(root, auto_proxy=False)
+    target_argv = [
+        str(paths["venv_pythonw"]),
+        "-B",
+        str(paths["src"] / "colab_pilot.py"),
+        "monitor",
+        "--foreground-quiet",
+        "--port",
+        "8765",
+    ]
+
+    # 1. Verify WMI PowerShell EncodedCommand structure & single-quote escaping
+    ps_argv = cp.build_windows_wmi_breakaway_ps_argv(target_argv, root)
+    assert ps_argv[0].lower() == "powershell.exe"
+    assert "-NoProfile" in ps_argv
+    assert "-EncodedCommand" in ps_argv
+    decoded_script = _b64.b64decode(ps_argv[ps_argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+    assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in decoded_script
+    assert "CommandLine =" in decoded_script
+    assert "CurrentDirectory =" in decoded_script
+    assert "--foreground-quiet" in decoded_script
+
+    # 2. Primary WMI success path (never invokes fallback Popen)
+    popen_calls: list[dict] = []
+
+    class FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+    def fake_wmi_ok(cmd, *, env, timeout=None):
+        assert cmd[0].lower() == "powershell.exe"
+        return cp.CmdResult(returncode=0, stdout="0|48484\n", stderr="")
+
+    pid1, method1 = cp.launch_detached_monitor_daemon(
+        target_argv,
+        cwd=root,
+        env=env,
+        log_file=paths["monitor_daemon_log"],
+        wmi_runner=fake_wmi_ok,
+        popen_fn=lambda *a, **kw: popen_calls.append(kw) or FakeProc(999),
+        platform_name="nt",
+    )
+    assert pid1 == 48484
+    assert method1 == "wmi_breakaway"
+    assert popen_calls == []
+
+    # 3. Fallback when WMI fails -> Popen with DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB
+    def fake_wmi_fail(cmd, *, env, timeout=None):
+        return cp.CmdResult(returncode=1, stdout="", stderr="WMI service unavailable")
+
+    def fake_popen_breakaway(cmd, **kw):
+        popen_calls.append(kw)
+        return FakeProc(55123)
+
+    pid2, method2 = cp.launch_detached_monitor_daemon(
+        target_argv,
+        cwd=root,
+        env=env,
+        log_file=paths["monitor_daemon_log"],
+        wmi_runner=fake_wmi_fail,
+        popen_fn=fake_popen_breakaway,
+        platform_name="nt",
+    )
+    assert pid2 == 55123
+    assert method2 == "popen_breakaway"
+    assert len(popen_calls) == 1
+    flags_used = popen_calls[0]["creationflags"]
+    assert flags_used & getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    assert flags_used & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+
+    # 4. Second fallback when job object forbids CREATE_BREAKAWAY_FROM_JOB -> retries without breakaway flag
+    popen_calls_2: list[int] = []
+
+    def fake_popen_job_denied(cmd, **kw):
+        fl = kw["creationflags"]
+        popen_calls_2.append(fl)
+        if fl & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000):
+            raise PermissionError("Access is denied (job forbids breakaway)")
+        return FakeProc(66789)
+
+    pid3, method3 = cp.launch_detached_monitor_daemon(
+        target_argv,
+        cwd=root,
+        env=env,
+        log_file=paths["monitor_daemon_log"],
+        wmi_runner=fake_wmi_fail,
+        popen_fn=fake_popen_job_denied,
+        platform_name="nt",
+    )
+    assert pid3 == 66789
+    assert method3 == "popen_detached"
+    assert len(popen_calls_2) == 2
+    assert (popen_calls_2[0] & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)) != 0
+    assert (popen_calls_2[1] & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)) == 0
+
 
 
 

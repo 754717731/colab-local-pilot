@@ -449,8 +449,13 @@
       hostPill.className = `host-pill ${online ? "online" : "offline"}`;
       if (online) {
         const hbRel = hr.heartbeat_at ? rel(Date.parse(hr.heartbeat_at)) : "刚刚";
-        hostPill.textContent = "🟢 主机 Chrome 助手在线";
-        hostPill.title = `主机真 Chrome 已连通私人加密信箱（${hr.chrome_ua_short || "Chrome"} · 最近心跳 ${hbRel}）· 点击发送自检`;
+        const hostVer = hr.extension_version ? ` v${hr.extension_version}` : "";
+        const otaVer = hr.ota_published_version;
+        const otaNote = (otaVer && hr.extension_version && otaVer !== hr.extension_version)
+          ? `（云端已发布 v${otaVer}，待自动热更新）`
+          : (hr.ota_up_to_date ? "（OTA 最新）" : "");
+        hostPill.textContent = `🟢 主机助手在线${hostVer}`;
+        hostPill.title = `主机真 Chrome 已连通私人加密信箱（${hr.chrome_ua_short || "Chrome"}${hostVer}${otaNote} · 最近心跳 ${hbRel}）· 点击发送自检`;
       } else {
         hostPill.textContent = "⚪ 主机助手待装载（点此查看傻瓜包路径）";
         hostPill.title = `主机傻瓜安装包路径：${hr.bundle_dir || "D:\\Orca-main\\主机代开卡一键安装包"}（点击复制路径）`;
