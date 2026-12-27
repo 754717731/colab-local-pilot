@@ -66,17 +66,15 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
 
 EXCLUDED_DIR_PREFIXES: tuple[str, ...] = ("sync_repo_",)
 
-EXCLUDED_FILE_PATTERNS: tuple[str, ...] = (
+EXCLUDED_ALWAYS_PATTERNS: tuple[str, ...] = (
     "*.env",
     ".env",
     ".env.*",
-    "*token*",
-    "*secret*",
-    "*credentials*",
-    "*oauth*.json",
     "*.key",
     "*.pem",
     "*.p12",
+    "id_rsa*",
+    "id_ed25519*",
     "*.pyc",
     "*.pyo",
     "*.pt",
@@ -85,6 +83,82 @@ EXCLUDED_FILE_PATTERNS: tuple[str, ...] = (
     "*.ckpt",
     "*.vhdx",
     "*.bin",
+)
+
+# Never applied to .py source files or tokenizer* assets (prevents false exclusion of
+# arena/tokenizer_utils.py, data_cache/tokenizer_16k.json, token_embed.py, etc.).
+EXCLUDED_SECRET_NON_PY_PATTERNS: tuple[str, ...] = (
+    "oauth_keyring*.json",
+    "*oauth*.json",
+    "*secret*.json",
+    "*secret*.env",
+    "*secret*.txt",
+    "*secret*.yaml",
+    "*secret*.yml",
+    "*secret*.ini",
+    "*secret*.cfg",
+    "*credentials*.json",
+    "*credentials*.env",
+    "*credentials*.txt",
+    "*client_secret*.json",
+    "*pat*.env",
+    "*github_sync*.env",
+    "*github_token*",
+    "*access_token*",
+    "*refresh_token*",
+    "*api_token*",
+    "*auth_token*",
+    "*oauth_token*",
+    "*_token.txt",
+    "*_token.json",
+    "token.txt",
+    "tokens.txt",
+)
+
+EXCLUDED_FILE_PATTERNS: tuple[str, ...] = EXCLUDED_ALWAYS_PATTERNS + EXCLUDED_SECRET_NON_PY_PATTERNS
+
+ACTIVE_JOB_STATES: frozenset[str] = frozenset({"starting", "submitting", "running", "unpacking"})
+DEFAULT_DRIVE_SYNC_INTERVAL_SEC = 300
+DEFAULT_KERNEL_KEEPALIVE_SEC = 480
+
+_BINARY_SKIP_CONTENT_SCAN_EXTS: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".docx",
+        ".doc",
+        ".xlsx",
+        ".pptx",
+        ".zip",
+        ".rar",
+        ".7z",
+        ".gz",
+        ".tar",
+        ".bz2",
+        ".xz",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".mp4",
+        ".mp3",
+        ".wav",
+        ".parquet",
+        ".onnx",
+    }
+)
+
+_CONTENT_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")),
+    ("google_oauth_access", re.compile(r"ya29\.[A-Za-z0-9._\-]{20,}")),
+    ("google_oauth_refresh", re.compile(r"1//[A-Za-z0-9._\-]{20,}")),
+    ("private_key_block", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA |)PRIVATE KEY-----")),
 )
 
 LIGHT_RESULT_EXTENSIONS: tuple[str, ...] = (
@@ -159,14 +233,53 @@ def _should_exclude_dir(dirname: str) -> str | None:
     return None
 
 
-def _should_exclude_file(rel_posix: str, file_size: int, max_bytes: int = MAX_BUNDLE_FILE_BYTES) -> str | None:
+def _is_tokenizer_asset(low_name: str) -> bool:
+    """Return True for LLM tokenizer code/vocab assets that must NEVER be mistaken for secret tokens."""
+    return low_name.startswith("tokenizer") or "tokenizer" in low_name
+
+
+def _scan_file_for_secret_content(full_path: Path, file_size: int) -> str | None:
+    """Scan small text files (<=2 MB) for live secret tokens/private keys."""
+    if file_size <= 0 or file_size > 2 * 1024 * 1024:
+        return None
+    if full_path.suffix.lower() in _BINARY_SKIP_CONTENT_SCAN_EXTS:
+        return None
+    try:
+        raw = full_path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw[:4096]:
+        return None
+    text = raw.decode("utf-8", errors="ignore")
+    for kind, pattern in _CONTENT_SECRET_PATTERNS:
+        if pattern.search(text):
+            return f"excluded_secret_content:{kind}"
+    return None
+
+
+def _should_exclude_file(
+    rel_posix: str,
+    file_size: int,
+    max_bytes: int = MAX_BUNDLE_FILE_BYTES,
+    *,
+    full_path: Path | None = None,
+) -> str | None:
     name = Path(rel_posix).name
     low_name = name.lower()
-    for pat in EXCLUDED_FILE_PATTERNS:
+    for pat in EXCLUDED_ALWAYS_PATTERNS:
         if fnmatch.fnmatch(low_name, pat) or fnmatch.fnmatch(name, pat):
             return f"excluded_pattern:{pat}"
+    # Never apply filename-based secret/token patterns to Python source code or tokenizer assets.
+    if not low_name.endswith(".py") and not _is_tokenizer_asset(low_name):
+        for pat in EXCLUDED_SECRET_NON_PY_PATTERNS:
+            if fnmatch.fnmatch(low_name, pat) or fnmatch.fnmatch(name, pat):
+                return f"excluded_pattern:{pat}"
     if file_size > max_bytes:
         return f"exceeds_max_bytes:{file_size}>{max_bytes}"
+    if full_path is not None:
+        secret_reason = _scan_file_for_secret_content(full_path, file_size)
+        if secret_reason:
+            return secret_reason
     return None
 
 
@@ -251,7 +364,7 @@ def create_code_bundle(
                         skipped.append({"path": rel_posix, "reason": f"stat_error:{type(exc).__name__}"})
                         continue
 
-                    reason = _should_exclude_file(rel_posix, size, max_bytes=max_file_bytes)
+                    reason = _should_exclude_file(rel_posix, size, max_bytes=max_file_bytes, full_path=full_path)
                     if reason:
                         skipped.append({"path": rel_posix, "reason": reason})
                         continue
@@ -289,20 +402,32 @@ def render_remote_daemon_script(
     gh_repo: str | None = None,
     gh_branch: str = "main",
     auto_stop: bool = False,
+    no_drive: bool = False,
+    sync_interval_sec: int = DEFAULT_DRIVE_SYNC_INTERVAL_SEC,
+    kernel_keepalive_sec: int = DEFAULT_KERNEL_KEEPALIVE_SEC,
     remote_root: str = "/content/pilot_jobs",
 ) -> str:
     """Generate the self-contained Python offline daemon script executed on the Colab VM.
 
-    Key guarantees:
+    Key guarantees (V4.4.0):
       - Locks HF/PyTorch/Pip/Triton/TMP caches to ``/content/pilot_cache/`` (fast local SSD).
       - Runs detached from ``colab exec`` so local VPN drop / PC shutdown never kills training.
+      - Layer 1 internal Jupyter kernel keepalive thread: pings local Jupyter kernel every
+        8 minutes (480s) ONLY while ``child_proc.poll() is None`` (immediately stops on exit
+        so crashed/finished training NEVER burns compute units).
+      - Periodic 5-minute (300s) incremental atomic mirror to shared Google Drive
+        ``/content/drive/MyDrive/<drive_dir>/`` strictly gated by ``os.path.ismount('/content/drive')``
+        (NEVER creates fake local ``/content/drive`` directories).
       - Dual-split storage (zero local disk usage):
-          * Heavy weights/archives -> ``/content/drive/MyDrive/<drive_dir>/`` (atomic replace + fsync + os.sync)
+          * Heavy weights/checkpoints/outputs -> ``/content/drive/MyDrive/<drive_dir>/``
+            (``.tmp`` + ``fsync`` + ``os.replace`` + ``os.sync()``)
           * Light metrics/logs (<=5 MB) -> GitHub via transient ``http.https://github.com/.extraheader``
             with zero plaintext PAT in ``.git/config`` and full ``***TOKEN***`` redaction.
       - Writes ``job_state.json`` + ``.done`` sentinel, runs ``os.sync() -> sleep(10) -> os.sync()``,
         and invokes ``google.colab.runtime.unassign()`` when ``auto_stop=True``.
     """
+    safe_sync_iv = max(30, min(3600, int(sync_interval_sec)))
+    safe_ka_iv = max(60, min(1800, int(kernel_keepalive_sec)))
     cfg = {
         "job_id": job_id,
         "entry_rel": entry_rel,
@@ -310,6 +435,9 @@ def render_remote_daemon_script(
         "gh_repo": gh_repo,
         "gh_branch": gh_branch,
         "auto_stop": bool(auto_stop),
+        "no_drive": bool(no_drive),
+        "sync_interval_sec": safe_sync_iv,
+        "kernel_keepalive_sec": safe_ka_iv,
         "remote_root": remote_root,
         "max_github_bytes": MAX_GITHUB_SYNC_BYTES,
         "light_exts": list(LIGHT_RESULT_EXTENSIONS),
@@ -318,21 +446,30 @@ def render_remote_daemon_script(
     cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2)
 
     return f'''#!/usr/bin/env python3
-"""Colab Local Pilot — Detached Cloud Offline Training Daemon (job={job_id})."""
+"""Colab Local Pilot V4.4.0 — Detached Cloud Offline Training Daemon (job={job_id})."""
 
 from __future__ import annotations
 
 import base64
 import datetime
+import fnmatch
+import glob
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import urllib.parse
+import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -344,6 +481,9 @@ DRIVE_DIR = CONFIG["drive_dir"]
 GH_REPO = CONFIG["gh_repo"]
 GH_BRANCH = CONFIG["gh_branch"]
 AUTO_STOP = bool(CONFIG["auto_stop"])
+NO_DRIVE = bool(CONFIG.get("no_drive", False))
+SYNC_INTERVAL_SEC = max(30, int(CONFIG.get("sync_interval_sec", 300)))
+KERNEL_KEEPALIVE_SEC = max(60, int(CONFIG.get("kernel_keepalive_sec", 480)))
 REMOTE_ROOT = Path(CONFIG["remote_root"])
 JOB_DIR = REMOTE_ROOT / JOB_ID
 WORK_DIR = JOB_DIR / "work"
@@ -355,9 +495,55 @@ DONE_PATH = JOB_DIR / ".done"
 MAX_GH_BYTES = int(CONFIG["max_github_bytes"])
 LIGHT_EXTS = tuple(CONFIG["light_exts"])
 HEAVY_EXTS = tuple(CONFIG["heavy_exts"])
+INCREMENTAL_SYNC_EXTS = tuple(sorted(set(HEAVY_EXTS) | set(LIGHT_EXTS) | {{".yaml", ".yml"}}))
+SKIP_SYNC_DIRS = {{
+    ".git",
+    "__pycache__",
+    ".ipynb_checkpoints",
+    "_hf_cache",
+    "_tmp_cache",
+    "pilot_cache",
+    "node_modules",
+    ".venv",
+    "venv",
+}}
+SENSITIVE_ALWAYS_PATTERNS = (
+    "*.env",
+    ".env",
+    ".env.*",
+    "*.key",
+    "*.pem",
+    "*.p12",
+    "id_rsa*",
+    "id_ed25519*",
+)
+SENSITIVE_NON_PY_PATTERNS = (
+    "oauth_keyring*.json",
+    "*oauth*.json",
+    "*secret*.json",
+    "*secret*.env",
+    "*secret*.txt",
+    "*credentials*.json",
+    "*credentials*.env",
+    "*credentials*.txt",
+    "*client_secret*.json",
+    "*pat*.env",
+    "*github_sync*.env",
+    "*github_token*",
+    "*access_token*",
+    "*refresh_token*",
+    "*api_token*",
+    "*auth_token*",
+    "*oauth_token*",
+    "*_token.txt",
+    "*_token.json",
+    "token.txt",
+    "tokens.txt",
+)
 
 _STOP_REQUESTED = False
 _SECRET_TOKENS: list[str] = []
+_STATE_LOCK = threading.Lock()
 
 
 def _now_iso() -> str:
@@ -374,6 +560,24 @@ def _redact(text: str) -> str:
     out = re.sub(r"ya29\\.[A-Za-z0-9._\\-]{{12,}}", "***TOKEN***", out)
     out = re.sub(r"(?i)(AUTHORIZATION:\\s*basic\\s+)[A-Za-z0-9+/=]+", r"\\1***TOKEN***", out)
     return out
+
+
+def _is_sensitive_filename(fn: str) -> bool:
+    low = fn.lower()
+    for pat in SENSITIVE_ALWAYS_PATTERNS:
+        if fnmatch.fnmatch(low, pat):
+            return True
+    if low.endswith(".py") or "tokenizer" in low:
+        return False
+    for pat in SENSITIVE_NON_PY_PATTERNS:
+        if fnmatch.fnmatch(low, pat):
+            return True
+    return False
+
+
+def _is_temp_writing_file(fn: str) -> bool:
+    low = fn.lower()
+    return low.endswith((".tmp", ".part", ".partial", ".lock")) or low.startswith(".tmp")
 
 
 def _log(msg: str) -> None:
@@ -426,81 +630,406 @@ def _configure_ssd_caches() -> dict[str, str]:
 
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    with open(src, "rb") as rf, open(tmp, "wb") as wf:
-        shutil.copyfileobj(rf, wf, length=1024 * 1024)
-        wf.flush()
-        os.fsync(wf.fileno())
-    os.replace(tmp, dst)
+    tmp = dst.with_name(f"{{dst.name}}.{{os.getpid()}}.tmp")
+    try:
+        with open(src, "rb") as rf, open(tmp, "wb") as wf:
+            shutil.copyfileobj(rf, wf, length=1024 * 1024)
+            wf.flush()
+            os.fsync(wf.fileno())
+        os.replace(tmp, dst)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _is_drive_fuse_mounted() -> bool:
+    """Strictly verify /content/drive is a real FUSE mount with MyDrive (NEVER fake local dir)."""
+    return bool(os.path.ismount("/content/drive") and Path("/content/drive/MyDrive").is_dir())
 
 
 def _ensure_drive_target() -> Path | None:
-    mydrive = Path("/content/drive/MyDrive")
-    if not mydrive.exists():
-        try:
-            from google.colab import drive  # type: ignore
-
-            drive.mount("/content/drive", force_remount=False)
-        except Exception as exc:
-            _log(f"Google Drive 尚未挂载（跳过云盘直传，可通过 colab drivemount 挂载）：{{exc}}")
-            return None
-    if not mydrive.exists():
+    if NO_DRIVE:
         return None
-    target = mydrive / DRIVE_DIR
+    if not _is_drive_fuse_mounted():
+        return None
+    target = Path("/content/drive/MyDrive") / DRIVE_DIR
     target.mkdir(parents=True, exist_ok=True)
     return target
 
 
-def _sync_heavy_to_drive(stage: str) -> dict:
-    """Sync checkpoints, heavy artifacts, and full results archive to shared Google Drive."""
+def _scan_work_snapshot() -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {{}}
+    if not WORK_DIR.exists():
+        return snap
+    for root, dirs, files in os.walk(WORK_DIR):
+        dirs[:] = [d for d in dirs if d not in SKIP_SYNC_DIRS]
+        for fn in files:
+            if _is_temp_writing_file(fn) or _is_sensitive_filename(fn):
+                continue
+            src = Path(root) / fn
+            try:
+                st = src.stat()
+            except OSError:
+                continue
+            rel = src.relative_to(WORK_DIR).as_posix()
+            snap[rel] = (int(st.st_mtime_ns), int(st.st_size))
+    return snap
+
+
+def _sync_incremental_to_drive(
+    stage: str,
+    baseline_index: dict[str, tuple[int, int]],
+    synced_index: dict[str, tuple[int, int]],
+) -> dict:
+    """Incrementally mirror new/changed artifacts to real FUSE Google Drive via .tmp + fsync + os.replace."""
+    if NO_DRIVE:
+        return {{"synced": False, "reason": "no_drive_flag", "ismount": False, "target": None}}
     target = _ensure_drive_target()
     if target is None:
-        return {{"synced": False, "reason": "drive_not_mounted", "target": None}}
+        return {{"synced": False, "reason": "drive_not_mounted", "ismount": False, "target": None}}
 
     copied = 0
+    errors = 0
     for root, dirs, files in os.walk(WORK_DIR):
-        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".ipynb_checkpoints")]
+        dirs[:] = [d for d in dirs if d not in SKIP_SYNC_DIRS]
         for fn in files:
+            if _is_temp_writing_file(fn) or _is_sensitive_filename(fn):
+                continue
             src = Path(root) / fn
             ext = src.suffix.lower()
-            is_heavy = ext in HEAVY_EXTS or src.stat().st_size > MAX_GH_BYTES
-            if is_heavy or stage == "final":
-                rel = src.relative_to(WORK_DIR)
-                if ext in HEAVY_EXTS or "output" in rel.parts or "outputs" in rel.parts or "checkpoint" in str(rel).lower():
-                    _atomic_copy_file(src, target / "artifacts" / rel)
-                    copied += 1
+            try:
+                st = src.stat()
+            except OSError:
+                continue
+            if ext not in INCREMENTAL_SYNC_EXTS and st.st_size <= MAX_GH_BYTES:
+                continue
+            rel = src.relative_to(WORK_DIR)
+            rel_posix = rel.as_posix()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+            if baseline_index.get(rel_posix) == sig:
+                continue
+            if synced_index.get(rel_posix) == sig:
+                continue
+            try:
+                _atomic_copy_file(src, target / rel)
+                synced_index[rel_posix] = sig
+                copied += 1
+            except Exception as exc:
+                errors += 1
+                _log(f"云盘增量镜像单文件警告（{{rel_posix}}）：{{exc}}")
 
-    # Always copy latest train.log & job_state.json to shared Drive
+    # Always mirror latest train.log & job_state.json to shared Drive
     if LOG_PATH.exists():
-        _atomic_copy_file(LOG_PATH, target / "train.log")
+        try:
+            _atomic_copy_file(LOG_PATH, target / "train.log")
+        except Exception:
+            pass
     if STATE_PATH.exists():
-        _atomic_copy_file(STATE_PATH, target / "job_state.json")
+        try:
+            _atomic_copy_file(STATE_PATH, target / "job_state.json")
+        except Exception:
+            pass
 
     archive_rel = None
     if stage == "final":
         zip_tmp = JOB_DIR / f"results_{{JOB_ID}}.zip.tmp"
         zip_dst = target / f"results_{{JOB_ID}}.zip"
-        with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            if LOG_PATH.exists():
-                zf.write(LOG_PATH, arcname="train.log")
-            if STATE_PATH.exists():
-                zf.write(STATE_PATH, arcname="job_state.json")
-            for root, dirs, files in os.walk(WORK_DIR):
-                dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".ipynb_checkpoints")]
-                for fn in files:
-                    src = Path(root) / fn
-                    rel = src.relative_to(WORK_DIR)
-                    if any(s in fn.lower() for s in (".env", "secret", "token")):
-                        continue
-                    zf.write(src, arcname=f"work/{{rel.as_posix()}}")
-        _atomic_copy_file(zip_tmp, zip_dst)
-        zip_tmp.unlink(missing_ok=True)
-        archive_rel = str(zip_dst)
+        try:
+            with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                if LOG_PATH.exists():
+                    zf.write(LOG_PATH, arcname="train.log")
+                if STATE_PATH.exists():
+                    zf.write(STATE_PATH, arcname="job_state.json")
+                for root, dirs, files in os.walk(WORK_DIR):
+                    dirs[:] = [d for d in dirs if d not in SKIP_SYNC_DIRS]
+                    for fn in files:
+                        if _is_temp_writing_file(fn) or _is_sensitive_filename(fn):
+                            continue
+                        src = Path(root) / fn
+                        rel = src.relative_to(WORK_DIR)
+                        zf.write(src, arcname=f"work/{{rel.as_posix()}}")
+            _atomic_copy_file(zip_tmp, zip_dst)
+            archive_rel = str(zip_dst)
+        finally:
+            zip_tmp.unlink(missing_ok=True)
 
     if hasattr(os, "sync"):
         os.sync()
-    _log(f"Google Drive 共享目录同步完成（stage={{stage}}, copied={{copied}}, target={{target}}）")
-    return {{"synced": True, "stage": stage, "copied": copied, "target": str(target), "archive": archive_rel}}
+    _log(f"Google Drive FUSE 增量原子同步完成（stage={{stage}}, copied={{copied}}, tracked={{len(synced_index)}}, target={{target}}）")
+    return {{
+        "synced": True,
+        "stage": stage,
+        "ismount": True,
+        "copied": copied,
+        "errors": errors,
+        "total_tracked": len(synced_index),
+        "target": str(target),
+        "archive": archive_rel,
+        "synced_at": _now_iso(),
+    }}
+
+
+def _discover_local_jupyter_endpoints() -> list[tuple[str, str | None]]:
+    """Discover local loopback Jupyter/Colab server URLs and tokens inside the VM container."""
+    candidates: list[tuple[str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
+
+    def _add(url: str, token: str | None) -> None:
+        u = url.strip().rstrip("/")
+        if not u:
+            return
+        tok = token.strip() if isinstance(token, str) and token.strip() else None
+        key = (u, tok)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(key)
+
+    env_tok = os.environ.get("JPY_API_TOKEN") or os.environ.get("JUPYTER_TOKEN") or os.environ.get("COLAB_JUPYTER_TOKEN")
+    if os.environ.get("JUPYTER_SERVER_URL"):
+        _add(os.environ["JUPYTER_SERVER_URL"], env_tok)
+    c_ip = os.environ.get("COLAB_JUPYTER_IP") or "127.0.0.1"
+    c_port = os.environ.get("COLAB_JUPYTER_PORT")
+    if c_port and str(c_port).isdigit():
+        _add(f"http://{{c_ip}}:{{c_port}}", env_tok)
+
+    for pattern in (
+        "/root/.local/share/jupyter/runtime/jpserver-*.json",
+        "/root/.local/share/jupyter/runtime/nbserver-*.json",
+        "/tmp/jupyter_runtime/*.json",
+    ):
+        for jp in glob.glob(pattern):
+            try:
+                info = json.loads(Path(jp).read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(info, dict):
+                    url = info.get("url") or (f"http://127.0.0.1:{{info.get('port')}}" if info.get("port") else "")
+                    _add(str(url), info.get("token") or env_tok)
+            except Exception:
+                continue
+
+    for port in (8080, 8888, 9000):
+        _add(f"http://127.0.0.1:{{port}}", env_tok)
+    return candidates
+
+
+def _send_ws_execute_request(base_url: str, kernel_id: str, token: str | None) -> tuple[bool, str]:
+    """Send a lightweight silent ``1+1`` execute_request over loopback WebSocket to reset kernel idle timer."""
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    session_id = uuid.uuid4().hex
+    msg_id = uuid.uuid4().hex
+    qs = f"?session_id={{session_id}}" + (f"&token={{urllib.parse.quote(token)}}" if token else "")
+    ws_path = f"{{parsed.path.rstrip('/')}}/api/kernels/{{kernel_id}}/channels{{qs}}"
+    ws_url = f"{{ws_scheme}}://{{host}}:{{port}}{{ws_path}}"
+
+    payload = json.dumps(
+        {{
+            "header": {{
+                "msg_id": msg_id,
+                "username": "pilot_keepalive",
+                "session": session_id,
+                "date": _now_iso(),
+                "msg_type": "execute_request",
+                "version": "5.3",
+            }},
+            "parent_header": {{}},
+            "metadata": {{}},
+            "content": {{
+                "code": "1+1",
+                "silent": True,
+                "store_history": False,
+                "user_expressions": {{}},
+                "allow_stdin": False,
+                "stop_on_error": False,
+            }},
+            "channel": "shell",
+        }}
+    )
+
+    # Prefer websocket-client if preinstalled in Colab runtime
+    try:
+        import websocket  # type: ignore
+
+        headers = [f"Authorization: token {{token}}"] if token else []
+        ws = websocket.create_connection(ws_url, header=headers, timeout=5, http_proxy_host=None)
+        try:
+            ws.send(payload)
+            ws.settimeout(2.0)
+            try:
+                ws.recv()
+            except Exception:
+                pass
+        finally:
+            ws.close()
+        return True, "ws_client_execute"
+    except Exception:
+        pass
+
+    # Pure-stdlib RFC6455 loopback client fallback (zero extra dependencies)
+    if ws_scheme != "ws":
+        return False, "wss_requires_ws_client"
+    sock = socket.create_connection((host, port), timeout=5.0)
+    try:
+        sock.settimeout(5.0)
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req_lines = [
+            f"GET {{ws_path}} HTTP/1.1",
+            f"Host: {{host}}:{{port}}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {{ws_key}}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if token:
+            req_lines.append(f"Authorization: token {{token}}")
+        req_lines.append("")
+        req_lines.append("")
+        sock.sendall("\\r\\n".join(req_lines).encode("ascii"))
+        resp_buf = b""
+        while b"\\r\\n\\r\\n" not in resp_buf and len(resp_buf) < 8192:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            resp_buf += chunk
+        if b" 101 " not in resp_buf.split(b"\\r\\n", 1)[0]:
+            return False, "ws_handshake_rejected"
+
+        data = payload.encode("utf-8")
+        mask = os.urandom(4)
+        length = len(data)
+        frame = bytearray([0x81])  # FIN + text frame
+        if length < 126:
+            frame.append(0x80 | length)
+        elif length < 65536:
+            frame.append(0x80 | 126)
+            frame.extend(struct.pack("!H", length))
+        else:
+            frame.append(0x80 | 127)
+            frame.extend(struct.pack("!Q", length))
+        frame.extend(mask)
+        frame.extend(bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        sock.sendall(bytes(frame))
+        sock.settimeout(1.5)
+        try:
+            sock.recv(1024)
+        except Exception:
+            pass
+        return True, "ws_stdlib_execute"
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _ping_local_jupyter_kernel() -> dict:
+    """Layer-1 VM-local kernel keepalive ping (silently degrades if local API is auth-restricted)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+    for base_url, token in _discover_local_jupyter_endpoints():
+        headers = {{"Accept": "application/json"}}
+        if token:
+            headers["Authorization"] = f"token {{token}}"
+        for api_path in ("/api/kernels", "/api/sessions"):
+            url = f"{{base_url}}{{api_path}}"
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with opener.open(req, timeout=4.0) as resp:
+                    if getattr(resp, "status", 200) != 200:
+                        continue
+                    body = json.loads(resp.read().decode("utf-8", errors="ignore") or "[]")
+            except Exception:
+                continue
+
+            kernel_id = None
+            if isinstance(body, list):
+                for item in body:
+                    if not isinstance(item, dict):
+                        continue
+                    if api_path == "/api/kernels" and item.get("id"):
+                        kernel_id = str(item["id"])
+                        break
+                    k_obj = item.get("kernel")
+                    if isinstance(k_obj, dict) and k_obj.get("id"):
+                        kernel_id = str(k_obj["id"])
+                        break
+
+            if kernel_id:
+                try:
+                    ws_ok, ws_mode = _send_ws_execute_request(base_url, kernel_id, token)
+                    if ws_ok:
+                        return {{"ok": True, "mode": ws_mode, "endpoint": base_url, "kernel_id": kernel_id, "at": _now_iso()}}
+                except Exception:
+                    pass
+                return {{"ok": True, "mode": f"http_get_{{api_path.rsplit('/', 1)[-1]}}", "endpoint": base_url, "kernel_id": kernel_id, "at": _now_iso()}}
+            return {{"ok": True, "mode": f"http_get_{{api_path.rsplit('/', 1)[-1]}}_empty", "endpoint": base_url, "at": _now_iso()}}
+
+    return {{"ok": False, "mode": "degraded_noop", "at": _now_iso()}}
+
+
+def _kernel_keepalive_loop(proc: subprocess.Popen, stop_event: threading.Event, state: dict) -> None:
+    """Run every 8 min ONLY while training child process is alive (proc.poll() is None)."""
+    while not stop_event.is_set() and proc.poll() is None:
+        waited = 0.0
+        while waited < KERNEL_KEEPALIVE_SEC and not stop_event.is_set() and proc.poll() is None:
+            step = min(1.0, KERNEL_KEEPALIVE_SEC - waited)
+            if stop_event.wait(timeout=step):
+                break
+            waited += step
+        if stop_event.is_set() or proc.poll() is not None:
+            break
+        try:
+            res = _ping_local_jupyter_kernel()
+        except Exception:
+            res = {{"ok": False, "mode": "degraded_error", "at": _now_iso()}}
+        if stop_event.is_set() or proc.poll() is not None:
+            break
+        with _STATE_LOCK:
+            ka = state.setdefault(
+                "kernel_keepalive",
+                {{"interval_sec": KERNEL_KEEPALIVE_SEC, "pings": 0, "ok_pings": 0, "last_ping_at": None, "mode": None}},
+            )
+            ka["pings"] = int(ka.get("pings") or 0) + 1
+            if res.get("ok"):
+                ka["ok_pings"] = int(ka.get("ok_pings") or 0) + 1
+            ka["last_ping_at"] = res.get("at")
+            ka["mode"] = res.get("mode")
+            state["updated_at"] = _now_iso()
+            _write_state(state)
+
+
+def _periodic_sync_loop(
+    proc: subprocess.Popen,
+    stop_event: threading.Event,
+    state: dict,
+    baseline_index: dict[str, tuple[int, int]],
+    synced_index: dict[str, tuple[int, int]],
+) -> None:
+    """Every SYNC_INTERVAL_SEC (default 5 min) mirror new/changed artifacts to real Google Drive & GitHub."""
+    while not stop_event.is_set() and proc.poll() is None:
+        waited = 0.0
+        while waited < SYNC_INTERVAL_SEC and not stop_event.is_set() and proc.poll() is None:
+            step = min(1.0, SYNC_INTERVAL_SEC - waited)
+            if stop_event.wait(timeout=step):
+                break
+            waited += step
+        if stop_event.is_set() or proc.poll() is not None:
+            break
+        try:
+            drive_res = _sync_incremental_to_drive("periodic", baseline_index, synced_index)
+        except Exception as exc:
+            drive_res = {{"synced": False, "reason": str(exc)}}
+        try:
+            gh_res = _sync_light_to_github("periodic")
+        except Exception as exc:
+            gh_res = {{"synced": False, "reason": str(exc)}}
+        with _STATE_LOCK:
+            state["updated_at"] = _now_iso()
+            state["drive_sync"] = drive_res
+            state["github_sync"] = gh_res
+            _write_state(state)
 
 
 def _sync_light_to_github(stage: str) -> dict:
@@ -543,13 +1072,13 @@ def _sync_light_to_github(stage: str) -> dict:
                 pushed_files += 1
 
         for root, dirs, files in os.walk(WORK_DIR):
-            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", ".ipynb_checkpoints")]
+            dirs[:] = [d for d in dirs if d not in SKIP_SYNC_DIRS]
             for fn in files:
+                if _is_temp_writing_file(fn) or _is_sensitive_filename(fn):
+                    continue
                 src = Path(root) / fn
                 ext = src.suffix.lower()
                 if ext not in LIGHT_EXTS:
-                    continue
-                if any(s in fn.lower() for s in (".env", "secret", "token", "credential")):
                     continue
                 if src.stat().st_size > MAX_GH_BYTES:
                     continue
@@ -589,6 +1118,9 @@ def main() -> int:
         "pid": os.getpid(),
         "entry": ENTRY_REL,
         "drive_dir": DRIVE_DIR,
+        "no_drive": NO_DRIVE,
+        "sync_interval_sec": SYNC_INTERVAL_SEC,
+        "kernel_keepalive_sec": KERNEL_KEEPALIVE_SEC,
         "gh_repo": GH_REPO,
         "auto_stop": AUTO_STOP,
         "state": "unpacking",
@@ -598,15 +1130,22 @@ def main() -> int:
         "updated_at": _now_iso(),
         "drive_sync": None,
         "github_sync": None,
+        "kernel_keepalive": {{"interval_sec": KERNEL_KEEPALIVE_SEC, "pings": 0, "ok_pings": 0, "last_ping_at": None, "mode": None}},
         "auto_stop_requested": False,
     }}
     _write_state(state)
-    _log(f"脱机守护启动：job={{JOB_ID}}, entry={{ENTRY_REL}}, drive={{DRIVE_DIR}}, auto_stop={{AUTO_STOP}}")
+    _log(
+        f"脱机守护 V4.4.0 启动：job={{JOB_ID}}, entry={{ENTRY_REL}}, drive={{'DISABLED' if NO_DRIVE else DRIVE_DIR}}, "
+        f"sync_iv={{SYNC_INTERVAL_SEC}}s, keepalive_iv={{KERNEL_KEEPALIVE_SEC}}s, auto_stop={{AUTO_STOP}}"
+    )
 
     if BUNDLE_PATH.exists():
         with tarfile.open(BUNDLE_PATH, "r:gz") as tf:
             tf.extractall(WORK_DIR)
         _log(f"代码包已解压至 {{WORK_DIR}}")
+
+    baseline_index = _scan_work_snapshot()
+    synced_index: dict[str, tuple[int, int]] = {{}}
 
     child_env = _configure_ssd_caches()
     entry_path = WORK_DIR / ENTRY_REL
@@ -624,7 +1163,9 @@ def main() -> int:
     _write_state(state)
 
     rc = 1
-    last_periodic = time.monotonic()
+    bg_stop = threading.Event()
+    keepalive_thread: threading.Thread | None = None
+    sync_thread: threading.Thread | None = None
     try:
         with open(LOG_PATH, "a", encoding="utf-8", errors="replace") as log_fh:
             proc = subprocess.Popen(
@@ -635,8 +1176,25 @@ def main() -> int:
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
             )
-            state["child_pid"] = proc.pid
-            _write_state(state)
+            with _STATE_LOCK:
+                state["child_pid"] = proc.pid
+                _write_state(state)
+
+            keepalive_thread = threading.Thread(
+                target=_kernel_keepalive_loop,
+                args=(proc, bg_stop, state),
+                name="pilot-kernel-keepalive",
+                daemon=True,
+            )
+            keepalive_thread.start()
+
+            sync_thread = threading.Thread(
+                target=_periodic_sync_loop,
+                args=(proc, bg_stop, state, baseline_index, synced_index),
+                name="pilot-incremental-sync",
+                daemon=True,
+            )
+            sync_thread.start()
 
             while True:
                 ret = proc.poll()
@@ -651,29 +1209,34 @@ def main() -> int:
                         proc.kill()
                     rc = 143
                     break
-                if time.monotonic() - last_periodic >= 300:
-                    last_periodic = time.monotonic()
-                    state["updated_at"] = _now_iso()
-                    state["drive_sync"] = _sync_heavy_to_drive("periodic")
-                    state["github_sync"] = _sync_light_to_github("periodic")
-                    _write_state(state)
-                time.sleep(2.0)
+                time.sleep(1.0)
     except Exception as exc:
         _log(f"运行异常：{{exc}}")
         rc = 1
+    finally:
+        # IRON RULE: immediately terminate keepalive & periodic sync threads once child exits!
+        bg_stop.set()
+        if keepalive_thread is not None:
+            keepalive_thread.join(timeout=5.0)
+        if sync_thread is not None:
+            sync_thread.join(timeout=30.0)
 
-    state["returncode"] = rc
-    state["state"] = "finished" if rc == 0 else "failed"
-    state["finished"] = True
-    state["finished_at"] = _now_iso()
-    state["updated_at"] = _now_iso()
-    state["auto_stop_requested"] = AUTO_STOP
-    _write_state(state)
+    with _STATE_LOCK:
+        state["returncode"] = rc
+        state["state"] = "succeeded" if rc == 0 else "failed"
+        state["finished"] = True
+        state["finished_at"] = _now_iso()
+        state["updated_at"] = _now_iso()
+        state["auto_stop_requested"] = AUTO_STOP
+        _write_state(state)
 
-    state["drive_sync"] = _sync_heavy_to_drive("final")
-    state["github_sync"] = _sync_light_to_github("final")
-    state["updated_at"] = _now_iso()
-    _write_state(state)
+    final_drive = _sync_incremental_to_drive("final", baseline_index, synced_index)
+    final_gh = _sync_light_to_github("final")
+    with _STATE_LOCK:
+        state["drive_sync"] = final_drive
+        state["github_sync"] = final_gh
+        state["updated_at"] = _now_iso()
+        _write_state(state)
 
     DONE_PATH.write_text(json.dumps({{"job_id": JOB_ID, "returncode": rc, "finished": True, "at": _now_iso()}}), encoding="utf-8")
     _log(f"任务结束（returncode={{rc}}），执行双刷盘确保 Google Drive FUSE 落盘...")
@@ -770,7 +1333,157 @@ class JobManager:
         return None
 
     def has_active_jobs(self) -> bool:
-        return any(j.get("state") in ("submitting", "running", "unpacking") for j in self.list_jobs())
+        return any(
+            (j.get("state") in ACTIVE_JOB_STATES)
+            and not j.get("dry_run")
+            and not j.get("finished")
+            and not (isinstance(j.get("remote_state"), dict) and j["remote_state"].get("finished"))
+            for j in self.list_jobs()
+        )
+
+    def update_job(self, record: dict[str, Any]) -> None:
+        """Atomically persist an updated job record into ``_runtime/jobs/jobs.json``."""
+        self._upsert_job(record)
+
+    def _lookup_session_endpoint(self, session_name: str) -> str | None:
+        raw = read_json_safe(self.paths["colab_sessions"], default={})
+        if isinstance(raw, dict):
+            entry = raw.get(session_name)
+            if isinstance(entry, dict) and entry.get("endpoint"):
+                return str(entry["endpoint"])
+        return None
+
+    def _ensure_remote_drive_fuse_mounted(
+        self,
+        *,
+        colab_exe: str,
+        target_session: str,
+        safe_drive_dir: str,
+        job_id: str,
+        run_env: dict[str, str],
+    ) -> dict[str, Any]:
+        """Step 1: check ismount('/content/drive') & clean empty local dir;
+        Step 2: auto-run ``colab drivemount`` if unmounted;
+        Step 3: re-verify ismount('/content/drive') + atomic write ``_mount_verified.json``.
+        Hard gate: raises RuntimeError if FUSE mount is not genuinely active!
+        """
+        from colab_pilot import redact_secrets
+
+        def _parse_json_line(text: str) -> dict[str, Any]:
+            for ln in reversed((text or "").splitlines()):
+                ln = ln.strip()
+                if ln.startswith("{") and ln.endswith("}"):
+                    try:
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict):
+                            return obj
+                    except Exception:
+                        continue
+            return {}
+
+        check_code = (
+            "import json, os, pathlib\n"
+            "mp = pathlib.Path('/content/drive')\n"
+            "mounted = bool(os.path.ismount(str(mp)) and (mp / 'MyDrive').is_dir())\n"
+            "cleaned_empty = False\n"
+            "if not mounted and mp.exists() and mp.is_dir() and not os.path.ismount(str(mp)):\n"
+            "    try:\n"
+            "        if not any(mp.iterdir()):\n"
+            "            mp.rmdir()\n"
+            "            cleaned_empty = True\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "print(json.dumps({'mounted': mounted, 'cleaned_empty': cleaned_empty}))\n"
+        )
+        chk1 = self.runner_fn(
+            [colab_exe, "exec", "-s", target_session, "--timeout", "25"],
+            env=run_env,
+            input_text=check_code,
+            timeout=45.0,
+        )
+        info1 = _parse_json_line(chk1.stdout) if chk1.returncode == 0 else {}
+        already_mounted = bool(info1.get("mounted"))
+
+        mount_attempted = False
+        auth_url_found: str | None = None
+        mount_detail = ""
+
+        if not already_mounted:
+            mount_attempted = True
+            drive_env = dict(run_env)
+            # Prevent colab_cli from popping up the local default browser if Drive needs one-time consent
+            drive_env["BROWSER"] = "cmd /c exit 0" if os.name == "nt" else "/bin/true"
+            try:
+                dm = self.runner_fn(
+                    [colab_exe, "drivemount", "-s", target_session, "/content/drive"],
+                    env=drive_env,
+                    input_text="\n",
+                    timeout=60.0,
+                )
+                combined = "\n".join(p for p in (dm.stdout or "", dm.stderr or "") if p).strip()
+                m_url = re.search(r"https://(?:accounts\.google\.com|colab\.research\.google\.com)\S+", combined)
+                if m_url:
+                    auth_url_found = m_url.group(0).rstrip(".,)")
+                mount_detail = redact_secrets(combined)[-400:]
+            except Exception as exc:
+                mount_detail = redact_secrets(str(exc))
+
+        verify_code = (
+            "import datetime, json, os, pathlib\n"
+            "mp = pathlib.Path('/content/drive')\n"
+            "mydrive = mp / 'MyDrive'\n"
+            "mounted = bool(os.path.ismount(str(mp)) and mydrive.is_dir())\n"
+            "if not mounted:\n"
+            "    print(json.dumps({'mounted': False, 'verified': False}))\n"
+            "else:\n"
+            f"    target = mydrive / {safe_drive_dir!r}\n"
+            "    target.mkdir(parents=True, exist_ok=True)\n"
+            "    probe = target / '_mount_verified.json'\n"
+            "    tmp = probe.with_name(f'_mount_verified.{os.getpid()}.tmp')\n"
+            "    payload = {\n"
+            f"        'job_id': {job_id!r},\n"
+            f"        'session': {target_session!r},\n"
+            f"        'drive_dir': {safe_drive_dir!r},\n"
+            "        'ismount': True,\n"
+            "        'verified_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),\n"
+            "    }\n"
+            "    raw = json.dumps(payload, indent=2, ensure_ascii=False).encode('utf-8')\n"
+            "    with open(tmp, 'wb') as wf:\n"
+            "        wf.write(raw)\n"
+            "        wf.flush()\n"
+            "        os.fsync(wf.fileno())\n"
+            "    os.replace(tmp, probe)\n"
+            "    if hasattr(os, 'sync'):\n"
+            "        os.sync()\n"
+            "    print(json.dumps({'mounted': True, 'verified': True, 'probe_path': str(probe)}))\n"
+        )
+        chk2 = self.runner_fn(
+            [colab_exe, "exec", "-s", target_session, "--timeout", "30"],
+            env=run_env,
+            input_text=verify_code,
+            timeout=50.0,
+        )
+        info2 = _parse_json_line(chk2.stdout) if chk2.returncode == 0 else {}
+        if chk2.returncode == 0 and info2.get("mounted") is True and info2.get("verified") is True:
+            return {
+                "verified": True,
+                "mount_attempted": mount_attempted,
+                "cleaned_empty": bool(info1.get("cleaned_empty")),
+                "probe_path": info2.get("probe_path") or f"/content/drive/MyDrive/{safe_drive_dir}/_mount_verified.json",
+            }
+
+        auth_hint = (
+            f" 检测到 Google Drive 首次授权链接（请在主号主机 Chrome 打开完成一次性授权，切勿在本机登录主号）：{auth_url_found}；"
+            if auth_url_found
+            else " 请确认主号已完成 Drive 授权（可在主机 Colab 网页端挂载一次 Drive 或手动运行 colab-pilot colab -- drivemount -s "
+            f"{target_session} 完成一次性授权）；"
+        )
+        err_tail = f" 挂载输出：{mount_detail}" if mount_detail else ""
+        raise RuntimeError(
+            f"Google Drive FUSE 硬门禁拦截：云端会话 {target_session} 未成功挂载真云盘"
+            f"（os.path.ismount('/content/drive') == False），已中止提交并拒绝在无真云盘情况下裸跑长时训练！{auth_hint}"
+            "如确需纯无云盘短时测试，请显式追加 --no-drive 参数跳过云盘门禁。" + err_tail
+        )
 
     def _upsert_job(self, record: dict[str, Any]) -> None:
         with FileLock(str(self.lock_path)):
@@ -800,6 +1513,9 @@ class JobManager:
         gh_repo: str | None = None,
         gh_token_env: str | None = None,
         auto_stop: bool = False,
+        no_drive: bool = False,
+        sync_interval_sec: int = DEFAULT_DRIVE_SYNC_INTERVAL_SEC,
+        kernel_keepalive_sec: int = DEFAULT_KERNEL_KEEPALIVE_SEC,
         dry_run: bool = False,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -827,6 +1543,8 @@ class JobManager:
         proj_slug = _sanitize_slug(src_dir.name)
         safe_drive_dir = validate_drive_dir(drive_dir, proj_slug)
         safe_gh_repo = validate_gh_repo(gh_repo)
+        safe_sync_iv = max(30, min(3600, int(sync_interval_sec)))
+        safe_ka_iv = max(60, min(1800, int(kernel_keepalive_sec)))
 
         job_id = f"job-{proj_slug[:18]}-{uuid.uuid4().hex[:6]}"
         bundle_path = self.paths["tmp"] / f"bundle_{job_id}.tar.gz"
@@ -839,6 +1557,9 @@ class JobManager:
             drive_dir=safe_drive_dir,
             gh_repo=safe_gh_repo,
             auto_stop=auto_stop,
+            no_drive=no_drive,
+            sync_interval_sec=safe_sync_iv,
+            kernel_keepalive_sec=safe_ka_iv,
         )
         write_text_atomic(daemon_path, daemon_src)
 
@@ -856,6 +1577,7 @@ class JobManager:
         record: dict[str, Any] = {
             "job_id": job_id,
             "session": target_session,
+            "endpoint": self._lookup_session_endpoint(target_session),
             "reuse_session": bool(session and session.strip()),
             "gpu": gpu_up,
             "fallback": fb_up,
@@ -864,12 +1586,17 @@ class JobManager:
             "code_dir": str(src_dir),
             "entry": manifest.entry_rel,
             "drive_dir": safe_drive_dir,
+            "no_drive": bool(no_drive),
+            "drive_mount_verified": False,
+            "sync_interval_sec": safe_sync_iv,
+            "kernel_keepalive_sec": safe_ka_iv,
             "gh_repo": safe_gh_repo,
             "gh_token_env": gh_token_env.strip() if gh_token_env else None,
             "gh_token_present": gh_token_present,
             "auto_stop": bool(auto_stop),
             "dry_run": bool(dry_run),
             "state": "dry_run_ok" if dry_run else "submitting",
+            "finished": False,
             "detached_pid": None,
             "remote_job_dir": f"/content/pilot_jobs/{job_id}",
             "bundle": manifest.to_dict(),
@@ -880,10 +1607,15 @@ class JobManager:
 
         if dry_run:
             guard_note = f" {high_mem_guard_message(gpu_up)}" if high_mem_clamped else ""
+            drive_note = (
+                "已跳过云盘 (--no-drive)"
+                if no_drive
+                else f"重权重每 {safe_sync_iv}s 自动增量同步共享云盘 MyDrive/{safe_drive_dir}"
+            )
             record["last_message"] = (
                 f"干跑预检通过：打包 {manifest.to_dict()['file_count']} 个代码文件"
                 f"（{manifest.bundle_size_bytes / 1024:.1f} KB，已自动排除 {manifest.to_dict()['skipped_count']} 个缓存/密钥/大文件），"
-                f"重权重存共享云盘 MyDrive/{safe_drive_dir}，轻结果{'同步 ' + safe_gh_repo if safe_gh_repo else '仅走云盘'}。{guard_note}"
+                f"{drive_note}，轻结果{'同步 ' + safe_gh_repo if safe_gh_repo else '仅走云盘'}。{guard_note}"
             )
             self._upsert_job(record)
             return record
@@ -927,6 +1659,7 @@ class JobManager:
                 record["updated_at"] = _now_iso()
                 self._upsert_job(record)
                 raise RuntimeError(record["last_message"])
+            record["endpoint"] = self._lookup_session_endpoint(target_session) or record.get("endpoint")
 
         # Step 2: Prepare remote directory and upload bundle + daemon script
         remote_job_dir = record["remote_job_dir"]
@@ -961,15 +1694,26 @@ class JobManager:
                 self._upsert_job(record)
                 raise RuntimeError(record["last_message"])
 
-        # Step 3: Best-effort non-fatal Google Drive mount (if supported/already authorized)
-        try:
-            self.runner_fn(
-                [colab_exe, "drivemount", "-s", target_session, "/content/drive"],
-                env=run_env,
-                timeout=25.0,
-            )
-        except Exception:
-            pass
+        # Step 3: Mandatory Google Drive FUSE mount & hard os.path.ismount('/content/drive') verification
+        if not no_drive:
+            try:
+                mount_info = self._ensure_remote_drive_fuse_mounted(
+                    colab_exe=colab_exe,
+                    target_session=target_session,
+                    safe_drive_dir=safe_drive_dir,
+                    job_id=job_id,
+                    run_env=run_env,
+                )
+                record["drive_mount_verified"] = True
+                record["drive_mount_probe_path"] = mount_info.get("probe_path")
+                record["drive_mount_auto_triggered"] = bool(mount_info.get("mount_attempted"))
+            except Exception as exc:
+                record["state"] = "submit_failed"
+                record["drive_mount_verified"] = False
+                record["last_message"] = redact_secrets(str(exc))
+                record["updated_at"] = _now_iso()
+                self._upsert_job(record)
+                raise
 
         # Step 4: Launch detached daemon (survives local VPN drop / PC shutdown!)
         launch_code = build_detached_launch_snippet(job_id, gh_token=gh_token)
@@ -1000,14 +1744,30 @@ class JobManager:
         record["state"] = "running"
         record["detached_pid"] = detached_pid
         record["updated_at"] = _now_iso()
-        record["last_message"] = (
-            f"已成功投递至云端会话 {target_session}（脱机 PID={detached_pid or '?'}）："
-            f"本机断网或关机后云端继续跑完，重结果自动存共享云盘 MyDrive/{safe_drive_dir}。"
-        )
+        if no_drive:
+            record["last_message"] = (
+                f"已成功投递至云端会话 {target_session}（脱机 PID={detached_pid or '?'}，已启用 --no-drive 纯无云盘模式，"
+                f"内置 8min 云端+10min 本机双层防踢内核心跳）。"
+            )
+        else:
+            record["last_message"] = (
+                f"已成功投递至云端会话 {target_session}（脱机 PID={detached_pid or '?'}）：Google Drive FUSE 挂载已强校验通过，"
+                f"每 {safe_sync_iv}s 自动增量原子镜像至 MyDrive/{safe_drive_dir}，并启用双层防 45 分钟误踢内核心跳。"
+            )
         self._upsert_job(record)
         return record
 
-    def fetch_remote_status(self, job_id: str, *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    def heartbeat_remote_job(self, job_id: str, *, env: dict[str, str] | None = None) -> dict[str, Any]:
+        """Run a 1-second external tunnel kernel probe (resets 45-min Idle Reaper + syncs remote job_state)."""
+        return self.fetch_remote_status(job_id, env=env, record_keepalive=True)
+
+    def fetch_remote_status(
+        self,
+        job_id: str,
+        *,
+        env: dict[str, str] | None = None,
+        record_keepalive: bool = False,
+    ) -> dict[str, Any]:
         from colab_pilot import build_isolated_env, redact_secrets
 
         job = self.get_job(job_id)
@@ -1020,9 +1780,14 @@ class JobManager:
         colab_exe = str(self.paths["colab_exe"])
         state_file = f"{job['remote_job_dir']}/job_state.json"
         probe = (
-            "import json, pathlib\n"
+            "import json, pathlib, time\n"
+            "_ka = 1 + 1\n"
             f"p = pathlib.Path({state_file!r})\n"
-            "print(p.read_text(encoding='utf-8') if p.exists() else json.dumps({'missing': True}))\n"
+            "data = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {'missing': True}\n"
+            "if isinstance(data, dict):\n"
+            "    data['_kernel_keepalive_ack'] = _ka\n"
+            "    data['_probed_at_ts'] = time.time()\n"
+            "print(json.dumps(data, ensure_ascii=False))\n"
         )
         res = self.runner_fn(
             [colab_exe, "exec", "-s", job["session"], "--timeout", "25"],
@@ -1031,17 +1796,52 @@ class JobManager:
             timeout=45.0,
         )
         if res.returncode == 0 and res.stdout.strip():
-            try:
-                remote = json.loads(res.stdout.strip().splitlines()[-1] if "\n" not in res.stdout.strip() else res.stdout.strip())
-                if isinstance(remote, dict) and not remote.get("missing"):
-                    job["remote_state"] = remote
-                    if remote.get("state"):
-                        job["state"] = remote["state"]
-                    job["finished"] = bool(remote.get("finished", False))
-                    job["updated_at"] = _now_iso()
-                    self._upsert_job(job)
-            except Exception:
-                pass
+            raw_out = res.stdout.strip()
+            remote = None
+            for ln in reversed(raw_out.splitlines()):
+                ln = ln.strip()
+                if ln.startswith("{") and ln.endswith("}"):
+                    try:
+                        remote = json.loads(ln)
+                        break
+                    except Exception:
+                        continue
+            if remote is None:
+                try:
+                    remote = json.loads(raw_out)
+                except Exception:
+                    remote = None
+
+            changed = False
+            if record_keepalive:
+                job["last_keepalive_at"] = _now_iso()
+                job["keepalive_count"] = int(job.get("keepalive_count") or 0) + 1
+                job.pop("remote_sync_error", None)
+                changed = True
+
+            if isinstance(remote, dict) and not remote.get("missing"):
+                clean_remote = {k: v for k, v in remote.items() if not str(k).startswith("_")}
+                job["remote_state"] = clean_remote
+                if clean_remote.get("finished") is True:
+                    rc = clean_remote.get("returncode")
+                    if rc == 0 or (rc is None and clean_remote.get("state") in ("finished", "succeeded")):
+                        job["state"] = "succeeded"
+                    else:
+                        job["state"] = "failed"
+                    job["finished"] = True
+                    job["returncode"] = rc
+                    job["finished_at"] = clean_remote.get("finished_at") or _now_iso()
+                    job["last_message"] = (
+                        f"云端脱机作业已结束（state={job['state']}, returncode={rc}），已停止内核心跳。"
+                    )
+                elif clean_remote.get("state"):
+                    job["state"] = clean_remote["state"]
+                    job["finished"] = False
+                job["updated_at"] = _now_iso()
+                changed = True
+
+            if changed:
+                self._upsert_job(job)
         else:
             job["remote_sync_error"] = redact_secrets((res.stderr or res.stdout).strip())[:200]
         return job

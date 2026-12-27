@@ -2090,6 +2090,258 @@ class HostRelayController:
         )
 
 
+class ActiveJobKeepaliveController:
+    """Layer-2 local daemon keepalive (10-min external tunnel kernel probe) & VM reclamation reconciler.
+
+    Responsibilities:
+      1. Reconcile active ``running``/``starting`` jobs against live ``list_assignments()``:
+         if a job's session/endpoint disappears from live cloud assignments for ``reconcile_miss_threshold``
+         consecutive successful polls (default 2) and ``remote_state.finished != True``, automatically
+         transition it to ``state = "reclaimed"`` (``finished = True``) so zombie ``running`` jobs
+         are cleaned up immediately.
+      2. Every ``heartbeat_interval_sec`` (default 600s / 10 min), refresh ``runtimeProxyInfo`` token
+         and run a 1-second external tunnel kernel probe (``colab exec`` -> ``1+1`` + read ``job_state.json``)
+         to reset Google Colab's 45-minute Idle Reaper countdown and sync ``remote_state``.
+         If ``remote_state.finished == True``, immediately flip local job state to ``succeeded`` / ``failed``
+         and stop heartbeating.
+    """
+
+    def __init__(
+        self,
+        *,
+        job_manager: Any,
+        sessions_path: Path | None = None,
+        refresh_proxy_token_fn: Callable[[str], Any] | None = None,
+        heartbeat_job_fn: Callable[[str], dict[str, Any]] | None = None,
+        heartbeat_interval_sec: float = 600.0,
+        reconcile_miss_threshold: int = 2,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._job_manager = job_manager
+        self._sessions_path = Path(sessions_path) if sessions_path else None
+        self._refresh_proxy_token_fn = refresh_proxy_token_fn
+        self._heartbeat_job_fn = heartbeat_job_fn
+        self._heartbeat_interval_sec = max(30.0, float(heartbeat_interval_sec))
+        self._reconcile_miss_threshold = max(1, int(reconcile_miss_threshold))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hb_in_flight = False
+        self._missing_counts: dict[str, int] = {}
+        self._last_heartbeat_mono: dict[str, float] = {}
+        self._heartbeat_total: int = 0
+        self._last_heartbeat_at: str | None = None
+        self._reconciled_total: int = 0
+        self._last_reconciled_at: str | None = None
+
+    def _load_session_endpoints(self) -> dict[str, str]:
+        if not self._sessions_path:
+            return {}
+        raw = read_json_safe(self._sessions_path, default={})
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for name, val in raw.items():
+            if isinstance(val, dict) and val.get("endpoint"):
+                out[str(name)] = str(val["endpoint"])
+        return out
+
+    @staticmethod
+    def _is_active_job(job: dict[str, Any]) -> bool:
+        from colab_pilot_jobs import ACTIVE_JOB_STATES
+
+        if not isinstance(job, dict):
+            return False
+        if job.get("dry_run") or job.get("finished"):
+            return False
+        remote = job.get("remote_state")
+        if isinstance(remote, dict) and remote.get("finished") is True:
+            return False
+        return str(job.get("state") or "") in ACTIVE_JOB_STATES
+
+    @staticmethod
+    def _job_wall_age_sec(job: dict[str, Any]) -> float | None:
+        ts_str = job.get("last_keepalive_at") or job.get("updated_at") or job.get("created_at")
+        if not isinstance(ts_str, str) or not ts_str.strip():
+            return None
+        try:
+            dt = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            return max(0.0, (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds())
+        except Exception:
+            return None
+
+    def reconcile_assignments(
+        self,
+        assignments: list[Any] | None,
+        *,
+        api_error: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reconcile active jobs against a live, error-free cloud assignment list."""
+        if api_error or assignments is None:
+            return []
+
+        live_endpoints: set[str] = set()
+        for item in assignments:
+            ep = item.get("endpoint") if isinstance(item, dict) else getattr(item, "endpoint", None)
+            if ep:
+                live_endpoints.add(str(ep).strip())
+
+        session_eps = self._load_session_endpoints()
+        jobs = list(self._job_manager.list_jobs())
+        active_ids: set[str] = set()
+        reconciled: list[dict[str, Any]] = []
+
+        for job in jobs:
+            if not self._is_active_job(job):
+                continue
+            job_id = str(job.get("job_id") or "").strip()
+            if not job_id:
+                continue
+            active_ids.add(job_id)
+
+            sess = str(job.get("session") or "").strip()
+            ep = str(job.get("endpoint") or session_eps.get(sess) or "").strip()
+            is_alive = (bool(sess) and sess in live_endpoints) or (bool(ep) and ep in live_endpoints)
+
+            with self._lock:
+                if is_alive:
+                    self._missing_counts[job_id] = 0
+                    continue
+                miss_cnt = self._missing_counts.get(job_id, 0) + 1
+                self._missing_counts[job_id] = miss_cnt
+
+            if miss_cnt >= self._reconcile_miss_threshold:
+                now_iso = _now_iso()
+                updated = dict(job)
+                updated["state"] = "reclaimed"
+                updated["finished"] = True
+                updated["finished_at"] = now_iso
+                updated["updated_at"] = now_iso
+                updated["last_message"] = (
+                    f"云端实例已释放或被回收（连续 {miss_cnt} 次云端对账未检测到会话 {sess or ep or '未知'}）"
+                )
+                self._job_manager.update_job(updated)
+                with self._lock:
+                    self._missing_counts.pop(job_id, None)
+                    self._last_heartbeat_mono.pop(job_id, None)
+                    self._reconciled_total += 1
+                    self._last_reconciled_at = now_iso
+                reconciled.append(updated)
+
+        with self._lock:
+            for stale_id in list(self._missing_counts.keys()):
+                if stale_id not in active_ids:
+                    self._missing_counts.pop(stale_id, None)
+            for stale_id in list(self._last_heartbeat_mono.keys()):
+                if stale_id not in active_ids:
+                    self._last_heartbeat_mono.pop(stale_id, None)
+
+        return reconciled
+
+    def heartbeat_due_jobs(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Run 10-min external tunnel kernel keepalive probes for due active jobs."""
+        with self._lock:
+            if self._hb_in_flight:
+                return []
+            self._hb_in_flight = True
+
+        results: list[dict[str, Any]] = []
+        try:
+            jobs = list(self._job_manager.list_jobs())
+            now_m = self._clock()
+            due_jobs: list[dict[str, Any]] = []
+            for job in jobs:
+                if not self._is_active_job(job):
+                    continue
+                job_id = str(job.get("job_id") or "").strip()
+                if not job_id:
+                    continue
+                with self._lock:
+                    if self._missing_counts.get(job_id, 0) > 0:
+                        continue
+                    last_m = self._last_heartbeat_mono.get(job_id)
+                    if last_m is None:
+                        wall_age = self._job_wall_age_sec(job)
+                        if wall_age is not None and wall_age >= self._heartbeat_interval_sec:
+                            last_m = now_m - self._heartbeat_interval_sec
+                        else:
+                            last_m = now_m
+                        self._last_heartbeat_mono[job_id] = last_m
+                    if force or (now_m - last_m >= self._heartbeat_interval_sec):
+                        self._last_heartbeat_mono[job_id] = now_m
+                        due_jobs.append(job)
+
+            for job in due_jobs:
+                job_id = str(job["job_id"])
+                sess = str(job.get("session") or "").strip()
+                if sess and self._refresh_proxy_token_fn is not None:
+                    try:
+                        self._refresh_proxy_token_fn(sess)
+                    except Exception:
+                        pass
+                try:
+                    if self._heartbeat_job_fn is not None:
+                        updated = self._heartbeat_job_fn(job_id)
+                    else:
+                        updated = self._job_manager.heartbeat_remote_job(job_id)
+                except Exception as exc:
+                    results.append({"job_id": job_id, "ok": False, "error": _redact(str(exc))})
+                    continue
+
+                now_iso = _now_iso()
+                with self._lock:
+                    self._heartbeat_total += 1
+                    self._last_heartbeat_at = now_iso
+                    if not self._is_active_job(updated):
+                        self._last_heartbeat_mono.pop(job_id, None)
+                        self._missing_counts.pop(job_id, None)
+                results.append(
+                    {
+                        "job_id": job_id,
+                        "ok": True,
+                        "state": updated.get("state"),
+                        "finished": bool(updated.get("finished", False)),
+                    }
+                )
+        finally:
+            with self._lock:
+                self._hb_in_flight = False
+        return results
+
+    def on_poll_sample(
+        self,
+        assignments: list[Any] | None,
+        *,
+        api_error: str | None = None,
+        async_heartbeat: bool = True,
+    ) -> dict[str, Any]:
+        """Hook invoked after every successful ``ApiPoller.poll_once()`` cycle."""
+        reconciled = self.reconcile_assignments(assignments, api_error=api_error)
+        heartbeats: list[dict[str, Any]] = []
+        if not api_error:
+            if async_heartbeat:
+                threading.Thread(
+                    target=self.heartbeat_due_jobs,
+                    name="pilot-job-keepalive",
+                    daemon=True,
+                ).start()
+            else:
+                heartbeats = self.heartbeat_due_jobs()
+        return {"reconciled": reconciled, "heartbeats": heartbeats}
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": True,
+                "heartbeat_interval_sec": int(self._heartbeat_interval_sec),
+                "reconcile_miss_threshold": int(self._reconcile_miss_threshold),
+                "heartbeat_total": self._heartbeat_total,
+                "last_heartbeat_at": self._last_heartbeat_at,
+                "reconciled_total": self._reconciled_total,
+                "last_reconciled_at": self._last_reconciled_at,
+                "missing_counts": dict(self._missing_counts),
+            }
+
+
 class PilotDashboard(Dashboard):
     """Localized Dashboard enriching ``/api/state`` with Pilot V4 host Chrome relay, orphan adoption, jobs, queue & guard."""
 
@@ -2138,6 +2390,24 @@ class PilotDashboard(Dashboard):
             notify_fn=self._desktop_notify_safe,
             force_refresh_fn=self._force_poller_refresh_safe,
         )
+        from colab_pilot import runtime_paths
+
+        eff_sessions_path = (
+            Path(self.sessions_path)
+            if getattr(self, "sessions_path", None)
+            else runtime_paths(self.root_dir)["colab_sessions"]
+        )
+        self.job_keepalive = ActiveJobKeepaliveController(
+            job_manager=self.job_manager,
+            sessions_path=eff_sessions_path,
+            refresh_proxy_token_fn=self._refresh_proxy_token_best_effort,
+            heartbeat_job_fn=self._heartbeat_job_internal,
+            heartbeat_interval_sec=600.0,
+            reconcile_miss_threshold=2,
+        )
+
+    def _heartbeat_job_internal(self, job_id: str) -> dict[str, Any]:
+        return self.job_manager.heartbeat_remote_job(job_id)
 
     def _desktop_notify_safe(self, title: str, body: str) -> None:
         if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("COLAB_PILOT_NO_DESKTOP_NOTIFY"):
@@ -2565,6 +2835,8 @@ class PilotDashboard(Dashboard):
                     gh_repo=payload.get("gh_repo"),
                     gh_token_env=payload.get("gh_token_env"),
                     auto_stop=bool(payload.get("auto_stop", False)),
+                    no_drive=bool(payload.get("no_drive", False)),
+                    sync_interval_sec=int(payload.get("sync_interval_sec", 300)),
                     dry_run=bool(payload.get("dry_run", False)),
                 )
                 return 200, {"ok": True, "job": rec}
@@ -2656,6 +2928,7 @@ class PilotDashboard(Dashboard):
             "guard": self.guard_manager.snapshot(),
             "probes": probes_copy,
             "jobs": self.job_manager.list_jobs()[:20],
+            "job_keepalive": self.job_keepalive.snapshot(),
             "queue": self.queue_manager.list_items(include_done=False)[:20],
             "host_relay": self.host_relay.snapshot(),
         }
@@ -2945,6 +3218,17 @@ def main(argv: list[str] | None = None) -> int:
 
         def _on_usage_sample(sample: dict[str, Any]) -> None:
             usage_log.append(sample)
+            try:
+                # V4.4.0: Reconcile zombie running jobs against live assignments & run 10-min tunnel kernel heartbeat
+                if app.poller is not None:
+                    p_snap = app.poller.snapshot()
+                    app.job_keepalive.on_poll_sample(
+                        p_snap.get("assignments"),
+                        api_error=p_snap.get("error"),
+                        async_heartbeat=True,
+                    )
+            except Exception:
+                pass
             try:
                 # Evaluate guard rules safely (never auto-stops protected orphan sessions!)
                 st_payload = app._state()

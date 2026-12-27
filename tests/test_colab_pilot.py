@@ -1087,6 +1087,12 @@ def test_code_bundler_filters_secrets_caches_weights_and_generates_offline_daemo
         sub = cmd[1]
         if sub == "exec" and input_text and "detached_pid" in input_text:
             return cp.CmdResult(returncode=0, stdout='{"detached_pid": 9876, "job_id": "x"}\n', stderr="")
+        if sub == "exec" and input_text and "ismount" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/unit_test/_mount_verified.json"}\n',
+                stderr="",
+            )
         return cp.CmdResult(returncode=0, stdout="OK\n", stderr="")
 
     jm = cpj.JobManager(root_dir=root, runner_fn=fake_runner)
@@ -1536,6 +1542,12 @@ def test_job_submit_high_mem_guard_on_primary_and_fallback(tmp_path: Path) -> No
             return cp.CmdResult(returncode=0, stdout="[colab] Session READY.\n", stderr="")
         if sub == "exec" and input_text and "detached_pid" in input_text:
             return cp.CmdResult(returncode=0, stdout='{"detached_pid": 4321, "job_id": "x"}\n', stderr="")
+        if sub == "exec" and input_text and "ismount" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/hm_proj/_mount_verified.json"}\n',
+                stderr="",
+            )
         return cp.CmdResult(returncode=0, stdout="OK\n", stderr="")
 
     jm = cpj.JobManager(root_dir=root, runner_fn=fake_runner)
@@ -2712,6 +2724,406 @@ def test_v43_windows_wmi_breakaway_daemon_command_and_fallback(tmp_path: Path) -
     assert len(popen_calls_2) == 2
     assert (popen_calls_2[0] & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)) != 0
     assert (popen_calls_2[1] & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)) == 0
+
+
+# ---------------------------------------------------------------------------
+# V4.4.0 Tests: Tokenizer Bundler Fix, Hard Drive FUSE Gate, 5-min Incremental
+# Sync, Dual-Layer 8m/10m Anti-45m Keepalive & Zombie Reclaimed Reconciliation
+# ---------------------------------------------------------------------------
+
+
+def test_v44_bundler_includes_tokenizer_assets_and_excludes_real_secrets(tmp_path: Path) -> None:
+    import tarfile
+
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "llm_proj"
+    (proj / "arena").mkdir(parents=True)
+    (proj / "data_cache").mkdir(parents=True)
+    (proj / "train.py").write_text("print('train')\n", encoding="utf-8")
+    # LLM tokenizer source & vocab MUST NOT be falsely excluded
+    (proj / "arena" / "tokenizer_utils.py").write_text("def encode(x): return [1, 2]\n", encoding="utf-8")
+    (proj / "arena" / "token_embed.py").write_text("EMBED = 512\n", encoding="utf-8")
+    (proj / "data_cache" / "tokenizer_16k.json").write_text('{"vocab_size": 16384}\n', encoding="utf-8")
+
+    # Real secrets/credentials MUST still be 100% excluded
+    (proj / "neumann_github_sync.env").write_text("GH_TOKEN=abc\n", encoding="utf-8")
+    (proj / "oauth_keyring.json").write_text('{"token": "' + "ya29." + 'fake_secret_token_value_123456"}\n', encoding="utf-8")
+    (proj / "client_secret_prod.json").write_text('{"client_secret": "xyz"}\n', encoding="utf-8")
+    (proj / "credentials.json").write_text('{"type": "authorized_user"}\n', encoding="utf-8")
+    (proj / "my_secret.txt").write_text("top-secret\n", encoding="utf-8")
+    (proj / "id_ed25519").write_text("keydata\n", encoding="utf-8")
+    (proj / "server.pem").write_text("pemdata\n", encoding="utf-8")
+    (proj / "leaked_note.md").write_text("oops " + "ghp_" + "abcdefghijklmnopqrstuvwxyz123456\n", encoding="utf-8")
+
+    out_tar = root / "_runtime" / "tmp" / "bundle_v44_tok.tar.gz"
+    manifest = cpj.create_code_bundle(proj, "train.py", out_tar)
+    with tarfile.open(out_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+
+    assert "train.py" in names
+    assert "arena/tokenizer_utils.py" in names
+    assert "arena/token_embed.py" in names
+    assert "data_cache/tokenizer_16k.json" in names
+
+    for secret_name in (
+        "neumann_github_sync.env",
+        "oauth_keyring.json",
+        "client_secret_prod.json",
+        "credentials.json",
+        "my_secret.txt",
+        "id_ed25519",
+        "server.pem",
+        "leaked_note.md",
+    ):
+        assert secret_name not in names, f"{secret_name} MUST be excluded from bundle"
+
+
+def test_v44_job_submit_drive_fuse_auto_mount_hard_gate_and_no_drive_flag(tmp_path: Path) -> None:
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "fuse_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('run')\n", encoding="utf-8")
+
+    # Case 1: Initially unmounted -> auto-triggers colab drivemount -> re-check mounted=True -> succeeds
+    calls_1: list[tuple[list[str], str | None, float | None]] = []
+    ismount_checks_1 = [0]
+
+    def runner_auto_mount(cmd, *, env, input_text=None, timeout=None):
+        calls_1.append((list(cmd), input_text, timeout))
+        sub = cmd[1]
+        if sub == "drivemount":
+            assert input_text == "\n"
+            assert timeout == 60.0
+            return cp.CmdResult(returncode=0, stdout="[colab] Credentials propagated. Mounted at /content/drive\n", stderr="")
+        if sub == "exec" and input_text and "ismount" in input_text:
+            ismount_checks_1[0] += 1
+            if ismount_checks_1[0] == 1:
+                return cp.CmdResult(returncode=0, stdout='{"mounted": false, "cleaned_empty": true}\n', stderr="")
+            assert "_mount_verified.json" in input_text
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/fuse_proj/_mount_verified.json"}\n',
+                stderr="",
+            )
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 7788, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm1 = cpj.JobManager(root_dir=root, runner_fn=runner_auto_mount)
+    rec1 = jm1.submit(code_dir=proj, entry="train.py", session="s-a100", drive_dir="Colab_Shared/fuse_proj", dry_run=False)
+    assert rec1["state"] == "running"
+    assert rec1["drive_mount_verified"] is True
+    assert rec1["drive_mount_auto_triggered"] is True
+    assert any(c[0][1] == "drivemount" for c in calls_1)
+
+    # Case 2: Remains unmounted after drivemount -> hard gate MUST refuse launch (never launch daemon!)
+    calls_2: list[list[str]] = []
+
+    def runner_mount_failed(cmd, *, env, input_text=None, timeout=None):
+        calls_2.append(list(cmd))
+        sub = cmd[1]
+        if sub == "drivemount":
+            return cp.CmdResult(
+                returncode=1,
+                stdout="REQUIRED: Google Drive Authorization needed. https://accounts.google.com/o/oauth2/auth?client_id=test\n",
+                stderr="",
+            )
+        if sub == "exec" and input_text and "ismount" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"mounted": false, "verified": false}\n', stderr="")
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            raise AssertionError("MUST NOT launch detached daemon when Google Drive FUSE mount failed!")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm2 = cpj.JobManager(root_dir=root, runner_fn=runner_mount_failed)
+    with pytest.raises(RuntimeError) as exc_info:
+        jm2.submit(code_dir=proj, entry="train.py", session="s-a100", drive_dir="Colab_Shared/fuse_proj", dry_run=False)
+    err_msg = str(exc_info.value)
+    assert "ismount" in err_msg
+    assert "--no-drive" in err_msg
+    assert "https://accounts.google.com/o/oauth2/auth" in err_msg
+    assert any(c[1] == "drivemount" for c in calls_2)
+    latest_failed = jm2.list_jobs()[0]
+    assert latest_failed["state"] == "submit_failed"
+    assert latest_failed["drive_mount_verified"] is False
+
+    # Case 3: Explicit --no-drive skips Drive FUSE gate and launches cleanly
+    calls_3: list[list[str]] = []
+
+    def runner_no_drive(cmd, *, env, input_text=None, timeout=None):
+        calls_3.append(list(cmd))
+        sub = cmd[1]
+        if sub == "drivemount":
+            raise AssertionError("--no-drive must skip drivemount")
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 9901, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm3 = cpj.JobManager(root_dir=root, runner_fn=runner_no_drive)
+    rec3 = jm3.submit(code_dir=proj, entry="train.py", session="s-a100", no_drive=True, dry_run=False)
+    assert rec3["state"] == "running"
+    assert rec3["no_drive"] is True
+    assert rec3["detached_pid"] == 9901
+
+
+def test_v44_remote_daemon_script_syntax_incremental_sync_and_child_scoped_keepalive(tmp_path: Path) -> None:
+    import threading
+
+    import colab_pilot_jobs as cpj
+
+    daemon_src = cpj.render_remote_daemon_script(
+        job_id="job-v44-unit",
+        entry_rel="train.py",
+        drive_dir="Colab_Shared/v44_test",
+        gh_repo="754717731/v44-sync",
+        auto_stop=True,
+        sync_interval_sec=300,
+        kernel_keepalive_sec=480,
+    )
+    # Must compile with zero syntax errors
+    compiled = compile(daemon_src, "pilot_daemon.py", "exec")
+    assert 'os.path.ismount("/content/drive")' in daemon_src
+    assert "_sync_incremental_to_drive" in daemon_src
+    assert "_kernel_keepalive_loop" in daemon_src
+    assert "proc.poll() is None" in daemon_src
+    assert '"execute_request"' in daemon_src
+    assert '"1+1"' in daemon_src
+    assert "drive.mount(" not in daemon_src
+
+    # Execute generated module in isolated namespace to verify real runtime behavior
+    ns: dict[str, Any] = {"__name__": "pilot_daemon_unit_test"}
+    exec(compiled, ns)
+
+    root = _make_isolated_tmp_root(tmp_path)
+    work_dir = root / "remote_job" / "work"
+    job_dir = root / "remote_job"
+    fake_drive = root / "fake_drive" / "MyDrive"
+    work_dir.mkdir(parents=True)
+    fake_drive.mkdir(parents=True)
+
+    ns["JOB_DIR"] = job_dir
+    ns["WORK_DIR"] = work_dir
+    ns["LOG_PATH"] = job_dir / "train.log"
+    ns["STATE_PATH"] = job_dir / "job_state.json"
+    ns["LOG_PATH"].write_text("step 1 loss=2.3\n", encoding="utf-8")
+    ns["STATE_PATH"].write_text('{"state": "running"}\n', encoding="utf-8")
+
+    # Baseline code file uploaded initially
+    (work_dir / "train.py").write_text("print('hi')\n", encoding="utf-8")
+    (work_dir / "tokenizer_16k.json").write_text('{"v": 1}\n', encoding="utf-8")
+    baseline = ns["_scan_work_snapshot"]()
+    synced: dict[str, tuple[int, int]] = {}
+
+    # 1. When Drive is NOT a real FUSE mount -> MUST skip without creating fake target dirs
+    ns["_is_drive_fuse_mounted"] = lambda: False
+    res_unmounted = ns["_sync_incremental_to_drive"]("periodic", baseline, synced)
+    assert res_unmounted["synced"] is False
+    assert res_unmounted["reason"] == "drive_not_mounted"
+    assert not (fake_drive / "Colab_Shared" / "v44_test").exists()
+
+    # 2. When Drive IS genuinely mounted -> mirrors new checkpoints & metrics atomically, skips .tmp / cache / .env
+    target_dir = fake_drive / "Colab_Shared" / "v44_test"
+    ns["_ensure_drive_target"] = lambda: (target_dir.mkdir(parents=True, exist_ok=True) or target_dir)
+    (work_dir / "checkpoints").mkdir()
+    (work_dir / "checkpoints" / "step_250.pt").write_bytes(b"WEIGHTS_250")
+    (work_dir / "checkpoints" / "step_500.pt.tmp").write_bytes(b"WRITING_TMP")
+    (work_dir / "metrics.json").write_text('{"loss": 1.23}\n', encoding="utf-8")
+    (work_dir / "_hf_cache").mkdir()
+    (work_dir / "_hf_cache" / "cached.json").write_text("{}\n", encoding="utf-8")
+    (work_dir / "secret.env").write_text("KEY=1\n", encoding="utf-8")
+
+    res_p1 = ns["_sync_incremental_to_drive"]("periodic", baseline, synced)
+    assert res_p1["synced"] is True
+    assert res_p1["copied"] == 2
+    assert (target_dir / "checkpoints" / "step_250.pt").read_bytes() == b"WEIGHTS_250"
+    assert (target_dir / "metrics.json").exists()
+    assert (target_dir / "train.log").exists()
+    assert not (target_dir / "checkpoints" / "step_500.pt.tmp").exists()
+    assert not (target_dir / "_hf_cache").exists()
+    assert not (target_dir / "secret.env").exists()
+
+    # Re-running with no changes copies 0 files (true incremental!)
+    res_p2 = ns["_sync_incremental_to_drive"]("periodic", baseline, synced)
+    assert res_p2["copied"] == 0
+
+    # 3. Kernel keepalive thread pings ONLY while child proc.poll() is None, stops immediately on exit
+    class FakeChildProc:
+        def __init__(self) -> None:
+            self.rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self.rc
+
+    child = FakeChildProc()
+    pings = [0]
+
+    def fake_ping() -> dict[str, Any]:
+        pings[0] += 1
+        if pings[0] >= 2:
+            child.rc = 0  # Training finishes!
+        return {"ok": True, "mode": "ws_stdlib_execute", "at": "2026-12-27T00:00:00+00:00"}
+
+    ns["KERNEL_KEEPALIVE_SEC"] = 0.05
+    ns["_ping_local_jupyter_kernel"] = fake_ping
+    stop_ev = threading.Event()
+    st_obj: dict[str, Any] = {"state": "running"}
+    t = threading.Thread(target=ns["_kernel_keepalive_loop"], args=(child, stop_ev, st_obj), daemon=True)
+    t.start()
+    t.join(timeout=3.0)
+    assert not t.is_alive(), "Keepalive thread MUST exit immediately once child_proc.poll() is not None"
+    assert pings[0] == 2
+    time.sleep(0.15)
+    assert pings[0] == 2, "Keepalive MUST make ZERO pings after training process exited"
+
+
+def test_v44_monitor_active_job_stay_awake_10min_keepalive_and_reclaimed_reconcile(tmp_path: Path) -> None:
+    import datetime
+
+    import colab_pilot_jobs as cpj
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    sessions_file.parent.mkdir(parents=True, exist_ok=True)
+    sessions_file.write_text(
+        json.dumps({"host-a100-live": {"endpoint": "m-s-live001"}, "host-a100-gone": {"endpoint": "m-s-gone002"}}),
+        encoding="utf-8",
+    )
+
+    probe_calls: list[str] = []
+    refresh_calls: list[str] = []
+    remote_finished = [False]
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        sub = cmd[1]
+        if sub == "exec" and input_text and "_kernel_keepalive_ack" in input_text:
+            sess_arg = cmd[cmd.index("-s") + 1]
+            probe_calls.append(sess_arg)
+            if remote_finished[0]:
+                return cp.CmdResult(
+                    returncode=0,
+                    stdout='{"state": "succeeded", "finished": true, "returncode": 0, "_kernel_keepalive_ack": 2}\n',
+                    stderr="",
+                )
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"state": "running", "finished": false, "returncode": null, "_kernel_keepalive_ack": 2}\n',
+                stderr="",
+            )
+        return cp.CmdResult(returncode=0, stdout="OK\n", stderr="")
+
+    jm = cpj.JobManager(root_dir=root, runner_fn=fake_runner)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    jm.update_job(
+        {
+            "job_id": "job-live-01",
+            "session": "host-a100-live",
+            "endpoint": "m-s-live001",
+            "gpu": "A100",
+            "entry": "train.py",
+            "drive_dir": "Colab_Shared/live",
+            "dry_run": False,
+            "state": "running",
+            "finished": False,
+            "remote_job_dir": "/content/pilot_jobs/job-live-01",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+    )
+    jm.update_job(
+        {
+            "job_id": "job-zombie-02",
+            "session": "host-a100-gone",
+            "endpoint": "m-s-gone002",
+            "gpu": "A100",
+            "entry": "train.py",
+            "drive_dir": "Colab_Shared/gone",
+            "dry_run": False,
+            "state": "running",
+            "finished": False,
+            "remote_job_dir": "/content/pilot_jobs/job-zombie-02",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+    )
+
+    # 1. Lazy Sleep Mode MUST report stay_awake_active=True while running/starting job exists
+    dash = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(root / "_runtime" / "home" / ".config" / "colab-cli" / "history"),
+        log_files=[],
+        log_dirs=[],
+        usage_log=None,
+        auth=None,
+        job_manager=jm,
+        runner_fn=fake_runner,
+        root_dir=root,
+    )
+    assert dash.should_stay_awake() is True
+
+    fake_now = [1000.0]
+    ctrl = cpm.ActiveJobKeepaliveController(
+        job_manager=jm,
+        sessions_path=sessions_file,
+        refresh_proxy_token_fn=lambda s: refresh_calls.append(s),
+        heartbeat_job_fn=jm.heartbeat_remote_job,
+        heartbeat_interval_sec=600.0,
+        reconcile_miss_threshold=2,
+        clock=lambda: fake_now[0],
+    )
+
+    live_assignments = [{"endpoint": "m-s-live001", "accelerator": "A100"}]
+
+    # 2. Transient API error must NOT falsely mark any job as reclaimed
+    rec_err = ctrl.on_poll_sample(None, api_error="Network timeout", async_heartbeat=False)
+    assert rec_err["reconciled"] == []
+    assert jm.get_job("job-zombie-02")["state"] == "running"
+
+    # 3. 1st clean poll missing m-s-gone002 -> miss count = 1, still running (needs 2 consecutive misses)
+    r1 = ctrl.on_poll_sample(live_assignments, api_error=None, async_heartbeat=False)
+    assert r1["reconciled"] == []
+    assert jm.get_job("job-zombie-02")["state"] == "running"
+    assert ctrl.snapshot()["missing_counts"]["job-zombie-02"] == 1
+    assert probe_calls == []  # <600s elapsed since first seen
+
+    # 4. 2nd consecutive clean poll missing m-s-gone002 -> automatically reconciled to reclaimed!
+    fake_now[0] += 60.0
+    r2 = ctrl.on_poll_sample(live_assignments, api_error=None, async_heartbeat=False)
+    assert len(r2["reconciled"]) == 1
+    assert r2["reconciled"][0]["job_id"] == "job-zombie-02"
+    z_job = jm.get_job("job-zombie-02")
+    assert z_job["state"] == "reclaimed"
+    assert z_job["finished"] is True
+    assert "云端实例已释放或被回收" in z_job["last_message"]
+
+    # 5. Advance clock >= 600s (10 min) -> external tunnel kernel heartbeat fires for job-live-01
+    fake_now[0] += 600.0
+    r3 = ctrl.on_poll_sample(live_assignments, api_error=None, async_heartbeat=False)
+    assert probe_calls == ["host-a100-live"]
+    assert refresh_calls == ["host-a100-live"]
+    assert jm.get_job("job-live-01")["keepalive_count"] == 1
+    assert jm.get_job("job-live-01")["state"] == "running"
+
+    # 6. Next 10-min probe sees remote_state.finished == True -> flips to succeeded & stops heartbeating!
+    remote_finished[0] = True
+    fake_now[0] += 605.0
+    ctrl.on_poll_sample(live_assignments, api_error=None, async_heartbeat=False)
+    live_done = jm.get_job("job-live-01")
+    assert live_done["state"] == "succeeded"
+    assert live_done["finished"] is True
+    assert len(probe_calls) == 2
+
+    # Subsequent polls make ZERO further probes and Lazy Sleep can sleep again!
+    fake_now[0] += 1200.0
+    ctrl.on_poll_sample(live_assignments, api_error=None, async_heartbeat=False)
+    assert len(probe_calls) == 2
+    assert jm.has_active_jobs() is False
+    assert dash.should_stay_awake() is False
+
 
 
 

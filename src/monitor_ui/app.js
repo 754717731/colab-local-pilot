@@ -463,7 +463,7 @@
     }
 
     for (const v of document.querySelectorAll(".app-version-only")) {
-      v.textContent = `Colab Local Pilot v${pilot.version ?? "0.4.0"} · 内核 v${state.version} · 全中文隔离版`;
+      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.4.0"} · 内核 v${state.version} · 全中文隔离版`;
     }
   }
 
@@ -1159,7 +1159,7 @@
     const auto = pilot.autostart ?? {};
     const jobs = pilot.jobs ?? [];
     const queue = pilot.queue ?? [];
-    const activeJobs = jobs.filter((j) => ["running", "submitting", "unpacking"].includes(j.state)).length;
+    const activeJobs = jobs.filter((j) => ["running", "starting", "submitting", "unpacking"].includes(j.state) && !j.finished).length;
     const modeTxt = guard.idle_guard_enabled
       ? (guard.idle_action === "auto_stop"
         ? `自动断电（${guard.idle_minutes_threshold ?? 20} 分钟 · ${guard.protect_orphan_sessions !== false ? "孤儿机受保护" : "全实例生效"}）`
@@ -1483,8 +1483,27 @@
       list.replaceChildren(emptyState("li", ICON.terminal, "暂无云端脱机作业", "点击右上角「+ 新建脱机训练」或运行 colab-pilot job submit 即可一键打包代码直传云端、本机关机照跑。"));
       return;
     }
+    const JOB_STATE_ZH = {
+      running: "运行中",
+      starting: "启动中",
+      submitting: "投递中",
+      unpacking: "解压中",
+      succeeded: "已完成",
+      finished: "已完成",
+      failed: "失败",
+      submit_failed: "投递失败",
+      reclaimed: "实例已回收/释放",
+      dry_run_ok: "干跑预检",
+    };
     list.replaceChildren(...jobs.slice(0, 8).map((j) => {
-      const tone = j.state === "running" ? "run" : j.state === "finished" || j.state === "dry_run_ok" ? "ok" : j.state === "failed" || j.state === "submit_failed" ? "bad" : "";
+      const tone = ["running", "starting", "submitting", "unpacking"].includes(j.state)
+        ? "run"
+        : ["succeeded", "finished", "dry_run_ok"].includes(j.state)
+          ? "ok"
+          : ["failed", "submit_failed", "reclaimed"].includes(j.state)
+            ? "bad"
+            : "";
+      const stateLabel = j.dry_run ? "干跑预检" : (JOB_STATE_ZH[j.state] ?? j.state);
       const logBtn = el("button", { className: "btn sm", type: "button", textContent: "📄 拉取远端日志" });
       logBtn.addEventListener("click", async () => {
         try {
@@ -1504,7 +1523,7 @@
         el("div", { className: "grow" },
           el("div", { className: "title", textContent: `${j.job_id} · ${j.entry} (${j.gpu})` }),
           el("div", { className: "meta", textContent: `会话 ${j.session} · 共享云盘 MyDrive/${j.drive_dir}${j.gh_repo ? ` · GitHub ${j.gh_repo}` : ""} · ${j.last_message || j.state}` })),
-        el("span", { className: `badge ${tone || "muted"}`, textContent: j.dry_run ? "干跑预检" : j.state }),
+        el("span", { className: `badge ${tone || "muted"}`, textContent: stateLabel }),
         logBtn);
     }));
   }

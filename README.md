@@ -106,8 +106,15 @@ colab-pilot watch --gpu A100 --interval-sec 30 --dry-run
 
 ---
 
-## 四、V4.3 主机真 Chrome 代开卡 + 全自动云端热更新 (OTA) + WMI 脱离常驻
+## 四、V4.4 脱机长跑防 45 分钟误踢双层心跳 + Drive FUSE 硬门禁增量存盘 + WMI/OTA 闭环
 
+- **双层防 45 分钟闲置回收内核心跳（训练一停立即停心跳绝不空烧）**：
+  - **第一层（云端 VM 容器内 8 分钟自保活，本机关机断网照扛 24 小时）**：`pilot_daemon.py` 仅在训练子进程存活期间（`child_proc.poll() is None`）每 8 分钟（480s）向容器本机回环 Jupyter Server 发起轻量 `1+1` WebSocket `execute_request`（或 HTTP `/api/kernels` 保活，受限自动静默降级）；训练一结束或异常退出**立刻停心跳，绝不空烧算力点**。
+  - **第二层（本机 `:8765` 常驻守护 10 分钟外部隧道心跳 + 僵尸态自动对账）**：存在 `running / starting` 活跃脱机作业时 `Lazy Sleep Mode` 自动保持清醒（`stay_awake_active=True`），每 10 分钟自动续鲜 `runtimeProxyInfo` 并执行 1 秒 `colab exec` 内核探针清零 Google 45 分钟闲置倒计时、同步 `job_state.json`（远端完成后立即切换 `succeeded / failed` 并停心跳）；连续 2 次云端 `list_assignments()` 未检测到关联会话时自动将僵尸 `running` 对账为 `reclaimed`。
+- **开跑前自动挂载 Google Drive FUSE 硬门禁 + 每 5 分钟增量原子镜像**：
+  - `job submit`（除非显式 `--no-drive`）在上传代码包后、启动守护前自动检验 `os.path.ismount('/content/drive')`，未挂载时自动清理空本地目录并执行 `colab drivemount`（60s 超时 + 非阻塞 stdin），二次核验真 FUSE 挂载并原子写入 `_mount_verified.json`；若仍未真挂载直接硬门禁中止并提示授权，绝不静默裸跑或误写假本地 `/content/drive`！
+  - 训练中途每 5 分钟（`--sync-interval-sec 300`）按相对路径增量原子镜像（`.tmp` + `fsync` + `os.replace` + `os.sync()`）所有新增/变更权重与指标到 `/content/drive/MyDrive/<drive_dir>/`，断线最多损失 5 分钟。
+- **分词器零误杀打包器**：精确拦截 `.env`、`oauth_keyring*.json`、`*secret*.json/env/txt`、`*credentials*.json`、`*.pem/*.key`、`id_rsa*` 与敏感 Token 内容，彻底移除宽泛 `*token*` 通配符，永不误排 `tokenizer*.py`、`tokenizer*.json`、`token_*.py` 等 LLM 核心分词源码与词表。
 - **WMI Job-Object 彻底脱离常驻（Windows）**：`colab-pilot monitor --daemon` 优先通过 `Invoke-CimMethod -ClassName Win32_Process -MethodName Create` 由系统 `WmiPrvSE.exe` 独立拉起无窗口 `pythonw.exe`（失败回退 `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`），彻底杜绝在终端/子代理退出时 `:8765` 被 Windows Job Object 连带杀掉。
 - **主机 Chrome 插件全自动云端 OTA 热更新（免传文件、免点刷新）**：
   1. 本机执行 `colab-pilot host-bundle --build --publish`（后续仅需 `colab-pilot host-bundle --publish`），将脱敏后的 5 个扩展源码文件（绝不含 `relay_config.json`）用本地 `relay_secret` 计算 **HMAC-SHA256 防篡改签名**，推送至私有孤儿分支 `pilot-host-relay` 的 `extension_release.json`；

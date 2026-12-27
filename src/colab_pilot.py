@@ -57,7 +57,7 @@ from colab_pilot_keyring import (  # noqa: E402
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "0.4.0"
+PILOT_VERSION = "4.4.0"
 AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -1710,6 +1710,8 @@ def cmd_job(args: argparse.Namespace) -> int:
                 gh_repo=args.gh_repo,
                 gh_token_env=args.gh_token_env,
                 auto_stop=args.auto_stop,
+                no_drive=bool(getattr(args, "no_drive", False)),
+                sync_interval_sec=int(getattr(args, "sync_interval_sec", 300)),
                 dry_run=args.dry_run,
                 env=env,
             )
@@ -1731,7 +1733,12 @@ def cmd_job(args: argparse.Namespace) -> int:
             print(f"  目标会话     : {rec['session']} ({rec['gpu']})")
             print(f"  入口脚本     : {rec['entry']}")
             print(f"  打包代码量   : {rec['bundle']['file_count']} 个文件 ({rec['bundle']['bundle_size_bytes'] / 1024:.1f} KB，已自动过滤 {rec['bundle']['skipped_count']} 项缓存/密钥/大文件)")
-            print(f"  重权重云盘   : MyDrive/{rec['drive_dir']}（子号共享目录，本机 0 占用）")
+            drive_txt = (
+                "已禁用 (--no-drive，仅云端本地 SSD 运行)"
+                if rec.get("no_drive")
+                else f"MyDrive/{rec['drive_dir']}（子号共享目录，每 {rec.get('sync_interval_sec', 300)}s 自动增量原子同步，本机 0 占用）"
+            )
+            print(f"  重权重云盘   : {drive_txt}")
             print(f"  轻结果GitHub : {rec['gh_repo'] or '未配置（仅走共享 Google Drive）'}")
             print(f"  跑完自动退卡 : {'已开启' if rec['auto_stop'] else '未开启'}")
             print(f"  状态说明     : {rec.get('last_message') or rec['state']}")
@@ -3306,6 +3313,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_jsub.add_argument("--code-dir", required=True, help="本地项目代码目录路径")
     p_jsub.add_argument("--entry", required=True, help="入口脚本相对路径（如 train.py）")
     p_jsub.add_argument("--drive-dir", default=None, help="重权重/结果包存放的共享 Google Drive 目录（默认 Colab_Shared/<项目名>）")
+    p_jsub.add_argument(
+        "--no-drive",
+        action="store_true",
+        help="显式跳过 Google Drive FUSE 自动挂载门禁与云盘同步（仅限纯无云盘短时测试）",
+    )
+    p_jsub.add_argument(
+        "--sync-interval-sec",
+        type=int,
+        default=300,
+        help="训练中途自动增量原子同步产出到共享 Google Drive 的周期秒数（默认 300 秒 / 5 分钟）",
+    )
     p_jsub.add_argument("--gh-repo", default=None, help="可选：轻指标/日志同步的 GitHub 仓库（owner/repo）")
     p_jsub.add_argument("--gh-token-env", default=None, help="可选：保存 GitHub PAT 的环境变量名（绝不落盘 .git/config）")
     p_jsub.add_argument("--auto-stop", action="store_true", help="训练结束后双刷盘并自动云端退卡")
