@@ -584,23 +584,193 @@ FULL_NVIDIA_SMI_PROBE_CODE = (
     ")\n"
     "if r.stdout:\n"
     "    print(r.stdout.strip())\n"
+    "p = subprocess.run(\n"
+    "    ['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'],\n"
+    "    capture_output=True, text=True\n"
+    ")\n"
+    "if p.returncode == 0 and p.stdout and p.stdout.strip():\n"
+    "    for ln in p.stdout.strip().splitlines():\n"
+    "        ln = ln.strip()\n"
+    "        if ln:\n"
+    "            print('COMPUTE_APP:' + ln)\n"
     "if r.returncode != 0:\n"
     "    if r.stderr:\n"
     "        print(r.stderr.strip(), file=sys.stderr)\n"
     "    sys.exit(r.returncode)\n"
 )
 
+ACTIVE_PILOT_JOB_STATES: frozenset[str] = frozenset(
+    {
+        "running",
+        "starting",
+        "submitting",
+        "unpacking",
+        "uploading",
+        "mounting_drive",
+        "syncing",
+        "acquiring",
+    }
+)
+FINISHED_PILOT_JOB_STATES: frozenset[str] = frozenset(
+    {"succeeded", "failed", "finished", "reclaimed", "submit_failed"}
+)
+PHYSICAL_GPU_BUSY_UTIL_PCT = 3
+PHYSICAL_GPU_BUSY_VRAM_MIB = 350
+IDLE_GUARD_PROBE_COOLDOWN_SEC = 300.0
+PHYSICAL_BUSY_PROBE_FRESHNESS_SEC = 900.0
+
+
+def _parse_iso_ts(val: Any) -> float | None:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def is_probe_physically_busy(probe: dict[str, Any] | None) -> bool:
+    """Return True iff an ``nvidia-smi`` probe proves the GPU is physically busy.
+
+    Any one of:
+      - ``utilization_gpu >= 3`` (%)
+      - ``memory_used_mib >= 350`` (MiB)
+      - At least 1 active compute process PID from ``--query-compute-apps``
+    """
+    if not isinstance(probe, dict):
+        return False
+    util = probe.get("utilization_gpu")
+    if isinstance(util, (int, float)) and util >= PHYSICAL_GPU_BUSY_UTIL_PCT:
+        return True
+    mem_used = probe.get("memory_used_mib")
+    if isinstance(mem_used, (int, float)) and mem_used >= PHYSICAL_GPU_BUSY_VRAM_MIB:
+        return True
+    pids = probe.get("compute_pids")
+    if isinstance(pids, list) and len(pids) > 0:
+        return True
+    apps = probe.get("compute_apps")
+    if isinstance(apps, list) and len(apps) > 0:
+        return True
+    return False
+
+
+def _job_matches_session(job: dict[str, Any], session: dict[str, Any]) -> bool:
+    if not isinstance(job, dict) or not isinstance(session, dict):
+        return False
+    s_name = str(session.get("name") or "").strip()
+    s_ep = str(session.get("endpoint") or "").strip()
+    j_sess = str(job.get("session") or "").strip()
+    j_ep = str(job.get("endpoint") or "").strip()
+    if s_name and (j_sess == s_name or j_ep == s_name):
+        return True
+    if s_ep and (j_sess == s_ep or j_ep == s_ep):
+        return True
+    return False
+
+
+def _is_pilot_job_active(job: dict[str, Any]) -> bool:
+    if not isinstance(job, dict):
+        return False
+    if job.get("dry_run") or job.get("finished") is True:
+        return False
+    remote = job.get("remote_state")
+    if isinstance(remote, dict) and remote.get("finished") is True:
+        return False
+    return str(job.get("state") or "").strip().lower() in ACTIVE_PILOT_JOB_STATES
+
+
+def _extract_job_end_ts(job: dict[str, Any]) -> float | None:
+    candidates: list[float] = []
+    for k in ("finished_at", "updated_at"):
+        ts = _parse_iso_ts(job.get(k))
+        if ts is not None:
+            candidates.append(ts)
+    remote = job.get("remote_state")
+    if isinstance(remote, dict):
+        for k in ("finished_at", "updated_at"):
+            ts = _parse_iso_ts(remote.get(k))
+            if ts is not None:
+                candidates.append(ts)
+    return max(candidates) if candidates else None
+
+
+def _find_active_job_for_session(session: dict[str, Any], jobs: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    if not jobs:
+        return None
+    best: dict[str, Any] | None = None
+    best_ts = -1.0
+    for job in jobs:
+        if not _is_pilot_job_active(job) or not _job_matches_session(job, session):
+            continue
+        ts = _parse_iso_ts(job.get("updated_at")) or _parse_iso_ts(job.get("created_at")) or 0.0
+        if best is None or ts >= best_ts:
+            best = job
+            best_ts = ts
+    return best
+
+
+def _latest_finished_job_end_ts(session: dict[str, Any], jobs: list[dict[str, Any]] | None) -> float | None:
+    if not jobs:
+        return None
+    latest: float | None = None
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("dry_run"):
+            continue
+        if not _job_matches_session(job, session):
+            continue
+        if _is_pilot_job_active(job):
+            continue
+        state = str(job.get("state") or "").strip().lower()
+        remote = job.get("remote_state")
+        is_done = (
+            job.get("finished") is True
+            or (isinstance(remote, dict) and remote.get("finished") is True)
+            or state in FINISHED_PILOT_JOB_STATES
+        )
+        if not is_done:
+            continue
+        end_ts = _extract_job_end_ts(job)
+        if end_ts is not None and (latest is None or end_ts > latest):
+            latest = end_ts
+    return latest
+
 
 def parse_full_nvidia_smi_output(output_text: str) -> dict[str, Any]:
-    """Parse ``nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu``."""
-    lines = [ln.strip() for ln in (output_text or "").splitlines() if ln.strip()]
+    """Parse ``nvidia-smi`` GPU summary + optional ``COMPUTE_APP:<pid>,<used_mib>`` lines."""
+    raw_lines = [ln.strip() for ln in (output_text or "").splitlines() if ln.strip()]
+    gpu_lines: list[str] = []
+    compute_apps: list[dict[str, Any]] = []
+    compute_pids: list[int] = []
+
+    for ln in raw_lines:
+        if ln.startswith("COMPUTE_APP:"):
+            tail = ln[len("COMPUTE_APP:") :].strip()
+            if not tail or "no running" in tail.lower():
+                continue
+            app_parts = [p.strip() for p in tail.split(",")]
+            pid_m = re.search(r"(\d+)", app_parts[0]) if app_parts else None
+            if pid_m:
+                pid_val = int(pid_m.group(1))
+                mem_m = re.search(r"(\d+)", app_parts[1]) if len(app_parts) > 1 else None
+                mem_val = int(mem_m.group(1)) if mem_m else None
+                compute_apps.append({"pid": pid_val, "used_memory_mib": mem_val})
+                if pid_val not in compute_pids:
+                    compute_pids.append(pid_val)
+        else:
+            gpu_lines.append(ln)
+
     target = ""
-    for ln in lines:
+    for ln in gpu_lines:
         if ln.count(",") >= 3:
             target = ln
             break
-    if not target and lines:
-        target = lines[-1]
+    if not target and gpu_lines:
+        target = gpu_lines[-1]
 
     parts = [p.strip() for p in target.split(",")]
     gpu_name = parts[0] if parts else "UNKNOWN"
@@ -620,12 +790,24 @@ def parse_full_nvidia_smi_output(output_text: str) -> dict[str, Any]:
     if isinstance(mem_used, int) and isinstance(mem_total, int) and mem_total > 0:
         mem_pct = round((mem_used / mem_total) * 100.0, 1)
 
-    if util_gpu is None:
-        verdict = "已读取显卡信息"
-        tone = "unknown"
-    elif util_gpu >= 50:
+    physically_busy = (
+        (isinstance(util_gpu, int) and util_gpu >= PHYSICAL_GPU_BUSY_UTIL_PCT)
+        or (isinstance(mem_used, int) and mem_used >= PHYSICAL_GPU_BUSY_VRAM_MIB)
+        or len(compute_pids) > 0
+    )
+
+    if util_gpu is not None and util_gpu >= 50:
         verdict = f"满血训练中（GPU 利用率 {util_gpu}%）"
         tone = "busy"
+    elif physically_busy:
+        m_txt = f"{mem_used} MiB" if isinstance(mem_used, int) else "已占用"
+        u_txt = f"{util_gpu}%" if isinstance(util_gpu, int) else "未知"
+        pid_txt = f" · {len(compute_pids)} 个计算进程" if compute_pids else ""
+        verdict = f"显存已占 {m_txt} · 利用率 {u_txt}（后台计算运行中{pid_txt}）"
+        tone = "busy"
+    elif util_gpu is None:
+        verdict = "已读取显卡信息"
+        tone = "unknown"
     elif util_gpu > 0:
         verdict = f"轻载运行中（GPU 利用率 {util_gpu}%）"
         tone = "busy"
@@ -641,6 +823,9 @@ def parse_full_nvidia_smi_output(output_text: str) -> dict[str, Any]:
         "memory_pct": mem_pct,
         "utilization_gpu": util_gpu,
         "temperature_c": temp_c,
+        "compute_pids": compute_pids,
+        "compute_apps": compute_apps,
+        "physically_busy": physically_busy,
         "verdict_zh": verdict,
         "tone": tone,
         "probed_at": _now_iso(),
@@ -648,7 +833,7 @@ def parse_full_nvidia_smi_output(output_text: str) -> dict[str, Any]:
 
 
 class IdleGuardManager:
-    """Persisted anti-idle burn & low-balance protection guard (safe alert_only default)."""
+    """Persisted anti-idle burn & low-balance protection guard (V4.8.1 triple physical verification)."""
 
     def __init__(self, config_path: Path | None = None, *, root_dir: Path | None = None) -> None:
         from colab_pilot import is_c_drive_path, runtime_paths
@@ -661,6 +846,10 @@ class IdleGuardManager:
         self._lock = threading.Lock()
         self._idle_since: dict[str, float] = {}
         self._last_notified: dict[str, float] = {}
+        self._alert_count: dict[str, int] = {}
+        self._last_probe_ts: dict[str, float] = {}
+        self._physical_busy_sessions: dict[str, dict[str, Any]] = {}
+        self._active_idle_warnings: dict[str, dict[str, Any]] = {}
         self._recent_events: list[dict[str, Any]] = []
         self._config = self._load_or_default()
 
@@ -686,6 +875,24 @@ class IdleGuardManager:
                 self._config.get("idle_guard_enabled")
                 and self._config.get("idle_action") == "auto_stop"
             )
+
+    def is_physically_busy(
+        self,
+        session_key: str | None,
+        *,
+        endpoint: str | None = None,
+        now_ts: float | None = None,
+        max_age_sec: float = PHYSICAL_BUSY_PROBE_FRESHNESS_SEC,
+    ) -> bool:
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            for k in (session_key, endpoint):
+                if not k:
+                    continue
+                rec = self._physical_busy_sessions.get(k)
+                if isinstance(rec, dict) and (now - float(rec.get("at", 0.0))) <= max_age_sec:
+                    return True
+        return False
 
     def update_config(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         from colab_pilot import write_json_atomic
@@ -738,8 +945,20 @@ class IdleGuardManager:
                     and self._config.get("idle_action") == "auto_stop"
                 ),
                 "config_path": str(self.config_path),
+                "active_idle_warnings": dict(self._active_idle_warnings),
                 "recent_events": list(self._recent_events[-10:]),
             }
+
+    def _clear_idle_cycle(self, key: str, endpoint: str | None = None) -> None:
+        self._idle_since.pop(key, None)
+        self._alert_count.pop(key, None)
+        self._last_notified.pop(f"idle:{key}", None)
+        self._active_idle_warnings.pop(key, None)
+        if endpoint and endpoint != key:
+            self._idle_since.pop(endpoint, None)
+            self._alert_count.pop(endpoint, None)
+            self._last_notified.pop(f"idle:{endpoint}", None)
+            self._active_idle_warnings.pop(endpoint, None)
 
     def evaluate(
         self,
@@ -747,12 +966,27 @@ class IdleGuardManager:
         usage: dict[str, Any] | None,
         sessions: list[dict[str, Any]],
         probes: dict[str, dict[str, Any]],
+        jobs: list[dict[str, Any]] | None = None,
+        probe_session_fn: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
+        probe_cooldown_sec: float = IDLE_GUARD_PROBE_COOLDOWN_SEC,
         stop_session_fn: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
         notify_fn: Callable[[str, str], Any] | None = None,
         now_ts: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Evaluate low-balance and 0%-GPU idle burn rules (strictly respecting orphan protection)."""
+        """Evaluate low-balance and physical-verified GPU idle burn rules.
+
+        V4.8.1 3-layer false-positive elimination:
+          1. Active ``pilot.jobs`` immediately mark the session busy & reset idle/alert cycle;
+             recently finished ``pilot.jobs`` clamp ``idle_since`` so idle time never predates job end.
+          2. Before ANY ``idle_alert`` or ``auto_stop``, runs a cooldown-throttled (>=5 min)
+             physical ``nvidia-smi`` check (GPU util >= 3% OR VRAM >= 350 MiB OR compute PID >= 1).
+             If physically busy, resets ``idle_since = now``, refreshes ``probes``, marks ``status = "running"``,
+             and emits zero alerts.
+          3. On genuine idle in ``alert_only`` mode, triggers desktop popup at most ONCE per continuous
+             idle cycle (updates web-side idle minutes without spamming ``MessageBoxW`` every 15 min).
+        """
         now = time.time() if now_ts is None else float(now_ts)
+        cooldown = max(0.0, float(probe_cooldown_sec))
         triggered: list[dict[str, Any]] = []
         with self._lock:
             cfg = dict(self._config)
@@ -771,7 +1005,7 @@ class IdleGuardManager:
                     if notify_fn:
                         notify_fn("⚠️ Colab 算力点余额偏低提醒", msg)
 
-        # 2. Idle 0% GPU protection
+        # 2. Idle 0% GPU protection (V4.8.1)
         if cfg.get("idle_guard_enabled"):
             idle_sec_thresh = max(60.0, float(cfg.get("idle_minutes_threshold", 20)) * 60.0)
             protect_orphan = bool(cfg.get("protect_orphan_sessions", True))
@@ -780,56 +1014,178 @@ class IdleGuardManager:
             live_keys: set[str] = set()
             for s in sessions:
                 status = s.get("status")
-                if status not in ("busy", "idle", "orphan"):
+                if status not in ("busy", "running", "idle", "orphan"):
                     continue
-                key = s.get("name") or s.get("endpoint")
+                ep = str(s.get("endpoint") or "").strip() or None
+                key = s.get("name") or ep
                 if not key:
                     continue
                 live_keys.add(key)
-                probe = probes.get(key) or probes.get(s.get("endpoint") or "")
-                util = probe.get("utilization_gpu") if isinstance(probe, dict) else None
+                if ep:
+                    live_keys.add(ep)
+
+                # Layer 1A: Active offline pilot.jobs -> definitely busy, reset idle & alert counters!
+                active_job = _find_active_job_for_session(s, jobs)
+                if active_job is not None:
+                    s["status"] = "running"
+                    s["active_job_id"] = active_job.get("job_id")
+                    s["active_job_entry"] = active_job.get("entry")
+                    self._clear_idle_cycle(key, ep)
+                    continue
+
+                probe = probes.get(key) or (probes.get(ep) if ep else None)
+                probe_ts = _parse_iso_ts(probe.get("probed_at")) if isinstance(probe, dict) else None
+                probe_is_fresh = (
+                    isinstance(probe, dict)
+                    and (probe_ts is None or (now - probe_ts) <= PHYSICAL_BUSY_PROBE_FRESHNESS_SEC)
+                )
+
+                # Already confirmed running or foreground Jupyter busy (unless contradicted by a fresh idle probe)
+                if status == "running":
+                    self._clear_idle_cycle(key, ep)
+                    continue
+                if status == "busy":
+                    if not (probe_is_fresh and not is_probe_physically_busy(probe) and probe.get("utilization_gpu") == 0):
+                        self._clear_idle_cycle(key, ep)
+                        continue
+
+                # If we already have a fresh physically-busy probe, treat as busy right away
+                if probe_is_fresh and is_probe_physically_busy(probe):
+                    with self._lock:
+                        self._physical_busy_sessions[key] = {"at": now, "probe": dict(probe)}
+                        if ep:
+                            self._physical_busy_sessions[ep] = {"at": now, "probe": dict(probe)}
+                    s["status"] = "running"
+                    self._idle_since[key] = now
+                    self._alert_count.pop(key, None)
+                    self._last_notified.pop(f"idle:{key}", None)
+                    self._active_idle_warnings.pop(key, None)
+                    continue
+
+                # Layer 1B: Recently finished pilot.jobs clamp idle_since so idle time NEVER predates job end!
+                last_job_end_ts = _latest_finished_job_end_ts(s, jobs)
+                if last_job_end_ts is not None and last_job_end_ts > now:
+                    last_job_end_ts = now
                 idle_s_metric = (s.get("metrics") or {}).get("idle_s")
 
-                is_idle_now = (util == 0) or (status == "idle" and isinstance(idle_s_metric, (int, float)))
-                if not is_idle_now:
-                    self._idle_since.pop(key, None)
-                    continue
-
                 if key not in self._idle_since:
-                    self._idle_since[key] = now - float(idle_s_metric or 0.0)
-                idle_elapsed = max(now - self._idle_since[key], float(idle_s_metric or 0.0))
+                    base_start = now - float(idle_s_metric or 0.0)
+                    if last_job_end_ts is not None:
+                        base_start = max(base_start, last_job_end_ts)
+                    self._idle_since[key] = base_start
+                elif last_job_end_ts is not None and last_job_end_ts > self._idle_since[key]:
+                    # A job ran and finished after our previous idle start -> fresh idle cycle!
+                    self._idle_since[key] = last_job_end_ts
+                    self._alert_count.pop(key, None)
+                    self._last_notified.pop(f"idle:{key}", None)
+                    self._active_idle_warnings.pop(key, None)
 
+                idle_elapsed = max(0.0, now - self._idle_since[key])
                 if idle_elapsed < idle_sec_thresh:
                     continue
+
+                # Layer 2: Mandatory physical nvidia-smi verification gate before ANY alert or action!
+                live_probe_verified = probe_session_fn is None
+                if probe_session_fn is not None:
+                    last_p_ts = self._last_probe_ts.get(key)
+                    if last_p_ts is None or (now - last_p_ts) >= cooldown:
+                        self._last_probe_ts[key] = now
+                        try:
+                            p_code, p_res = probe_session_fn(key)
+                            if p_code == 200 and isinstance(p_res, dict) and isinstance(p_res.get("probe"), dict):
+                                probe = p_res["probe"]
+                                probes[key] = probe
+                                live_probe_verified = True
+                        except Exception:
+                            pass
+                    elif isinstance(probe, dict):
+                        live_probe_verified = True
+
+                if is_probe_physically_busy(probe):
+                    with self._lock:
+                        self._physical_busy_sessions[key] = {"at": now, "probe": dict(probe)}
+                        if ep:
+                            self._physical_busy_sessions[ep] = {"at": now, "probe": dict(probe)}
+                    s["status"] = "running"
+                    if isinstance(s.get("metrics"), dict):
+                        s["metrics"] = dict(s["metrics"])
+                        s["metrics"]["idle_s"] = None
+                    self._idle_since[key] = now
+                    self._alert_count.pop(key, None)
+                    self._last_notified.pop(f"idle:{key}", None)
+                    self._active_idle_warnings.pop(key, None)
+                    continue
+
+                with self._lock:
+                    self._physical_busy_sessions.pop(key, None)
+                    if ep:
+                        self._physical_busy_sessions.pop(ep, None)
 
                 # CRITICAL SAFETY RULE: NEVER auto-stop protected orphan sessions!
                 is_protected_orphan = (status == "orphan") and protect_orphan
                 effective_action = "alert_only" if is_protected_orphan else action
 
-                last_t = self._last_notified.get(f"idle:{key}", 0.0)
-                if now - last_t < 900.0:
-                    continue
-                self._last_notified[f"idle:{key}"] = now
-
                 mins_elapsed = int(idle_elapsed // 60)
                 if effective_action == "auto_stop" and stop_session_fn is not None:
+                    if not live_probe_verified:
+                        # Refuse blind auto_stop if live nvidia-smi verification could not succeed
+                        continue
+                    last_t = self._last_notified.get(f"idle:{key}", 0.0)
+                    if now - last_t < 900.0:
+                        continue
+                    self._last_notified[f"idle:{key}"] = now
+                    self._alert_count[key] = self._alert_count.get(key, 0) + 1
                     stop_session_fn(key)
-                    msg = f"防空烧保护已自动退卡止损：会话「{key}」已连续闲置 {mins_elapsed} 分钟（达到阈值 {int(idle_sec_thresh // 60)} 分钟）。"
-                    ev = {"at": _now_iso(), "kind": "idle_auto_stopped", "session": key, "message": msg}
+                    msg = f"防空烧保护已自动退卡止损：会话「{key}」经 nvidia-smi 实测空转，已连续闲置 {mins_elapsed} 分钟（达到阈值 {int(idle_sec_thresh // 60)} 分钟）。"
+                    ev = {"at": _now_iso(), "kind": "idle_auto_stopped", "session": key, "idle_minutes": mins_elapsed, "message": msg}
                     triggered.append(ev)
                     if notify_fn:
                         notify_fn("🛡️ Colab 防空烧已自动退卡", msg)
                 else:
+                    # Layer 3: Gentle reminder throttling — MAX 1 desktop popup per continuous idle cycle!
                     prot_note = "（孤儿机保护已开启，未自动关机）" if is_protected_orphan else "（当前为仅告警安全档，未自动关机）"
-                    msg = f"防空烧预警：显卡「{key}」已连续闲置约 {mins_elapsed} 分钟{prot_note}，如已跑完请前往 :8765 面板安全退卡。"
-                    ev = {"at": _now_iso(), "kind": "idle_alert", "session": key, "message": msg}
-                    triggered.append(ev)
-                    if notify_fn:
-                        notify_fn("⚠️ Colab 显卡空转预警", msg)
+                    msg = f"防空烧预警：显卡「{key}」经实测确认空转，已连续闲置约 {mins_elapsed} 分钟{prot_note}，如已跑完请前往 :8765 面板安全退卡。"
+                    alert_cnt = self._alert_count.get(key, 0)
+                    now_iso = _now_iso()
+                    with self._lock:
+                        self._active_idle_warnings[key] = {
+                            "session": key,
+                            "idle_minutes": mins_elapsed,
+                            "updated_at": now_iso,
+                            "desktop_notified": True,
+                            "message": msg,
+                        }
+                    if alert_cnt == 0:
+                        self._alert_count[key] = 1
+                        self._last_notified[f"idle:{key}"] = now
+                        ev = {
+                            "at": now_iso,
+                            "kind": "idle_alert",
+                            "session": key,
+                            "idle_minutes": mins_elapsed,
+                            "desktop_notified": True,
+                            "message": msg,
+                        }
+                        triggered.append(ev)
+                        if notify_fn:
+                            notify_fn("⚠️ Colab 显卡空转预警", msg)
+                    else:
+                        # Already sent 1 desktop alert in this continuous idle cycle:
+                        # update the latest web-side event record in-place without firing another desktop popup!
+                        with self._lock:
+                            for existing_ev in reversed(self._recent_events):
+                                if existing_ev.get("kind") == "idle_alert" and existing_ev.get("session") == key:
+                                    existing_ev["idle_minutes"] = mins_elapsed
+                                    existing_ev["message"] = msg
+                                    existing_ev["updated_at"] = now_iso
+                                    break
 
             for stale in list(self._idle_since.keys()):
                 if stale not in live_keys:
-                    self._idle_since.pop(stale, None)
+                    self._clear_idle_cycle(stale)
+                    self._last_probe_ts.pop(stale, None)
+                    with self._lock:
+                        self._physical_busy_sessions.pop(stale, None)
 
         if triggered:
             with self._lock:
@@ -3556,16 +3912,106 @@ class PilotDashboard(Dashboard):
             return 200, {"ok": True, "item": item}
         return 404, {"ok": False, "error": f"未知接口路径：{path}"}
 
+    def _enrich_sessions_with_jobs_and_probes(
+        self,
+        sessions: list[dict[str, Any]],
+        *,
+        jobs: list[dict[str, Any]],
+        probes: dict[str, dict[str, Any]],
+        now_ts: float | None = None,
+    ) -> None:
+        """Correlate live sessions with active/finished ``pilot.jobs`` and fresh physical ``nvidia-smi`` probes."""
+        now = time.time() if now_ts is None else float(now_ts)
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            status = s.get("status")
+            if status not in ("busy", "running", "idle", "orphan"):
+                continue
+            name = str(s.get("name") or "").strip() or None
+            ep = str(s.get("endpoint") or "").strip() or None
+            key = name or ep
+
+            active_job = _find_active_job_for_session(s, jobs)
+            if active_job is not None:
+                s["status"] = "running"
+                s["active_job_id"] = active_job.get("job_id")
+                s["active_job_entry"] = active_job.get("entry")
+                if not s.get("running"):
+                    s["running"] = active_job.get("entry") or active_job.get("job_id")
+                if isinstance(s.get("metrics"), dict):
+                    m = dict(s["metrics"])
+                    m["idle_s"] = None
+                    m["idle_cost"] = None
+                    s["metrics"] = m
+                continue
+
+            probe = (probes.get(name) if name else None) or (probes.get(ep) if ep else None)
+            probe_ts = _parse_iso_ts(probe.get("probed_at")) if isinstance(probe, dict) else None
+            probe_is_fresh = (
+                isinstance(probe, dict)
+                and (probe_ts is None or (now - probe_ts) <= PHYSICAL_BUSY_PROBE_FRESHNESS_SEC)
+            )
+            if self.guard_manager.is_physically_busy(key, endpoint=ep, now_ts=now) or (
+                probe_is_fresh and is_probe_physically_busy(probe)
+            ):
+                s["status"] = "running"
+                s["physical_gpu_busy"] = True
+                if isinstance(s.get("metrics"), dict):
+                    m = dict(s["metrics"])
+                    m["idle_s"] = None
+                    m["idle_cost"] = None
+                    s["metrics"] = m
+                continue
+
+            last_job_end_ts = _latest_finished_job_end_ts(s, jobs)
+            if last_job_end_ts is not None and isinstance(s.get("metrics"), dict):
+                idle_val = s["metrics"].get("idle_s")
+                max_idle = max(0.0, now - last_job_end_ts)
+                if isinstance(idle_val, (int, float)) and idle_val > max_idle:
+                    m = dict(s["metrics"])
+                    m["idle_s"] = round(max_idle, 1)
+                    s["metrics"] = m
+
     def _state(self, thresholds: metrics.Thresholds | None = None) -> dict[str, Any]:
         payload = super()._state(thresholds)
         if payload.get("api", {}).get("error"):
             payload["api"]["error"] = _redact(payload["api"]["error"])
 
+        all_jobs = self.job_manager.list_jobs()
+        with self._probe_lock:
+            probes_copy = dict(self._probe_cache)
+
+        sessions = payload.get("sessions") or []
+        self._enrich_sessions_with_jobs_and_probes(sessions, jobs=all_jobs, probes=probes_copy)
+
         insights = payload.get("insights") or {}
         if "attention" in insights:
+            busy_eps = {
+                s.get("endpoint")
+                for s in sessions
+                if isinstance(s, dict) and s.get("status") in ("busy", "running") and s.get("endpoint")
+            }
+            busy_names = {
+                s.get("name")
+                for s in sessions
+                if isinstance(s, dict) and s.get("status") in ("busy", "running") and s.get("name")
+            }
+            raw_attention = [
+                a
+                for a in (insights.get("attention") or [])
+                if not (
+                    isinstance(a, dict)
+                    and a.get("kind") == "idle"
+                    and (
+                        (a.get("endpoint") and a.get("endpoint") in busy_eps)
+                        or (a.get("subject") and a.get("subject") in busy_names)
+                    )
+                )
+            ]
             insights["attention"] = _localize_attention_items(
-                insights["attention"],
-                payload.get("sessions") or [],
+                raw_attention,
+                sessions,
                 insights,
             )
 
@@ -3601,8 +4047,6 @@ class PilotDashboard(Dashboard):
             if (self.poller is not None and hasattr(self.poller, "lazy_sleep_snapshot"))
             else {"enabled": True, "sleeping": False, "idle_threshold_sec": 180, "idle_seconds": 0, "wake_count": 0}
         )
-        with self._probe_lock:
-            probes_copy = dict(self._probe_cache)
 
         acquire_lock_snap = None
         try:
@@ -3626,7 +4070,7 @@ class PilotDashboard(Dashboard):
             "autostart": AutostartManager(root_dir=self.root_dir).status(),
             "guard": self.guard_manager.snapshot(),
             "probes": probes_copy,
-            "jobs": self.job_manager.list_jobs()[:20],
+            "jobs": all_jobs[:20],
             "job_keepalive": self.job_keepalive.snapshot(),
             "queue": self.queue_manager.list_items(include_done=False)[:20],
             "acquire_lock": acquire_lock_snap,
@@ -3889,7 +4333,7 @@ def main(argv: list[str] | None = None) -> int:
             if u:
                 print(f"  剩余算力点 : {u['balance']:.2f}")
                 print(f"  耗点速度   : {u['rate_per_hour']:.2f} 点/小时")
-                print(f"  活跃云端卡 : {len([s for s in state['sessions'] if s['status'] in ('busy', 'idle', 'orphan', 'stopping')])} 台")
+                print(f"  活跃云端卡 : {len([s for s in state['sessions'] if s['status'] in ('busy', 'running', 'idle', 'orphan', 'stopping')])} 台")
             elif api.get("error"):
                 print(f"  连接状态   : 异常 — {api['error']}")
             else:
@@ -3965,6 +4409,8 @@ def main(argv: list[str] | None = None) -> int:
                     usage=st_payload.get("api", {}).get("usage"),
                     sessions=st_payload.get("sessions") or [],
                     probes=probes_snap,
+                    jobs=app.job_manager.list_jobs(),
+                    probe_session_fn=app.probe_session,
                     stop_session_fn=_guard_stop,
                     notify_fn=_desktop_notify,
                 )

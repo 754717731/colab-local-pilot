@@ -4363,6 +4363,391 @@ def test_v48_local_monitor_bridge_auto_starts_daemon_and_host_relay_downgrade_fa
     assert sent_cmds[-1]["high_mem"] is False
 
 
+# ---------------------------------------------------------------------------
+# V4.8.1 Tests: IdleGuard Triple Physical Verification & Anti-Spam Throttling
+# ---------------------------------------------------------------------------
+
+
+def test_v481_idle_guard_active_offline_job_marks_running_and_zero_false_alerts(tmp_path: Path) -> None:
+    import datetime as _dt
+    from unittest.mock import patch
+
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    guard = cpm.IdleGuardManager(root_dir=root)
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        guard_manager=guard,
+        root_dir=root,
+    )
+
+    active_job = {
+        "job_id": "job-pilot_stage_v4-5d2f15",
+        "session": "host-l4-nhaki1",
+        "endpoint": "gpu-l4-s-ass1a0-3iodg1mnhaki1",
+        "entry": "neumann_net/v4/run_v4_qwen4b_l4_suite.py",
+        "state": "running",
+        "finished": False,
+        "dry_run": False,
+        "created_at": "2026-12-28T13:46:00+00:00",
+        "updated_at": "2026-12-28T15:56:00+00:00",
+        "remote_state": {"finished": False},
+    }
+    app.job_manager.update_job(active_job)
+
+    # Stale 0% probe captured at initial card boot
+    with app._probe_lock:
+        app._probe_cache["host-l4-nhaki1"] = {
+            "gpu_name": "NVIDIA L4",
+            "memory_used_mib": 0,
+            "memory_total_mib": 23034,
+            "utilization_gpu": 0,
+            "tone": "idle",
+            "probed_at": "2026-12-28T13:45:27+00:00",
+        }
+
+    fake_upstream_state = {
+        "version": "0.1.0",
+        "api": {"enabled": True, "usage": {"balance": 500.0, "rate_per_hour": 2.73}, "error": None},
+        "sessions": [
+            {
+                "name": "host-l4-nhaki1",
+                "endpoint": "gpu-l4-s-ass1a0-3iodg1mnhaki1",
+                "accelerator": "L4",
+                "status": "idle",
+                "running": None,
+                "metrics": {"uptime_s": 7600, "idle_s": 7200, "rate": 2.73, "idle_cost": 5.4},
+            }
+        ],
+        "logs": [],
+        "log_dirs": [],
+        "history": [],
+        "config": {"interval": 60, "api_enabled": True, "sessions_paths": [], "history_dir": "", "usage_log": "", "log_dirs": []},
+        "insights": {
+            "attention": [
+                {
+                    "kind": "idle",
+                    "severity": "warning",
+                    "subject": "host-l4-nhaki1",
+                    "endpoint": "gpu-l4-s-ass1a0-3iodg1mnhaki1",
+                    "message": "idle",
+                }
+            ],
+            "jobs": [],
+            "runway": {},
+        },
+    }
+
+    with patch.object(cpm.Dashboard, "_state", return_value=fake_upstream_state):
+        enriched_state = app._state()
+
+    sess_out = enriched_state["sessions"][0]
+    assert sess_out["status"] == "running"
+    assert sess_out["active_job_id"] == "job-pilot_stage_v4-5d2f15"
+    assert sess_out["active_job_entry"] == "neumann_net/v4/run_v4_qwen4b_l4_suite.py"
+    assert sess_out["metrics"]["idle_s"] is None
+    assert enriched_state["insights"]["attention"] == []
+
+    # Even over 120 minutes with upstream reporting status="idle", idle_guard MUST emit 0 alerts!
+    notifies: list[tuple[str, str]] = []
+    probe_calls: list[str] = []
+    base_ts = 1_800_000_000.0
+    for offset_min in (0, 20, 35, 60, 90, 120):
+        sess_in = [
+            {
+                "name": "host-l4-nhaki1",
+                "endpoint": "gpu-l4-s-ass1a0-3iodg1mnhaki1",
+                "status": "idle",
+                "metrics": {"idle_s": offset_min * 60 + 1200},
+            }
+        ]
+        evs = guard.evaluate(
+            usage={"balance": 500.0, "rate_per_hour": 2.73},
+            sessions=sess_in,
+            probes={"host-l4-nhaki1": {"utilization_gpu": 0, "memory_used_mib": 0}},
+            jobs=[active_job],
+            probe_session_fn=lambda k: (probe_calls.append(k) or (200, {"ok": True, "probe": {"utilization_gpu": 0, "memory_used_mib": 0}})),
+            notify_fn=lambda t, b: notifies.append((t, b)),
+            now_ts=base_ts + offset_min * 60.0,
+        )
+        assert evs == []
+        assert sess_in[0]["status"] == "running"
+    assert notifies == []
+    assert probe_calls == []
+
+    # Once job finishes at base_ts + 7200s, idle_since MUST start at job end time (never 120 min earlier!)
+    end_ts = base_ts + 7200.0
+    end_iso = _dt.datetime.fromtimestamp(end_ts, tz=_dt.timezone.utc).isoformat()
+    finished_job = {
+        **active_job,
+        "state": "succeeded",
+        "finished": True,
+        "finished_at": end_iso,
+        "updated_at": end_iso,
+        "remote_state": {"finished": True, "finished_at": end_iso},
+    }
+    evs_post_10m = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[
+            {
+                "name": "host-l4-nhaki1",
+                "endpoint": "gpu-l4-s-ass1a0-3iodg1mnhaki1",
+                "status": "idle",
+                "metrics": {"idle_s": 7800},  # Stale upstream idle_s from boot
+            }
+        ],
+        probes={"host-l4-nhaki1": {"utilization_gpu": 0, "memory_used_mib": 0}},
+        jobs=[finished_job],
+        probe_session_fn=lambda k: (probe_calls.append(k) or (200, {"ok": True, "probe": {"utilization_gpu": 0, "memory_used_mib": 0}})),
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=end_ts + 10 * 60.0,  # Only 10 min after job finished (< 20 min threshold)
+    )
+    assert evs_post_10m == []
+    assert notifies == []
+    assert probe_calls == []
+
+
+def test_v481_idle_guard_nvidia_smi_physical_busy_gate_blocks_false_alert(tmp_path: Path) -> None:
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+
+    # Verify parser handles VRAM-only busy, util busy, and COMPUTE_APP PIDs!
+    p_vram = cpm.parse_full_nvidia_smi_output("NVIDIA L4, 6200 MiB, 23034 MiB, 0 %, 55\n")
+    assert p_vram["memory_used_mib"] == 6200
+    assert p_vram["utilization_gpu"] == 0
+    assert p_vram["physically_busy"] is True
+    assert p_vram["tone"] == "busy"
+    assert "6200 MiB" in p_vram["verdict_zh"]
+
+    p_pid = cpm.parse_full_nvidia_smi_output(
+        "NVIDIA L4, 180 MiB, 23034 MiB, 0 %, 48\nCOMPUTE_APP:42891, 180\n"
+    )
+    assert p_pid["compute_pids"] == [42891]
+    assert p_pid["physically_busy"] is True
+    assert p_pid["tone"] == "busy"
+
+    p_idle = cpm.parse_full_nvidia_smi_output("NVIDIA L4, 0 MiB, 23034 MiB, 0 %, 42\n")
+    assert p_idle["compute_pids"] == []
+    assert p_idle["physically_busy"] is False
+    assert p_idle["tone"] == "idle"
+
+    # Subcases: (1) VRAM >= 350 MiB, (2) Util >= 3%, (3) Active compute PID -> ALL MUST block false alert!
+    for label, smi_stdout in (
+        ("vram_6200", "NVIDIA L4, 6200 MiB, 23034 MiB, 0 %, 58\n"),
+        ("util_45", "NVIDIA L4, 200 MiB, 23034 MiB, 45 %, 61\n"),
+        ("compute_pid", "NVIDIA L4, 120 MiB, 23034 MiB, 0 %, 50\nCOMPUTE_APP:9912, 120\n"),
+    ):
+        guard = cpm.IdleGuardManager(root_dir=root / label)
+        notifies: list[tuple[str, str]] = []
+        probe_calls: list[str] = []
+        probes_store: dict[str, dict] = {
+            "bare-exec-l4": {"utilization_gpu": 0, "memory_used_mib": 0, "probed_at": "2020-01-01T00:00:00+00:00"}
+        }
+
+        def fake_probe(sess_key: str, _raw=smi_stdout) -> tuple[int, dict]:
+            probe_calls.append(sess_key)
+            parsed = cpm.parse_full_nvidia_smi_output(_raw)
+            probes_store[sess_key] = parsed
+            return 200, {"ok": True, "session": sess_key, "probe": parsed}
+
+        t0 = 1_800_100_000.0
+        sess_list = [
+            {
+                "name": "bare-exec-l4",
+                "endpoint": "gpu-l4-bare",
+                "status": "idle",
+                "metrics": {"idle_s": 25 * 60},  # 25 min seemingly idle!
+            }
+        ]
+        evs = guard.evaluate(
+            usage={"balance": 500.0, "rate_per_hour": 2.73},
+            sessions=sess_list,
+            probes=probes_store,
+            jobs=[],
+            probe_session_fn=fake_probe,
+            notify_fn=lambda t, b: notifies.append((t, b)),
+            now_ts=t0,
+        )
+        assert evs == [], f"{label} should NOT alert when nvidia-smi proves GPU busy"
+        assert notifies == [], f"{label} should NOT popup"
+        assert probe_calls == ["bare-exec-l4"]
+        assert sess_list[0]["status"] == "running"
+        assert probes_store["bare-exec-l4"]["tone"] == "busy"
+        assert guard.is_physically_busy("bare-exec-l4", now_ts=t0 + 60.0) is True
+        # Idle timer MUST have been reset to t0 (not 25 min ago!)
+        assert guard._idle_since["bare-exec-l4"] == t0
+
+        # 60 seconds later -> cooldown (< 5 min) & idle_elapsed == 60s (< 20 min) -> zero extra probes & 0 alerts!
+        evs2 = guard.evaluate(
+            usage={"balance": 500.0, "rate_per_hour": 2.73},
+            sessions=[{"name": "bare-exec-l4", "endpoint": "gpu-l4-bare", "status": "idle", "metrics": {"idle_s": 26 * 60}}],
+            probes=probes_store,
+            jobs=[],
+            probe_session_fn=fake_probe,
+            notify_fn=lambda t, b: notifies.append((t, b)),
+            now_ts=t0 + 60.0,
+        )
+        assert evs2 == []
+        assert notifies == []
+        assert len(probe_calls) == 1
+
+
+def test_v481_idle_guard_genuine_idle_single_desktop_popup_and_cycle_reset(tmp_path: Path) -> None:
+    import datetime as _dt
+
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    guard = cpm.IdleGuardManager(root_dir=root)
+    notifies: list[tuple[str, str]] = []
+    probe_calls: list[str] = []
+    probes_store: dict[str, dict] = {}
+
+    def idle_probe(sess_key: str) -> tuple[int, dict]:
+        probe_calls.append(sess_key)
+        parsed = cpm.parse_full_nvidia_smi_output("NVIDIA L4, 0 MiB, 23034 MiB, 0 %, 44\n")
+        probes_store[sess_key] = parsed
+        return 200, {"ok": True, "session": sess_key, "probe": parsed}
+
+    t0 = 1_800_200_000.0
+
+    # 1) Genuine idle for 25 min -> triggers 1st idle_alert + 1 desktop popup!
+    evs_25 = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 25 * 60}}],
+        probes=probes_store,
+        jobs=[],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t0,
+    )
+    assert len(evs_25) == 1 and evs_25[0]["kind"] == "idle_alert"
+    assert len(notifies) == 1
+    assert len(probe_calls) == 1
+
+    # 2) At 40 min (+15 min) -> NO 2nd desktop popup! Web idle_minutes updated to 40.
+    evs_40 = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 40 * 60}}],
+        probes=probes_store,
+        jobs=[],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t0 + 15 * 60.0,
+    )
+    assert evs_40 == []
+    assert len(notifies) == 1
+    snap_40 = guard.snapshot()
+    assert snap_40["active_idle_warnings"]["idle-l4"]["idle_minutes"] == 40
+    assert snap_40["recent_events"][-1]["idle_minutes"] == 40
+
+    # 3) At 55 min (+30 min) -> STILL NO 3rd desktop popup!
+    evs_55 = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 55 * 60}}],
+        probes=probes_store,
+        jobs=[],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t0 + 30 * 60.0,
+    )
+    assert evs_55 == []
+    assert len(notifies) == 1
+    assert guard.snapshot()["active_idle_warnings"]["idle-l4"]["idle_minutes"] == 55
+
+    # 4) A new offline job runs at +35 min -> resets the idle cycle completely!
+    t_job_run = t0 + 35 * 60.0
+    new_job_running = {
+        "job_id": "job-cycle-reset-1",
+        "session": "idle-l4",
+        "endpoint": "gpu-l4-idle",
+        "entry": "train.py",
+        "state": "running",
+        "finished": False,
+        "dry_run": False,
+        "updated_at": _dt.datetime.fromtimestamp(t_job_run, tz=_dt.timezone.utc).isoformat(),
+    }
+    evs_run = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 60 * 60}}],
+        probes=probes_store,
+        jobs=[new_job_running],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t_job_run,
+    )
+    assert evs_run == []
+    assert len(notifies) == 1
+    assert "idle-l4" not in guard.snapshot()["active_idle_warnings"]
+
+    # 5) Job finishes at +45 min; 10 min later (+55 min) still < 20 min -> 0 new alerts;
+    #    25 min after job finishes (+70 min) -> triggers 1 fresh alert for the new idle cycle!
+    t_job_end = t0 + 45 * 60.0
+    end_iso = _dt.datetime.fromtimestamp(t_job_end, tz=_dt.timezone.utc).isoformat()
+    new_job_done = {
+        **new_job_running,
+        "state": "succeeded",
+        "finished": True,
+        "finished_at": end_iso,
+        "updated_at": end_iso,
+    }
+    evs_post_10 = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 80 * 60}}],
+        probes=probes_store,
+        jobs=[new_job_done],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t_job_end + 10 * 60.0,
+    )
+    assert evs_post_10 == []
+    assert len(notifies) == 1
+
+    evs_post_25 = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 95 * 60}}],
+        probes=probes_store,
+        jobs=[new_job_done],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t_job_end + 25 * 60.0,
+    )
+    assert len(evs_post_25) == 1 and evs_post_25[0]["kind"] == "idle_alert"
+    assert len(notifies) == 2
+
+    # And at +40 min after job end -> again throttled, stays at 2 total popups!
+    evs_post_40 = guard.evaluate(
+        usage={"balance": 500.0, "rate_per_hour": 2.73},
+        sessions=[{"name": "idle-l4", "endpoint": "gpu-l4-idle", "status": "idle", "metrics": {"idle_s": 110 * 60}}],
+        probes=probes_store,
+        jobs=[new_job_done],
+        probe_session_fn=idle_probe,
+        notify_fn=lambda t, b: notifies.append((t, b)),
+        now_ts=t_job_end + 40 * 60.0,
+    )
+    assert evs_post_40 == []
+    assert len(notifies) == 2
+
+
+
 
 
 

@@ -301,6 +301,7 @@
 
   const STATUS = {
     busy: ["运行中", "正在执行计算任务"],
+    running: ["运行中", "脱机训练 / 后台计算运行中"],
     idle: ["空闲中", "未跑任务但仍在计费"],
     orphan: ["孤儿机", "CLI 未记录但云端仍在计费"],
     gone: ["已释放", "已关闭停机"],
@@ -342,7 +343,7 @@
     needs_human_attention: ["⚠️ 主机遇验证已停机护号", "bad"],
     exhausted: ["主机已达最大尝试次数收工", "gone"],
   };
-  const LIVE = new Set(["busy", "idle", "orphan", "stopping"]);
+  const LIVE = new Set(["busy", "running", "idle", "orphan", "stopping"]);
   const hardware = (s) => [s.accelerator === "NONE" ? "CPU" : s.accelerator, s.machine_shape === "HIGH_RAM" ? "高内存" : null].filter(Boolean).join(" · ");
   const baseName = (p) => (p ?? "").split(/[\\/]/).pop();
   const lastRun = (s) => (s.last_execution?.time ? Date.parse(s.last_execution.time.replace(" ", "T")) : null);
@@ -486,7 +487,7 @@
     }
 
     for (const v of document.querySelectorAll(".app-version-only")) {
-      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.7.1"} · 内核 v${state.version} · 全中文隔离版`;
+      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.8.1"} · 内核 v${state.version} · 全中文隔离版`;
     }
   }
 
@@ -1647,8 +1648,9 @@
     const auth = pilot.auth ?? {};
     const u = api.usage;
     const live = state.sessions.filter((s) => LIVE.has(s.status));
-    const counts = { busy: 0, idle: 0, orphan: 0, stopping: 0 };
+    const counts = { busy: 0, running: 0, idle: 0, orphan: 0, stopping: 0 };
     for (const s of live) counts[s.status]++;
+    const activeRunningCount = counts.busy + counts.running;
 
     let lede;
     if (!api.enabled) {
@@ -1695,7 +1697,7 @@
     $("s-machines").replaceChildren(api.enabled && u ? `${live.length} 台` : none());
     $("s-machines-foot").textContent = live.length
       ? [
-          counts.busy && `${counts.busy} 台运行中`,
+          activeRunningCount && `${activeRunningCount} 台运行中`,
           counts.idle && `${counts.idle} 台空闲`,
           counts.orphan && `${counts.orphan} 台孤儿机`,
           counts.stopping && `${counts.stopping} 台释放中`,
@@ -1707,7 +1709,7 @@
       list.replaceChildren(emptyState("li", ICON.chip, "当前没有运行中的云端显卡", "一旦通过 colab-pilot watch 或网页端开启了 GPU，1 分钟内会自动出现在这里。"));
     } else {
       replaceKeepingFocus(list, live.map((s) => el("li", { className: "clickable", dataset: { endpoint: s.endpoint } },
-        el("span", { className: `ev-icon ${s.status === "busy" ? "run" : s.status === "orphan" ? "bad" : ""}` }, icon(ICON.chip)),
+        el("span", { className: `ev-icon ${(s.status === "busy" || s.status === "running") ? "run" : s.status === "orphan" ? "bad" : ""}` }, icon(ICON.chip)),
         el("div", { className: "grow" },
           el("a", { className: `title row-link${s.name ? "" : " faint"}`, href: sessionHref(s.endpoint), textContent: s.name ?? "未命名云端机器", dataset: { key: s.endpoint } }),
           el("div", { className: "meta", textContent: machineMeta(s) })),
@@ -1720,11 +1722,13 @@
 
   function machineMeta(s) {
     const m = s.metrics ?? {};
+    const jobLabel = s.running || (s.active_job_entry ? `脱机作业 ${s.active_job_entry}` : s.active_job_id || null);
+    const isActiveRun = s.status === "busy" || s.status === "running";
     return [
       hardware(s),
-      s.running,
+      jobLabel,
       m.uptime_s != null ? `已运行 ${dur(m.uptime_s)}` : null,
-      m.idle_s ? `已空闲 ${dur(m.idle_s)}` : null,
+      (!isActiveRun && m.idle_s) ? `已空闲 ${dur(m.idle_s)}` : null,
     ].filter(Boolean).join(" · ") || s.endpoint;
   }
 
@@ -2223,19 +2227,25 @@
     const pilot = state.pilot ?? {};
     const probes = pilot.probes ?? {};
     const counts = { all: state.sessions.length, busy: 0, idle: 0, orphan: 0, gone: 0 };
-    for (const s of state.sessions) if (s.status in counts) counts[s.status]++;
+    for (const s of state.sessions) {
+      if (s.status === "running") counts.busy++;
+      else if (s.status in counts) counts[s.status]++;
+    }
     for (const n of document.querySelectorAll("#status-seg [data-n]")) n.textContent = String(counts[n.dataset.n] ?? 0);
     const q = $("session-search").value.trim().toLowerCase();
     const rows = state.sessions.filter((s) =>
-      (statusFilter === "all" || s.status === statusFilter) &&
-      (!q || [s.name, s.accelerator, hardware(s), s.endpoint, s.running].some((v) => (v ?? "").toLowerCase().includes(q))));
+      (statusFilter === "all" || s.status === statusFilter || (statusFilter === "busy" && s.status === "running")) &&
+      (!q || [s.name, s.accelerator, hardware(s), s.endpoint, s.running, s.active_job_id, s.active_job_entry].some((v) => (v ?? "").toLowerCase().includes(q))));
     replaceKeepingFocus($("sessions-body"), rows.map((s) => {
-      const hint = (STATUS[s.status] ?? [])[1];
+      const hint = s.active_job_entry
+        ? `脱机训练中：${s.active_job_entry}`
+        : (STATUS[s.status] ?? [])[1];
       const m = s.metrics ?? {};
       const targetKey = s.name || s.endpoint;
       const isLive = LIVE.has(s.status);
+      const isActiveRun = s.status === "busy" || s.status === "running";
       const probe = probes[targetKey] || probes[s.endpoint] || null;
-      const runIdleText = [m.uptime_s != null ? `运行 ${dur(m.uptime_s)}` : null, m.idle_s ? `空闲 ${dur(m.idle_s)}` : null].filter(Boolean).join(" / ") || "–";
+      const runIdleText = [m.uptime_s != null ? `运行 ${dur(m.uptime_s)}` : null, (!isActiveRun && m.idle_s) ? `空闲 ${dur(m.idle_s)}` : null].filter(Boolean).join(" / ") || (isActiveRun ? "运行中" : "–");
 
       const actionWrap = el("div", { className: "sess-actions" });
       if (isLive && targetKey) {
@@ -2655,10 +2665,11 @@
       el("div", { className: "d-tile-value" }, value, value !== "–" && unit ? el("span", { className: "unit", textContent: unit }) : null),
       el("div", { className: "d-tile-foot", textContent: foot ?? "" }));
     const idleFor = m.idle_s ? dur(m.idle_s) : null;
+    const isActiveRun = s.status === "busy" || s.status === "running";
     const facts = [
       ["显卡规格", hardware(s) || "–"],
-      ["空闲状态", s.status === "busy" ? "否，正在执行任务" : idleFor ?? "–"],
-      ["运行任务", s.running ?? "–"],
+      ["空闲状态", isActiveRun ? "否，正在执行任务" : idleFor ?? "–"],
+      ["运行任务", s.running ?? s.active_job_entry ?? s.active_job_id ?? "–"],
       ["最近执行", t ? `${baseName(s.last_execution.source) || "代码"} · ${rel(t)}` : "–"],
     ];
     const parts = [
@@ -2680,7 +2691,7 @@
       parts.push(section(s.status === "orphan" ? "释放孤儿机器" : "一键停机退卡",
         el("p", { className: "d-note", textContent: s.status === "orphan"
           ? "确认这台云端机器不再需要后，可复制下方命令在终端执行释放止损："
-          : s.status === "busy" ? "执行下方命令将立即停止当前任务并释放显卡：" : "该机器正在空闲扣费，执行下方命令立即停机止损：" }),
+          : isActiveRun ? "执行下方命令将立即停止当前任务并释放显卡：" : "该机器正在空闲扣费，执行下方命令立即停机止损：" }),
         snippet(s.command, s.status === "orphan" ? "复制释放命令" : "复制停机命令")));
     }
     if (jobs.length) {

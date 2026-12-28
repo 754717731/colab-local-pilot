@@ -590,7 +590,7 @@ body.modal-open { overflow: hidden; }
 }
 .status { border-color: var(--border-strong); color: var(--soft-foreground); }
 .status .d { width: 6px; height: 6px; border-radius: 50%; background: var(--muted-foreground); flex: none; }
-.status.busy .d, .status.ok .d { background: var(--success); }
+.status.busy .d, .status.running .d, .status.ok .d { background: var(--success); }
 .status.idle .d, .status.warn .d { background: var(--warning); }
 .status.orphan .d, .status.bad .d { background: var(--destructive); }
 .status.orphan { color: var(--foreground); }
@@ -917,7 +917,7 @@ a.job-err:hover { text-decoration: underline; }
 .pl-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .pl-row .pl-title { flex: 1; min-width: 0; }
 .pl-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--muted-foreground); }
-.pl-dot.busy { background: var(--success); }
+.pl-dot.busy, .pl-dot.running { background: var(--success); }
 .pl-dot.idle { background: var(--warning); }
 .pl-dot.orphan { background: var(--destructive); }
 .pane-list .badge { height: 18px; padding: 0 6px; font-size: 10.5px; }

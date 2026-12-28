@@ -57,7 +57,7 @@ from colab_pilot_keyring import (  # noqa: E402
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "4.8.0"
+PILOT_VERSION = "4.8.1"
 AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
