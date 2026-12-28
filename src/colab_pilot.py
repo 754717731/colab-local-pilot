@@ -57,7 +57,7 @@ from colab_pilot_keyring import (  # noqa: E402
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "4.7.1"
+PILOT_VERSION = "4.8.0"
 AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -1698,14 +1698,24 @@ def cmd_job(args: argparse.Namespace) -> int:
     if args.job_cmd == "submit":
         if not args.dry_run:
             _silent_refresh_in_isolated_env(paths, env)
+        json_mode = bool(getattr(args, "json", False))
+        log_fn = (lambda msg: print(redact_secrets(msg), file=sys.stderr, flush=True)) if json_mode else (lambda msg: print(redact_secrets(msg), flush=True))
         try:
             rec = mgr.submit(
                 code_dir=args.code_dir,
                 entry=args.entry,
                 gpu=args.gpu,
                 fallback=args.fallback,
+                fallback_after=int(getattr(args, "fallback_after", 3)),
                 high_mem=args.high_mem,
                 session=args.session,
+                channel=str(getattr(args, "channel", "auto") or "auto"),
+                max_attempts=int(getattr(args, "max_attempts", 30)),
+                min_interval_sec=getattr(args, "min_interval_sec", None),
+                max_interval_sec=getattr(args, "max_interval_sec", None),
+                desktop_notify=bool(getattr(args, "desktop_notify", False)),
+                wait_queue=bool(getattr(args, "wait_queue", True)),
+                monitor_port=int(getattr(args, "monitor_port", DEFAULT_MONITOR_PORT)),
                 drive_dir=args.drive_dir,
                 gh_repo=args.gh_repo,
                 gh_token_env=args.gh_token_env,
@@ -1714,23 +1724,24 @@ def cmd_job(args: argparse.Namespace) -> int:
                 sync_interval_sec=int(getattr(args, "sync_interval_sec", 300)),
                 dry_run=args.dry_run,
                 env=env,
+                log_fn=log_fn,
             )
         except Exception as exc:
             msg = redact_secrets(str(exc))
-            if getattr(args, "json", False):
+            if json_mode:
                 print(json.dumps({"ok": False, "error": msg}, indent=2, ensure_ascii=False))
             else:
                 print(f"[colab-pilot] 作业投递失败：{msg}", file=sys.stderr)
             return EXIT_ERROR
 
-        if getattr(args, "json", False):
+        if json_mode:
             print(json.dumps({"ok": True, "job": rec}, indent=2, ensure_ascii=False))
         else:
             print("=" * 66)
             print(f"  Colab 脱机作业{'干跑预检通过' if rec['dry_run'] else '已投递云端运行'}")
             print("=" * 66)
             print(f"  作业 ID      : {rec['job_id']}")
-            print(f"  目标会话     : {rec['session']} ({rec['gpu']})")
+            print(f"  目标会话     : {rec['session']} ({rec['gpu']} | 通道={rec.get('acquire_channel') or rec.get('channel') or 'auto'})")
             print(f"  入口脚本     : {rec['entry']}")
             print(f"  打包代码量   : {rec['bundle']['file_count']} 个文件 ({rec['bundle']['bundle_size_bytes'] / 1024:.1f} KB，已自动过滤 {rec['bundle']['skipped_count']} 项缓存/密钥/大文件)")
             drive_txt = (
@@ -2191,30 +2202,713 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_OK if (s_res.returncode == 0 and u_res.returncode == 0) else EXIT_ERROR
 
 
+# ---------------------------------------------------------------------------
+# V4.8.0 Local :8765 Loopback Bridge & Unified Auto/Host-Chrome Acquisition
+# ---------------------------------------------------------------------------
+
+
+class LocalMonitorBridge:
+    """Loopback-only HTTP client for local :8765 monitor (100% CSRF-compliant, zero proxy).
+
+    - Auto-starts windowless ``monitor --daemon`` via WMI ``Win32_Process.Create`` if offline.
+    - Reads ``csrf_token`` from loopback ``GET /api/state`` and attaches
+      ``Origin: http://127.0.0.1:<port>`` + ``X-Colab-Pilot-Request: 1`` + ``X-Colab-Pilot-CSRF``
+      to every state-mutating POST without ever weakening browser CSRF/CORS defenses.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = DEFAULT_MONITOR_PORT,
+        root_dir: Path | None = None,
+        auto_start: bool = True,
+        startup_timeout_sec: float = 10.0,
+        launch_daemon_fn: Callable[[str, int, dict[str, Path], dict[str, str]], Any] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        clean_host = "127.0.0.1" if host in ("0.0.0.0", "::", "localhost", "") else host
+        if clean_host not in ("127.0.0.1", "::1"):
+            raise ValueError(f"Security policy: LocalMonitorBridge only talks to loopback, got {host!r}")
+        self.host = clean_host
+        self.port = int(port)
+        self.base_url = f"http://{self.host}:{self.port}"
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        self.auto_start = bool(auto_start)
+        self.startup_timeout_sec = max(1.0, float(startup_timeout_sec))
+        self._launch_daemon_fn = launch_daemon_fn
+        self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
+        self._csrf_token: str = ""
+
+    def _opener(self) -> Any:
+        import urllib.request
+
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def get_state(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/state",
+            headers={"Accept": "application/json", "Cache-Control": "no-store"},
+            method="GET",
+        )
+        with self._opener().open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"GET /api/state 返回异常 HTTP {resp.status}")
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict):
+            tok = data.get("csrf_token") or (data.get("pilot") or {}).get("csrf_token")
+            if isinstance(tok, str) and tok.strip():
+                self._csrf_token = tok.strip()
+        return data
+
+    def is_online(self, *, timeout: float = 1.5) -> bool:
+        try:
+            self.get_state(timeout=timeout)
+            return True
+        except Exception:
+            return False
+
+    def _default_launch_daemon(
+        self, host: str, port: int, paths: dict[str, Path], env: dict[str, str]
+    ) -> None:
+        daemon_py = paths["venv_pythonw"] if (os.name == "nt" and paths["venv_pythonw"].exists()) else paths["venv_python"]
+        if not daemon_py.exists():
+            daemon_py = Path(sys.executable)
+        daemon_target_argv = [
+            str(daemon_py),
+            "-B",
+            str(paths["src"] / "colab_pilot.py"),
+            "monitor",
+            "--foreground-quiet",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--interval",
+            "60",
+        ]
+        launch_detached_monitor_daemon(
+            daemon_target_argv,
+            cwd=paths["root"],
+            env=env,
+            log_file=paths["monitor_daemon_log"],
+        )
+
+    def ensure_online(self, *, timeout: float | None = None, log_fn: Callable[[str], None] | None = None) -> dict[str, Any]:
+        try:
+            return self.get_state(timeout=2.5)
+        except Exception:
+            pass
+
+        if not self.auto_start:
+            raise RuntimeError(f"本机监控面板 {self.base_url} 未运行，请先执行 colab-pilot monitor --daemon 启动。")
+
+        emit = log_fn or (lambda _msg: None)
+        emit(f"[colab-pilot] 检测到本机监控面板 {self.base_url} 未启动，正在通过 WMI 无窗口自动拉起...")
+        paths = ensure_runtime_dirs(self.root_dir)
+        env = build_isolated_env(self.root_dir)
+        launcher = self._launch_daemon_fn or self._default_launch_daemon
+        launcher(self.host, self.port, paths, env)
+
+        wait_budget = self.startup_timeout_sec if timeout is None else max(0.5, float(timeout))
+        deadline = self._clock_fn() + wait_budget
+        last_err: Exception | None = None
+        while self._clock_fn() < deadline:
+            try:
+                return self.get_state(timeout=2.0)
+            except Exception as exc:
+                last_err = exc
+                self._sleep_fn(0.3)
+        raise RuntimeError(
+            f"自动拉起本机监控面板 {self.base_url} 超时（等待 {wait_budget:.0f}s 未就绪）：{redact_secrets(str(last_err or ''))}"
+        )
+
+    def post_json(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+        _retried: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        import urllib.error
+        import urllib.request
+
+        if not self._csrf_token:
+            self.get_state(timeout=min(5.0, timeout))
+
+        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Origin": self.base_url,
+            "X-Colab-Pilot-Request": "1",
+            "X-Colab-Pilot-CSRF": self._csrf_token,
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._opener().open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return int(resp.status), json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            raw = ""
+            try:
+                raw = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if exc.code == 403 and not _retried:
+                try:
+                    self._csrf_token = ""
+                    self.get_state(timeout=min(5.0, timeout))
+                    if self._csrf_token:
+                        return self.post_json(path, payload, timeout=timeout, _retried=True)
+                except Exception:
+                    pass
+            try:
+                data = json.loads(raw) if raw.strip() else {"ok": False, "error": f"HTTP {exc.code}"}
+            except Exception:
+                data = {"ok": False, "error": redact_secrets(raw) or f"HTTP {exc.code}"}
+            return int(exc.code), data
+
+    def refresh_host(self, *, max_age_sec: float = 25.0, force: bool = False) -> tuple[int, dict[str, Any]]:
+        return self.post_json("/api/host/refresh", {"max_age_sec": max_age_sec, "force": force}, timeout=30.0)
+
+    def start_watch(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return self.post_json("/api/watch/start", payload, timeout=35.0)
+
+    def stop_watch(
+        self,
+        *,
+        channel: str | None = None,
+        watch_run_id: str | None = None,
+        close_tab: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {"close_tab": bool(close_tab)}
+        if channel:
+            body["channel"] = channel
+        if watch_run_id:
+            body["watch_run_id"] = watch_run_id
+        return self.post_json("/api/watch/stop", body, timeout=20.0)
+
+    def mount_drive(self, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        return self.post_json("/api/host/mount-drive", payload or {}, timeout=30.0)
+
+
+def acquire_gpu_via_channel(
+    *,
+    gpu: str,
+    fallback: str | None = None,
+    fallback_after: int = 3,
+    high_mem: bool = False,
+    session_name: str | None = None,
+    channel: str = "auto",
+    min_interval_sec: int | None = None,
+    max_interval_sec: int | None = None,
+    interval_sec: int | None = None,
+    max_attempts: int = 30,
+    exec_script: str | None = None,
+    exec_timeout: float = 86400.0,
+    downloads: Sequence[str] = (),
+    auto_stop: bool = False,
+    desktop_notify: bool = True,
+    dry_run: bool = False,
+    wait_queue: bool = True,
+    monitor_port: int = DEFAULT_MONITOR_PORT,
+    project: str | None = None,
+    workspace: str | None = None,
+    root_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+    bridge: LocalMonitorBridge | None = None,
+    lock_manager: Any | None = None,
+    poll_interval_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Unified V4.8.0 GPU acquisition supporting ``auto`` (host_chrome preferred), ``host_chrome``, and ``cli``."""
+    from colab_pilot_jobs import AcquireLockManager
+
+    emit = log_fn or (lambda msg: print(redact_secrets(msg), flush=True))
+    gpu_up = str(gpu or "A100").strip().upper()
+    if gpu_up not in SUPPORTED_GPUS:
+        return {"ok": False, "exit_code": EXIT_ERROR, "error": f"不支持的目标显卡型号：{gpu_up}"}
+
+    fb_up: str | None = None
+    if fallback and str(fallback).strip().lower() not in ("", "none", "null"):
+        fb_cand = str(fallback).strip().upper()
+        if fb_cand not in SUPPORTED_GPUS:
+            return {"ok": False, "exit_code": EXIT_ERROR, "error": f"不支持的备选显卡型号：{fb_cand}"}
+        if fb_cand != gpu_up:
+            fb_up = fb_cand
+
+    req_channel = str(channel or "auto").strip().lower()
+    if req_channel not in ("auto", "host_chrome", "cli"):
+        return {"ok": False, "exit_code": EXIT_ERROR, "error": f"不支持的抢卡通道：{channel!r}"}
+
+    eff_fb_after = max(1, min(20, int(fallback_after)))
+    eff_max_attempts = max(1, min(200, int(max_attempts)))
+    lo, hi, iv_clamped = resolve_watch_interval_window(
+        min_interval_sec=min_interval_sec,
+        max_interval_sec=max_interval_sec,
+        interval_sec=interval_sec,
+    )
+    req_high_mem = bool(high_mem)
+    eff_high_mem = bool(req_high_mem and supports_high_mem(gpu_up))
+    high_mem_clamped = bool(req_high_mem and not eff_high_mem)
+
+    eff_root = (root_dir or PROJECT_ROOT).resolve()
+    paths = ensure_runtime_dirs(eff_root)
+    run_env = env if env is not None else build_isolated_env(eff_root)
+
+    if high_mem_clamped:
+        emit(high_mem_guard_message(gpu_up))
+    if iv_clamped:
+        emit(f"[防封号保护] 轮询间隔已自动修正为每次 {lo}~{hi} 秒全随机抽取！")
+
+    # Dry-run: zero GPU allocation, zero command writes, read-only :8765 probe only
+    if dry_run:
+        mon_online = False
+        host_online = False
+        eff_chan = req_channel
+        if req_channel in ("auto", "host_chrome"):
+            probe_bridge = bridge or LocalMonitorBridge(
+                port=monitor_port, root_dir=eff_root, auto_start=False
+            )
+            try:
+                st = probe_bridge.get_state(timeout=2.0)
+                mon_online = True
+                host_online = bool(((st.get("pilot") or {}).get("host_relay") or {}).get("host_online"))
+            except Exception:
+                mon_online = False
+                host_online = False
+            if req_channel == "auto":
+                eff_chan = "host_chrome" if host_online else ("cli" if gpu_up == "T4" else "host_chrome")
+        msg = (
+            f"干跑预检通过：目标 {gpu_up}（备选 {fb_up or '无'}，连续缺卡 {eff_fb_after} 次切换），"
+            f"请求通道={req_channel}，预计走 {eff_chan}（:8765={'在线' if mon_online else '离线'}，"
+            f"主机 Chrome={'在线' if host_online else '离线'}），每轮 {lo}~{hi}s 随机等待，最多 {eff_max_attempts} 轮。"
+        )
+        emit(f"[colab-pilot] {msg}")
+        return {
+            "ok": True,
+            "dry_run": True,
+            "exit_code": EXIT_OK,
+            "channel": eff_chan,
+            "requested_channel": req_channel,
+            "gpu": gpu_up,
+            "fallback": fb_up,
+            "fallback_after": eff_fb_after,
+            "high_mem": eff_high_mem,
+            "high_mem_clamped": high_mem_clamped,
+            "min_interval_sec": lo,
+            "max_interval_sec": hi,
+            "interval_clamped": iv_clamped,
+            "max_attempts": eff_max_attempts,
+            "monitor_online": mon_online,
+            "host_online": host_online,
+            "session": None,
+            "endpoint": None,
+            "drive_mounted": False,
+            "message": msg,
+        }
+
+    # Acquire cross-window PID-aware self-healing lock before contacting :8765 / Colab
+    lm = lock_manager or AcquireLockManager(root_dir=eff_root)
+    lock_res = lm.acquire(
+        target_gpu=gpu_up,
+        fallback_gpu=fb_up,
+        workspace=workspace,
+        project=project,
+        channel=req_channel,
+        wait_queue=wait_queue,
+        log_fn=emit,
+    )
+    if not lock_res.get("acquired"):
+        holder = lock_res.get("holder") or {}
+        err_msg = (
+            f"另一工作窗口正在抢卡（PID={holder.get('pid')}, 目标={holder.get('target_gpu')}, "
+            f"项目={holder.get('project') or '-'}），且已指定 --no-wait-queue，本次立即返回。"
+        )
+        emit(f"[colab-pilot] {err_msg}")
+        return {
+            "ok": False,
+            "exit_code": EXIT_ERROR,
+            "reason": lock_res.get("reason") or "acquire_lock_busy",
+            "holder": holder,
+            "channel": req_channel,
+            "error": err_msg,
+        }
+
+    lock_id = str(lock_res["lock_id"])
+    watch_run_id = f"cli-{uuid.uuid4().hex[:10]}"
+    watch_started_on_monitor = False
+    acquired_ok = False
+    mon_bridge: LocalMonitorBridge | None = None
+    use_cli_channel = req_channel == "cli"
+
+    try:
+        if not use_cli_channel:
+            mon_bridge = bridge or LocalMonitorBridge(
+                port=monitor_port, root_dir=eff_root, auto_start=True, startup_timeout_sec=10.0
+            )
+            try:
+                mon_bridge.ensure_online(timeout=10.0, log_fn=emit)
+            except Exception as exc:
+                if req_channel == "auto" and gpu_up == "T4":
+                    emit(f"[colab-pilot] 本地 :8765 未就绪（{exc}），T4 自动回退 cli 通道...")
+                    use_cli_channel = True
+                else:
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_ERROR,
+                        "channel": req_channel,
+                        "reason": "monitor_unavailable",
+                        "error": redact_secrets(str(exc)),
+                    }
+
+        if not use_cli_channel and mon_bridge is not None:
+            ref_code, ref_data = mon_bridge.refresh_host(max_age_sec=25.0)
+            if ref_code != 200:
+                err_txt = redact_secrets(str(ref_data.get("error") or f"刷新主机状态失败 HTTP {ref_code}"))
+                if req_channel == "auto" and gpu_up == "T4":
+                    emit(f"[colab-pilot] {err_txt}，T4 自动回退 cli 通道...")
+                    use_cli_channel = True
+                else:
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_ERROR,
+                        "channel": req_channel,
+                        "reason": "host_refresh_failed",
+                        "error": err_txt,
+                    }
+            else:
+                host_online = bool(ref_data.get("host_online"))
+                if not host_online:
+                    if req_channel == "auto" and gpu_up == "T4":
+                        emit("[colab-pilot] 主机真 Chrome 助手当前离线，T4 目标自动回退至本机 cli 通道...")
+                        use_cli_channel = True
+                    else:
+                        err_msg = (
+                            f"主机真 Chrome 助手当前离线或心跳超时，无法通过 host_chrome 零风控通道抢 {gpu_up}。"
+                            "请确认主机 Chrome 已保持打开并登录主号后重试（若要强行直连请显式传 --channel cli）。"
+                        )
+                        emit(f"[colab-pilot] {err_msg}")
+                        return {
+                            "ok": False,
+                            "exit_code": EXIT_ERROR,
+                            "channel": req_channel,
+                            "reason": "host_offline",
+                            "host_online": False,
+                            "error": err_msg,
+                        }
+
+        if not use_cli_channel and mon_bridge is not None:
+            lm.update(lock_id, channel="host_chrome", watch_run_id=watch_run_id)
+            start_payload: dict[str, Any] = {
+                "channel": "host_chrome",
+                "gpu": gpu_up,
+                "fallback": fb_up,
+                "fallback_after": eff_fb_after,
+                "high_mem": req_high_mem,
+                "min_interval_sec": lo,
+                "max_interval_sec": hi,
+                "max_attempts": eff_max_attempts,
+                "desktop_notify": bool(desktop_notify),
+                "watch_run_id": watch_run_id,
+            }
+            st_code, st_data = mon_bridge.start_watch(start_payload)
+            if st_code != 200 or not st_data.get("ok"):
+                err_msg = redact_secrets(str(st_data.get("error") or f"启动主机 Chrome 抢卡失败 HTTP {st_code}"))
+                emit(f"[colab-pilot] {err_msg}")
+                return {
+                    "ok": False,
+                    "exit_code": EXIT_ERROR,
+                    "channel": "host_chrome",
+                    "reason": st_data.get("reason") or "watch_start_failed",
+                    "error": err_msg,
+                }
+
+            watch_started_on_monitor = True
+            actual_run_id = str(st_data.get("watch_run_id") or watch_run_id)
+            watch_run_id = actual_run_id
+            lm.update(lock_id, watch_run_id=actual_run_id)
+            emit(
+                f"[colab-pilot] 已委托本机 :8765 主机 Chrome 零风控通道开始抢卡（目标={gpu_up}，备选={fb_up or '无'}/{eff_fb_after}轮切换，"
+                f"随机间隔={lo}~{hi}s，最大={eff_max_attempts}轮，run_id={actual_run_id}）..."
+            )
+
+            seen_events: set[tuple[str, str, int, str]] = set()
+            last_msg_printed: str | None = None
+            while True:
+                state_snap = mon_bridge.get_state(timeout=10.0)
+                hr = ((state_snap.get("pilot") or {}).get("host_relay") or {})
+                hr_run_id = hr.get("watch_run_id")
+                if hr_run_id and hr_run_id != actual_run_id:
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_ERROR,
+                        "channel": "host_chrome",
+                        "reason": "watch_preempted",
+                        "error": f"抢卡任务被新任务接管（当前 run_id={hr_run_id} != {actual_run_id}）。",
+                    }
+
+                for ev in hr.get("events") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    key = (
+                        str(ev.get("at") or ""),
+                        str(ev.get("state") or ""),
+                        int(ev.get("attempt") or 0),
+                        str(ev.get("message") or ""),
+                    )
+                    if key not in seen_events:
+                        seen_events.add(key)
+                        cur_gpu_lbl = hr.get("current_target_gpu") or hr.get("target_gpu") or gpu_up
+                        emit(
+                            f"[host_chrome | 第 {key[2]}/{hr.get('max_attempts') or eff_max_attempts} 轮 | "
+                            f"目标 {cur_gpu_lbl} | {key[1]}] {key[3]}"
+                        )
+                        last_msg_printed = key[3]
+
+                cur_state = str(hr.get("state") or "")
+                cur_msg = str(hr.get("last_message") or "")
+                if cur_msg and cur_msg != last_msg_printed and not (hr.get("events") or []):
+                    emit(f"[host_chrome | {cur_state}] {cur_msg}")
+                    last_msg_printed = cur_msg
+
+                acq_sess = hr.get("acquired_session") or hr.get("adopted_session")
+                if cur_state in ("gpu_acquired", "acquired") and acq_sess:
+                    acquired_ok = True
+                    acq_gpu = str(hr.get("acquired_gpu") or hr.get("assigned_gpu") or hr.get("target_gpu") or gpu_up).upper()
+                    acq_ep = hr.get("acquired_endpoint") or hr.get("adopted_endpoint")
+                    drive_mounted = bool(hr.get("drive_mounted") or hr.get("drive_mounted_in_page", False))
+                    result = {
+                        "ok": True,
+                        "exit_code": EXIT_OK,
+                        "channel": "host_chrome",
+                        "watch_run_id": actual_run_id,
+                        "session": str(acq_sess),
+                        "gpu": acq_gpu,
+                        "endpoint": acq_ep,
+                        "drive_mounted": drive_mounted,
+                        "fallback_switched": bool(hr.get("fallback_switched", False)),
+                        "attempts": int(hr.get("attempt") or 1),
+                        "nvidia_smi": hr.get("nvidia_smi"),
+                        "message": cur_msg or f"已成功通过主机 Chrome 抢到并收编 {acq_gpu} 真卡（会话 {acq_sess}）。",
+                    }
+                    # Support optional post-acquire --exec / --download / --auto-stop on watch
+                    if exec_script:
+                        helper_runner = WatchRunner(
+                            gpu=acq_gpu,
+                            session_name=str(acq_sess),
+                            exec_script=exec_script,
+                            exec_timeout=exec_timeout,
+                            downloads=downloads,
+                            auto_stop=auto_stop,
+                            desktop_notify=False,
+                            root_dir=eff_root,
+                            env=run_env,
+                            log_fn=emit,
+                        )
+                        helper_runner.status["assigned_gpu"] = acq_gpu
+                        try:
+                            exec_rc = helper_runner._run_exec_and_collect()
+                        finally:
+                            if auto_stop:
+                                helper_runner._stop_session("auto_stop_after_completion")
+                        result["exec_returncode"] = exec_rc
+                        result["exit_code"] = exec_rc
+                        result["ok"] = exec_rc == 0
+                    return result
+
+                if cur_state in ("exhausted", "max_attempts_reached"):
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_MAX_ATTEMPTS,
+                        "channel": "host_chrome",
+                        "watch_run_id": actual_run_id,
+                        "reason": "exhausted",
+                        "attempts": int(hr.get("attempt") or 0),
+                        "error": cur_msg or f"已达最大尝试次数 {eff_max_attempts}，未能抢到显卡。",
+                    }
+                if cur_state in ("needs_human_attention", "risk_control_aborted"):
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_RISK_ABORT,
+                        "channel": "host_chrome",
+                        "watch_run_id": actual_run_id,
+                        "reason": "needs_human_attention",
+                        "error": cur_msg or "主机 Chrome 检测到登录/人机验证拦截，已立即停机护号！",
+                    }
+                if cur_state in ("cancelled", "error") and not hr.get("active"):
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_ERROR,
+                        "channel": "host_chrome",
+                        "watch_run_id": actual_run_id,
+                        "reason": cur_state,
+                        "error": cur_msg or f"抢卡已结束（状态={cur_state}）。",
+                    }
+
+                sleep_fn(max(0.05, float(poll_interval_sec)))
+
+        # CLI channel fallback / explicit --channel cli
+        lm.update(lock_id, channel="cli")
+        runner = WatchRunner(
+            gpu=gpu_up,
+            fallback=fb_up,
+            fallback_after=eff_fb_after,
+            high_mem=req_high_mem,
+            session_name=session_name,
+            min_interval_sec=min_interval_sec,
+            max_interval_sec=max_interval_sec,
+            interval_sec=interval_sec,
+            max_attempts=eff_max_attempts,
+            exec_script=exec_script,
+            exec_timeout=exec_timeout,
+            downloads=downloads,
+            auto_stop=auto_stop,
+            dry_run=False,
+            desktop_notify=desktop_notify,
+            root_dir=eff_root,
+            env=run_env,
+            log_fn=emit,
+        )
+        rc = runner.run()
+        st = runner.status
+        sess_ep = None
+        raw_sess = read_json_safe(paths["colab_sessions"], default={})
+        if isinstance(raw_sess, dict) and isinstance(raw_sess.get(runner.session_name), dict):
+            sess_ep = raw_sess[runner.session_name].get("endpoint")
+        if rc == EXIT_OK:
+            acquired_ok = True
+            return {
+                "ok": True,
+                "exit_code": EXIT_OK,
+                "channel": "cli",
+                "session": runner.session_name,
+                "gpu": str(st.get("assigned_gpu") or st.get("current_target_gpu") or gpu_up).upper(),
+                "endpoint": sess_ep,
+                "drive_mounted": False,
+                "attempts": int(st.get("attempt") or 1),
+                "nvidia_smi": st.get("nvidia_smi"),
+                "message": st.get("last_message") or f"已通过 CLI 通道拿到 {st.get('assigned_gpu') or gpu_up} 真卡。",
+            }
+        return {
+            "ok": False,
+            "exit_code": rc,
+            "channel": "cli",
+            "reason": st.get("state") or "cli_watch_failed",
+            "attempts": int(st.get("attempt") or 0),
+            "error": st.get("last_message") or f"CLI 蹲卡失败（退出码 {rc}）。",
+        }
+    finally:
+        if watch_started_on_monitor and not acquired_ok and mon_bridge is not None:
+            try:
+                mon_bridge.stop_watch(channel="host_chrome", watch_run_id=watch_run_id)
+            except Exception:
+                pass
+        try:
+            lm.release(lock_id)
+        except Exception:
+            pass
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
+    channel = str(getattr(args, "channel", "auto") or "auto").strip().lower()
+    json_mode = bool(getattr(args, "json", False))
+    wait_queue = bool(getattr(args, "wait_queue", True))
+    monitor_port = int(getattr(args, "monitor_port", DEFAULT_MONITOR_PORT))
+
     if not args.dry_run:
         _silent_refresh_in_isolated_env(paths, env)
-    runner = WatchRunner(
-        gpu=args.gpu,
-        fallback=args.fallback,
-        fallback_after=args.fallback_after,
-        high_mem=args.high_mem,
-        session_name=args.session,
-        min_interval_sec=args.min_interval_sec,
-        max_interval_sec=args.max_interval_sec,
-        interval_sec=args.interval_sec,
-        max_attempts=args.max_attempts,
-        exec_script=args.exec_script,
-        exec_timeout=args.exec_timeout,
-        downloads=args.download or (),
-        auto_stop=args.auto_stop,
-        dry_run=args.dry_run,
-        desktop_notify=args.desktop_notify,
-        env=env,
+
+    # Preserve fast legacy path when explicitly called as internal WatchProcessManager CLI worker
+    if channel == "cli" and not json_mode and not wait_queue:
+        runner = WatchRunner(
+            gpu=args.gpu,
+            fallback=args.fallback,
+            fallback_after=args.fallback_after,
+            high_mem=args.high_mem,
+            session_name=args.session,
+            min_interval_sec=args.min_interval_sec,
+            max_interval_sec=args.max_interval_sec,
+            interval_sec=args.interval_sec,
+            max_attempts=args.max_attempts,
+            exec_script=args.exec_script,
+            exec_timeout=args.exec_timeout,
+            downloads=args.download or (),
+            auto_stop=args.auto_stop,
+            dry_run=args.dry_run,
+            desktop_notify=args.desktop_notify,
+            env=env,
+        )
+        return runner.run()
+
+    log_fn = (
+        (lambda msg: print(redact_secrets(msg), file=sys.stderr, flush=True))
+        if json_mode
+        else (lambda msg: print(redact_secrets(msg), flush=True))
     )
-    return runner.run()
+    try:
+        res = acquire_gpu_via_channel(
+            gpu=args.gpu,
+            fallback=args.fallback,
+            fallback_after=args.fallback_after,
+            high_mem=args.high_mem,
+            session_name=args.session,
+            channel=channel,
+            min_interval_sec=args.min_interval_sec,
+            max_interval_sec=args.max_interval_sec,
+            interval_sec=args.interval_sec,
+            max_attempts=args.max_attempts,
+            exec_script=getattr(args, "exec_script", None),
+            exec_timeout=float(getattr(args, "exec_timeout", 86400.0)),
+            downloads=getattr(args, "download", None) or (),
+            auto_stop=bool(getattr(args, "auto_stop", False)),
+            desktop_notify=bool(getattr(args, "desktop_notify", True)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            wait_queue=wait_queue,
+            monitor_port=monitor_port,
+            root_dir=paths["root"],
+            env=env,
+            log_fn=log_fn,
+        )
+    except KeyboardInterrupt:
+        if json_mode:
+            print(json.dumps({"ok": False, "reason": "cancelled", "error": "收到中断信号，已安全停止抢卡并释放抢卡锁。"}, indent=2, ensure_ascii=False))
+        else:
+            print("[colab-pilot] 收到中断信号，已安全停止抢卡并释放抢卡锁。")
+        return EXIT_OK
+
+    if json_mode:
+        out_obj = {k: v for k, v in res.items() if k != "exit_code"}
+        print(json.dumps(redact_obj(out_obj), indent=2, ensure_ascii=False))
+    elif res.get("ok") and not res.get("dry_run"):
+        print("=" * 66)
+        print(f"  Colab Local Pilot V{PILOT_VERSION} — 抢卡并收编成功")
+        print("=" * 66)
+        print(f"  抢卡通道   : {res.get('channel')}")
+        print(f"  受控会话   : {res.get('session')} ({res.get('gpu')})")
+        print(f"  云端端点   : {res.get('endpoint') or '-'}")
+        print(f"  页内云盘   : {'已自动挂载' if res.get('drive_mounted') else '待 job submit 自动挂盘门禁确认'}")
+        print(f"  下一步建议 : colab-pilot job submit -s {res.get('session')} --code-dir <项目> --entry <脚本> --auto-stop")
+        print("=" * 66)
+    return int(res.get("exit_code", EXIT_OK if res.get("ok") else EXIT_ERROR))
+
+
+def cmd_acquire(args: argparse.Namespace) -> int:
+    """AI-friendly GPU acquisition shortcut (defaults to ``--channel auto --no-desktop-notify``)."""
+    return cmd_watch(args)
 
 
 def _probe_monitor_http(host: str, port: int, timeout: float = 1.5) -> bool:
@@ -3411,8 +4105,49 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="抢到真卡通过物理核验后弹出 Windows 桌面置顶提醒（默认开启，可 --no-desktop-notify 关闭）",
     )
-    p_watch.add_argument("--dry-run", action="store_true", help="仅校验参数、限速保护并写入状态文件，不连云端")
+    p_watch.add_argument(
+        "--channel",
+        default="auto",
+        choices=("auto", "host_chrome", "cli"),
+        help="抢卡通道：auto（默认，主机 Chrome 在线优先走零风控 host_chrome，离线时仅 T4 自动回退 cli）/ host_chrome / cli",
+    )
+    p_watch.add_argument(
+        "--wait-queue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="多工作窗口并发抢卡时是否优雅排队等待抢卡锁（默认开启，可 --no-wait-queue 忙时立即返回）",
+    )
+    p_watch.add_argument(
+        "--monitor-port",
+        type=int,
+        default=DEFAULT_MONITOR_PORT,
+        help=f"本机监控面板端口（默认 {DEFAULT_MONITOR_PORT}）",
+    )
+    p_watch.add_argument("--json", action="store_true", help="结果输出干净 JSON 至 stdout（过程日志走 stderr，便于 AI 解析 session）")
+    p_watch.add_argument("--dry-run", action="store_true", help="仅校验参数、限速保护并探测通道状态，不连云端")
     p_watch.set_defaults(func=cmd_watch)
+
+    # acquire (V4.8.0 AI shortcut alias for watch with --channel auto --no-desktop-notify)
+    p_acq = sub.add_parser(
+        "acquire",
+        help="AI 专用快捷抢卡命令（默认走主机真 Chrome 零风控通道 + 备选降级 + 多窗口排队锁 + 不弹置顶大窗）",
+    )
+    p_acq.add_argument("--gpu", required=True, choices=SUPPORTED_GPUS, type=str.upper, help=f"主目标 GPU 型号（{', '.join(SUPPORTED_GPUS)}）")
+    p_acq.add_argument("--fallback", default=None, choices=SUPPORTED_GPUS, type=str.upper, help="可选：主目标连续缺卡后的备选 GPU 型号（如 L4）")
+    p_acq.add_argument("--fallback-after", type=int, default=3, help="主目标连续缺卡多少次后切换备选 GPU（默认 3）")
+    p_acq.add_argument("--high-mem", action="store_true", help="申请高内存机型（仅 A100 与 T4 支持；H100/L4/G4 自动防呆切标准档）")
+    p_acq.add_argument("-s", "--session", default=None, help="可选：自定义会话名称（仅 cli 通道生效）")
+    p_acq.add_argument("--channel", default="auto", choices=("auto", "host_chrome", "cli"), help="抢卡通道（默认 auto）")
+    p_acq.add_argument("--min-interval-sec", type=int, default=None, help=f"每轮随机等待最短秒数（下限 >= {MIN_WATCH_INTERVAL_SEC}s）")
+    p_acq.add_argument("--max-interval-sec", type=int, default=None, help=f"每轮随机等待最长秒数（默认 {DEFAULT_WATCH_MAX_INTERVAL_SEC}s）")
+    p_acq.add_argument("--interval-sec", type=int, default=None, help="兼容旧间隔参数")
+    p_acq.add_argument("--max-attempts", type=int, default=30, help="最大尝试次数（默认 30）")
+    p_acq.add_argument("--desktop-notify", action=argparse.BooleanOptionalAction, default=False, help="抢到卡后是否弹桌面置顶窗（acquire 默认关闭）")
+    p_acq.add_argument("--wait-queue", action=argparse.BooleanOptionalAction, default=True, help="多工作窗口并发抢卡时自动排队等待抢卡锁（默认开启）")
+    p_acq.add_argument("--monitor-port", type=int, default=DEFAULT_MONITOR_PORT, help=f"本机监控面板端口（默认 {DEFAULT_MONITOR_PORT}）")
+    p_acq.add_argument("--dry-run", action="store_true", help="仅干跑自检参数与主机在线态，不真开卡")
+    p_acq.add_argument("--json", action="store_true", help="输出干净 JSON 至 stdout（过程日志走 stderr）")
+    p_acq.set_defaults(func=cmd_acquire)
 
     # monitor
     p_mon = sub.add_parser("monitor", help="启动本地全中文可视化显卡与算力监管 Web 面板")
@@ -3441,15 +4176,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_job = sub.add_parser("job", help="本机代码打包直传 + 云端脱机守护训练 + 共享云盘/GitHub 双分流（本地 0 占用）")
     job_sub = p_job.add_subparsers(dest="job_cmd", required=True)
 
-    p_jsub = job_sub.add_parser("submit", help="投递本机代码目录至云端脱机运行（本机关机/断网照跑）")
+    p_jsub = job_sub.add_parser("submit", help="一条龙全自动抢卡（默认走主机 Chrome）+ 自动挂网盘 + 投递脱机训练（本机关机/断网照跑）")
     p_jsub.add_argument("--gpu", default="A100", choices=SUPPORTED_GPUS, type=str.upper, help="目标显卡型号（默认 A100）")
     p_jsub.add_argument("--fallback", default=None, choices=SUPPORTED_GPUS, type=str.upper, help="可选备选卡型（如 L4）")
+    p_jsub.add_argument("--fallback-after", type=int, default=3, help="未传 --session 时，主卡连续缺卡多少轮切换备选卡（默认 3）")
     p_jsub.add_argument(
         "--high-mem",
         action="store_true",
         help="申请高内存机型（仅 A100 与 T4 支持；H100/L4/G4 自动防呆切标准档）",
     )
-    p_jsub.add_argument("--session", "-s", default=None, help="可选：复用已有云端会话名")
+    p_jsub.add_argument("--session", "-s", default=None, help="可选：复用已有云端会话名（省略时自动走 --channel 抢卡+挂盘一条龙）")
+    p_jsub.add_argument(
+        "--channel",
+        default="auto",
+        choices=("auto", "host_chrome", "cli"),
+        help="未传 --session 时的全自动抢卡通道（默认 auto，主机 Chrome 在线优先走零风控 host_chrome）",
+    )
+    p_jsub.add_argument("--max-attempts", type=int, default=30, help="未传 --session 时的最大抢卡尝试轮数（默认 30）")
+    p_jsub.add_argument("--min-interval-sec", type=int, default=None, help=f"每轮随机等待最短秒数（默认 {DEFAULT_WATCH_MIN_INTERVAL_SEC}s）")
+    p_jsub.add_argument("--max-interval-sec", type=int, default=None, help=f"每轮随机等待最长秒数（默认 {DEFAULT_WATCH_MAX_INTERVAL_SEC}s）")
+    p_jsub.add_argument(
+        "--desktop-notify",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="抢到卡时是否弹 Windows 置顶大窗提醒（AI 后台作业默认 --no-desktop-notify，:8765 网页仍有状态）",
+    )
+    p_jsub.add_argument(
+        "--wait-queue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="多工作窗口并发抢卡时是否优雅排队等待抢卡锁（默认开启）",
+    )
+    p_jsub.add_argument("--monitor-port", type=int, default=DEFAULT_MONITOR_PORT, help=f"本机监控面板端口（默认 {DEFAULT_MONITOR_PORT}）")
     p_jsub.add_argument("--code-dir", required=True, help="本地项目代码目录路径")
     p_jsub.add_argument("--entry", required=True, help="入口脚本相对路径（如 train.py）")
     p_jsub.add_argument("--drive-dir", default=None, help="重权重/结果包存放的共享 Google Drive 目录（默认 Colab_Shared/<项目名>）")

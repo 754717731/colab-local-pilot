@@ -1,6 +1,8 @@
-# Colab Local Pilot（本机直连 Colab 全能操作台 · 无黑框常驻 · 脱机训练 · 防封号蹲卡）
+# Colab Local Pilot（V4.8.0 · AI 全自动抢卡→挂盘→脱机训练→退卡一条龙 · 无黑框常驻 · 防封号）
 
-**Colab Local Pilot (V3)** 是一套面向 Windows 的 **零 `C:\` 写入、全目录隔离、无黑框后台常驻** Google Colab 本机控制与算力操作台，基于 Google 官方开源 [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) 与社区可视化监管面板 [`colab-monitor`](https://github.com/hohieuai/colab-monitor) 深度增强封装而成。
+**Colab Local Pilot (V4.8.0)** 是一套面向 Windows 的 **零 `C:\` 写入、全目录隔离、无黑框后台常驻** Google Colab 本机控制与算力操作台，基于 Google 官方开源 [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) 与社区可视化监管面板 [`colab-monitor`](https://github.com/hohieuai/colab-monitor) 深度增强封装而成。
+
+> **V4.8.0 核心新能力**：任意工作窗口 AI 调用 `colab-pilot job submit`（省略 `-s`）或 `colab-pilot acquire --gpu A100 --fallback L4 --json`，默认走 `--channel auto`（自动唤醒 `:8765` 并即时刷新主机状态根治 Lazy Sleep 假离线，主机真 Chrome 在线时自动走零风控 `host_chrome` 通道 + 备选降级 + 高内存防呆 + 跨窗口 PID 自愈排队锁防撞车）→ 衔接 V4.7.1 页内自动挂云盘 → 脱机守护训练 → 跑完自动退卡一条龙！
 
 它专为「**本机主力干活 + 主号在手机/另一台电脑 + 家庭组子号共享云盘零本地占用**」的科研与工程场景设计：
 - **绝不污染 C 盘**：独立 Python 3.12 环境、`uv`/pip/npm 缓存、临时文件、历史日志、队列锁与 OAuth 凭证 100% 锁死在项目目录下的 `_runtime\` 中（且已全部加入 `.gitignore`）。

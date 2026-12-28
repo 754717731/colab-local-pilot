@@ -67,23 +67,41 @@
   const withEstimate = (text, isEstimate) => (isEstimate ? [text, " ", estimated()] : [text]);
   const rateParts = (m) => (m?.rate == null ? ["–"] : withEstimate(`${fmt(m.rate)} 点/时`, m.rate_estimated));
   const bytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+  let pilotCsrfToken = "";
   const getJSON = async (url) => {
     const r = await fetch(url, { cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
+    const data = await r.json();
+    if (data && typeof data === "object") {
+      const tok = data.csrf_token || data.pilot?.csrf_token;
+      if (typeof tok === "string" && tok) pilotCsrfToken = tok;
+    }
+    return data;
   };
-  const postJSON = async (url, body = {}) => {
+  const postJSON = async (url, body = {}, _retried = false) => {
+    if (!pilotCsrfToken) {
+      try { await getJSON("/api/state"); } catch {}
+    }
+    const headers = {
+      "Content-Type": "application/json",
+      "X-Colab-Pilot-Request": "1",
+    };
+    if (pilotCsrfToken) headers["X-Colab-Pilot-CSRF"] = pilotCsrfToken;
     const r = await fetch(url, {
       method: "POST",
       cache: "no-store",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Colab-Pilot-Request": "1",
-      },
+      headers,
       body: JSON.stringify(body),
     });
     let data = null;
     try { data = await r.json(); } catch {}
+    if (r.status === 403 && !_retried) {
+      try {
+        pilotCsrfToken = "";
+        await getJSON("/api/state");
+        if (pilotCsrfToken) return postJSON(url, body, true);
+      } catch {}
+    }
     if (!r.ok) {
       const msg = data?.error || `HTTP ${r.status}`;
       const err = new Error(msg);
@@ -968,6 +986,8 @@
       if (selectedWatchChannel === "host_chrome") {
         const payload = {
           gpu: selectedWatchGpu,
+          fallback: $("watch-fallback")?.value || null,
+          fallback_after: 3,
           high_mem: highMemChecked,
           warm_t4_first: selectedWatchGpu !== "T4" && Boolean($("watch-warm-t4")?.checked),
           min_interval_sec: safeMin,

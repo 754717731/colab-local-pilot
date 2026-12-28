@@ -1352,6 +1352,7 @@ class JobManager:
         root_dir: Path | None = None,
         runner_fn: Callable[..., Any] | None = None,
         host_mount_fn: Callable[[], dict[str, Any]] | None = None,
+        acquire_fn: Callable[..., dict[str, Any]] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
@@ -1367,6 +1368,7 @@ class JobManager:
         self.lock_path = self.jobs_dir / "jobs.json.lock"
         self.runner_fn = runner_fn or default_subprocess_runner
         self.host_mount_fn = host_mount_fn
+        self.acquire_fn = acquire_fn
         self.sleep_fn = sleep_fn or time.sleep
         self.clock_fn = clock_fn or time.monotonic
 
@@ -1623,8 +1625,16 @@ class JobManager:
         entry: str,
         gpu: str = "A100",
         fallback: str | None = None,
+        fallback_after: int = 3,
         high_mem: bool = False,
         session: str | None = None,
+        channel: str = "auto",
+        max_attempts: int = 30,
+        min_interval_sec: int | None = None,
+        max_interval_sec: int | None = None,
+        desktop_notify: bool = False,
+        wait_queue: bool = True,
+        monitor_port: int = 8765,
         drive_dir: str | None = None,
         gh_repo: str | None = None,
         gh_token_env: str | None = None,
@@ -1634,10 +1644,12 @@ class JobManager:
         kernel_keepalive_sec: int = DEFAULT_KERNEL_KEEPALIVE_SEC,
         dry_run: bool = False,
         env: dict[str, str] | None = None,
+        log_fn: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         from colab_pilot import (
             SUPPORTED_GPUS,
             build_isolated_env,
+            default_subprocess_runner,
             high_mem_guard_message,
             redact_secrets,
             supports_high_mem,
@@ -1655,6 +1667,12 @@ class JobManager:
             if fb_up == gpu_up:
                 fb_up = None
 
+        eff_channel = str(channel or "auto").strip().lower()
+        if eff_channel not in ("auto", "host_chrome", "cli"):
+            raise ValueError(f"不支持的抢卡通道：{channel!r}（仅支持 auto / host_chrome / cli）")
+        safe_fb_after = max(1, min(20, int(fallback_after)))
+        safe_max_attempts = max(1, min(200, int(max_attempts)))
+
         src_dir = Path(code_dir).resolve()
         proj_slug = _sanitize_slug(src_dir.name)
         safe_drive_dir = validate_drive_dir(drive_dir, proj_slug)
@@ -1662,6 +1680,7 @@ class JobManager:
         safe_sync_iv = max(30, min(3600, int(sync_interval_sec)))
         safe_ka_iv = max(60, min(1800, int(kernel_keepalive_sec)))
 
+        # Step 0 (Zero-cost preflight): ALWAYS validate & build clean code bundle BEFORE acquiring any GPU!
         job_id = f"job-{proj_slug[:18]}-{uuid.uuid4().hex[:6]}"
         bundle_path = self.paths["tmp"] / f"bundle_{job_id}.tar.gz"
         daemon_path = self.paths["tmp"] / f"daemon_{job_id}.py"
@@ -1695,8 +1714,13 @@ class JobManager:
             "session": target_session,
             "endpoint": self._lookup_session_endpoint(target_session),
             "reuse_session": bool(session and session.strip()),
+            "channel": eff_channel,
+            "acquire_channel": "existing_session" if (session and session.strip()) else None,
             "gpu": gpu_up,
             "fallback": fb_up,
+            "fallback_after": safe_fb_after,
+            "max_attempts": safe_max_attempts,
+            "desktop_notify": bool(desktop_notify),
             "high_mem": primary_high_mem,
             "high_mem_clamped": high_mem_clamped,
             "code_dir": str(src_dir),
@@ -1704,6 +1728,7 @@ class JobManager:
             "drive_dir": safe_drive_dir,
             "no_drive": bool(no_drive),
             "drive_mount_verified": False,
+            "host_drive_mounted_hint": False,
             "sync_interval_sec": safe_sync_iv,
             "kernel_keepalive_sec": safe_ka_iv,
             "gh_repo": safe_gh_repo,
@@ -1728,10 +1753,15 @@ class JobManager:
                 if no_drive
                 else f"重权重每 {safe_sync_iv}s 自动增量同步共享云盘 MyDrive/{safe_drive_dir}"
             )
+            acq_note = (
+                f"复用指定会话 {target_session}"
+                if record["reuse_session"]
+                else f"未传 --session，正式提交将走 {eff_channel} 通道自动抢卡（主目标 {gpu_up}，备选 {fb_up or '无'} / {safe_fb_after} 次切换，最多 {safe_max_attempts} 轮）"
+            )
             record["last_message"] = (
                 f"干跑预检通过：打包 {manifest.to_dict()['file_count']} 个代码文件"
                 f"（{manifest.bundle_size_bytes / 1024:.1f} KB，已自动排除 {manifest.to_dict()['skipped_count']} 个缓存/密钥/大文件），"
-                f"{drive_note}，轻结果{'同步 ' + safe_gh_repo if safe_gh_repo else '仅走云盘'}。{guard_note}"
+                f"{acq_note}，{drive_note}，轻结果{'同步 ' + safe_gh_repo if safe_gh_repo else '仅走云盘'}。{guard_note}"
             )
             self._upsert_job(record)
             return record
@@ -1743,39 +1773,136 @@ class JobManager:
         if record["reuse_session"]:
             # Auto-refresh runtimeProxyInfo token for adopted/long-running sessions (prevents 1h expiry!)
             try:
-                from colab_pilot import default_subprocess_runner, refresh_session_proxy_token
+                from colab_pilot import refresh_session_proxy_token
 
                 if self.runner_fn is default_subprocess_runner:
                     refresh_session_proxy_token(target_session, root_dir=self.root_dir, env=run_env)
             except Exception:
                 pass
         else:
-            assign_env = dict(run_env)
-            assign_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
-            assign_env["COLAB_CLI_REQUEST_TIMEOUT"] = "75"
-            new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", gpu_up]
-            if primary_high_mem:
-                new_cmd.append("--high-mem")
-            res_new = self.runner_fn(new_cmd, env=assign_env, timeout=150.0)
-            if res_new.returncode != 0 and fb_up:
-                fb_high_mem = bool(requested_high_mem and supports_high_mem(fb_up))
-                if requested_high_mem and not fb_high_mem:
-                    record["high_mem_clamped"] = True
-                new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", fb_up]
-                if fb_high_mem:
-                    new_cmd.append("--high-mem")
-                res_new = self.runner_fn(new_cmd, env=assign_env, timeout=150.0)
-                if res_new.returncode == 0:
-                    record["gpu"] = fb_up
-                    record["high_mem"] = fb_high_mem
-            if res_new.returncode != 0:
-                detail = redact_secrets((res_new.stderr or res_new.stdout).strip())
-                record["state"] = "submit_failed"
-                record["last_message"] = f"申请云端会话失败：{detail}"
-                record["updated_at"] = _now_iso()
-                self._upsert_job(record)
-                raise RuntimeError(record["last_message"])
-            record["endpoint"] = self._lookup_session_endpoint(target_session) or record.get("endpoint")
+            use_orchestrated_acquire = (
+                self.acquire_fn is not None
+                or (eff_channel == "host_chrome")
+                or (eff_channel == "auto" and self.runner_fn is default_subprocess_runner)
+            )
+            if use_orchestrated_acquire:
+                try:
+                    if self.acquire_fn is not None:
+                        acq = self.acquire_fn(
+                            gpu=gpu_up,
+                            fallback=fb_up,
+                            fallback_after=safe_fb_after,
+                            high_mem=requested_high_mem,
+                            channel=eff_channel,
+                            max_attempts=safe_max_attempts,
+                            min_interval_sec=min_interval_sec,
+                            max_interval_sec=max_interval_sec,
+                            desktop_notify=bool(desktop_notify),
+                            wait_queue=bool(wait_queue),
+                            monitor_port=int(monitor_port),
+                            project=proj_slug,
+                            workspace=str(src_dir),
+                            log_fn=log_fn,
+                        )
+                    else:
+                        from colab_pilot import acquire_gpu_via_channel
+
+                        acq = acquire_gpu_via_channel(
+                            gpu=gpu_up,
+                            fallback=fb_up,
+                            fallback_after=safe_fb_after,
+                            high_mem=requested_high_mem,
+                            session_name=None,
+                            channel=eff_channel,
+                            min_interval_sec=min_interval_sec,
+                            max_interval_sec=max_interval_sec,
+                            max_attempts=safe_max_attempts,
+                            desktop_notify=bool(desktop_notify),
+                            wait_queue=bool(wait_queue),
+                            monitor_port=int(monitor_port),
+                            project=proj_slug,
+                            workspace=str(src_dir),
+                            root_dir=self.root_dir,
+                            env=run_env,
+                            log_fn=log_fn,
+                        )
+                except Exception as exc:
+                    detail = redact_secrets(str(exc))
+                    record["state"] = "submit_failed"
+                    record["last_message"] = f"全自动抢卡失败：{detail}"
+                    record["updated_at"] = _now_iso()
+                    self._upsert_job(record)
+                    raise RuntimeError(record["last_message"]) from exc
+
+                if not isinstance(acq, dict) or not acq.get("ok") or not acq.get("session"):
+                    err_msg = redact_secrets(str((acq or {}).get("error") or (acq or {}).get("message") or "未能成功抢到可用显卡"))
+                    record["state"] = "submit_failed"
+                    record["last_message"] = f"全自动抢卡失败：{err_msg}"
+                    record["updated_at"] = _now_iso()
+                    self._upsert_job(record)
+                    raise RuntimeError(record["last_message"])
+
+                target_session = str(acq["session"]).strip()
+                acquired_gpu = str(acq.get("gpu") or gpu_up).strip().upper()
+                record["session"] = target_session
+                record["gpu"] = acquired_gpu
+                record["endpoint"] = acq.get("endpoint") or self._lookup_session_endpoint(target_session)
+                record["acquire_channel"] = acq.get("channel") or eff_channel
+                record["host_drive_mounted_hint"] = bool(acq.get("drive_mounted", False))
+                eff_hm = bool(requested_high_mem and supports_high_mem(acquired_gpu))
+                record["high_mem"] = eff_hm
+                record["high_mem_clamped"] = bool(requested_high_mem and not eff_hm)
+            else:
+                lock_mgr = AcquireLockManager(root_dir=self.root_dir)
+                lock_res = lock_mgr.acquire(
+                    target_gpu=gpu_up,
+                    fallback_gpu=fb_up,
+                    workspace=str(src_dir),
+                    project=proj_slug,
+                    channel="cli",
+                    wait_queue=bool(wait_queue),
+                    log_fn=log_fn,
+                )
+                if not lock_res.get("acquired"):
+                    holder = lock_res.get("holder") or {}
+                    record["state"] = "submit_failed"
+                    record["last_message"] = (
+                        f"抢卡锁正被另一工作窗口占用（PID={holder.get('pid')}, 目标={holder.get('target_gpu')}），已取消本次提交。"
+                    )
+                    record["updated_at"] = _now_iso()
+                    self._upsert_job(record)
+                    raise RuntimeError(record["last_message"])
+                lock_id = str(lock_res["lock_id"])
+                try:
+                    assign_env = dict(run_env)
+                    assign_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+                    assign_env["COLAB_CLI_REQUEST_TIMEOUT"] = "75"
+                    new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", gpu_up]
+                    if primary_high_mem:
+                        new_cmd.append("--high-mem")
+                    res_new = self.runner_fn(new_cmd, env=assign_env, timeout=150.0)
+                    if res_new.returncode != 0 and fb_up:
+                        fb_high_mem = bool(requested_high_mem and supports_high_mem(fb_up))
+                        if requested_high_mem and not fb_high_mem:
+                            record["high_mem_clamped"] = True
+                        new_cmd = [colab_exe, "new", "-s", target_session, "--gpu", fb_up]
+                        if fb_high_mem:
+                            new_cmd.append("--high-mem")
+                        res_new = self.runner_fn(new_cmd, env=assign_env, timeout=150.0)
+                        if res_new.returncode == 0:
+                            record["gpu"] = fb_up
+                            record["high_mem"] = fb_high_mem
+                    if res_new.returncode != 0:
+                        detail = redact_secrets((res_new.stderr or res_new.stdout).strip())
+                        record["state"] = "submit_failed"
+                        record["last_message"] = f"申请云端会话失败：{detail}"
+                        record["updated_at"] = _now_iso()
+                        self._upsert_job(record)
+                        raise RuntimeError(record["last_message"])
+                    record["acquire_channel"] = "cli"
+                    record["endpoint"] = self._lookup_session_endpoint(target_session) or record.get("endpoint")
+                finally:
+                    lock_mgr.release(lock_id)
 
         # Step 2: Prepare remote directory and upload bundle + daemon script
         remote_job_dir = record["remote_job_dir"]
@@ -2125,3 +2252,221 @@ class QueueManager:
                 self._write_unlocked(items)
                 return dict(item)
             return None
+
+
+# ---------------------------------------------------------------------------
+# V4.8.0 Cross-Window PID-Aware Self-Healing Acquire Lock
+# ---------------------------------------------------------------------------
+
+
+def is_pilot_pid_alive(pid: int | None) -> bool:
+    """Return True iff ``pid`` is currently alive AND (on Windows) is a python/colab-pilot process.
+
+    Guards against zombie locks left by killed/crashed terminals AND Windows PID reuse.
+    """
+    if not pid or int(pid) <= 0:
+        return False
+    pid_int = int(pid)
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                False,
+                pid_int,
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                if exit_code.value != 259:  # STILL_ACTIVE
+                    return False
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(len(buf))
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    exe_name = Path(buf.value).name.lower()
+                    if any(tok in exe_name for tok in ("python", "colab", "pytest")):
+                        return True
+                    return False
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except OSError:
+        return False
+
+
+class AcquireLockManager:
+    """Cross-window PID-aware self-healing acquire lock under ``_runtime/queue/acquire_lock.json``.
+
+    Prevents concurrent AI workspaces from sending conflicting acquire commands to host Chrome
+    at the same time, while automatically cleaning up zombie locks left by crashed processes.
+    """
+
+    def __init__(
+        self,
+        *,
+        root_dir: Path | None = None,
+        pid_alive_fn: Callable[[int], bool] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        from colab_pilot import PROJECT_ROOT, ensure_runtime_dirs, is_c_drive_path
+
+        self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        self.paths = ensure_runtime_dirs(self.root_dir)
+        self.queue_dir = self.paths["queue_dir"]
+        if is_c_drive_path(self.queue_dir):
+            raise RuntimeError(f"Zero-C-drive policy violation: queue_dir={self.queue_dir}")
+        self.queue_dir.mkdir(parents=True, exist_ok=True)
+        self.lock_file = self.queue_dir / "acquire_lock.json"
+        self.mutex_file = self.queue_dir / "acquire_lock.json.lock"
+        self.pid_alive_fn = pid_alive_fn or is_pilot_pid_alive
+        self.sleep_fn = sleep_fn or time.sleep
+        self.clock_fn = clock_fn or time.monotonic
+
+    def _read_holder_unlocked(self) -> dict[str, Any] | None:
+        raw = read_json_safe(self.lock_file, default=None)
+        return raw if isinstance(raw, dict) else None
+
+    def inspect(self) -> dict[str, Any] | None:
+        with FileLock(str(self.mutex_file), timeout=10.0):
+            holder = self._read_holder_unlocked()
+        if not holder:
+            return None
+        pid = holder.get("pid")
+        alive = bool(self.pid_alive_fn(int(pid))) if isinstance(pid, int) else False
+        return {**holder, "pid_alive": alive, "stale": not alive}
+
+    def acquire(
+        self,
+        *,
+        target_gpu: str,
+        fallback_gpu: str | None = None,
+        workspace: str | None = None,
+        project: str | None = None,
+        channel: str = "auto",
+        wait_queue: bool = True,
+        poll_interval_sec: float = 2.0,
+        progress_interval_sec: float = 30.0,
+        max_wait_sec: float | None = None,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        from colab_pilot import write_json_atomic
+
+        emit = log_fn or (lambda _msg: None)
+        t0 = self.clock_fn()
+        last_progress_t = -1e9
+        lock_id = f"lock-{uuid.uuid4().hex[:10]}"
+        my_pid = os.getpid()
+        proc_name = Path(os.sys.executable).name if hasattr(os, "sys") else "python.exe"
+        try:
+            import sys as _sys
+
+            proc_name = Path(_sys.executable).name
+        except Exception:
+            pass
+
+        while True:
+            holder_busy: dict[str, Any] | None = None
+            with FileLock(str(self.mutex_file), timeout=10.0):
+                holder = self._read_holder_unlocked()
+                cleared_stale = False
+                stale_holder: dict[str, Any] | None = None
+                if holder is not None:
+                    h_pid = holder.get("pid")
+                    alive = bool(self.pid_alive_fn(int(h_pid))) if isinstance(h_pid, int) else False
+                    if not alive:
+                        cleared_stale = True
+                        stale_holder = dict(holder)
+                        emit(
+                            f"[colab-pilot] 检测到僵尸抢卡锁（持锁 PID={h_pid} 已退出，原目标={holder.get('target_gpu')}），"
+                            "已自动清理并接管！"
+                        )
+                        holder = None
+                    else:
+                        holder_busy = dict(holder)
+
+                if holder is None:
+                    record = {
+                        "lock_id": lock_id,
+                        "pid": my_pid,
+                        "process_name": proc_name,
+                        "started_at": _now_iso(),
+                        "workspace": str(Path(workspace).resolve()) if workspace else str(Path.cwd()),
+                        "project": (project or Path(workspace).name if workspace else Path.cwd().name),
+                        "target_gpu": str(target_gpu or "A100").upper(),
+                        "fallback_gpu": str(fallback_gpu).upper() if fallback_gpu else None,
+                        "channel": str(channel or "auto").lower(),
+                        "watch_run_id": None,
+                    }
+                    write_json_atomic(self.lock_file, record)
+                    return {
+                        "acquired": True,
+                        "lock_id": lock_id,
+                        "record": record,
+                        "cleared_stale": cleared_stale,
+                        "stale_holder": stale_holder,
+                    }
+
+            assert holder_busy is not None
+            if not wait_queue:
+                return {
+                    "acquired": False,
+                    "reason": "acquire_lock_busy",
+                    "holder": holder_busy,
+                }
+
+            now_t = self.clock_fn()
+            elapsed = max(0.0, now_t - t0)
+            if max_wait_sec is not None and elapsed >= float(max_wait_sec):
+                return {
+                    "acquired": False,
+                    "reason": "acquire_lock_timeout",
+                    "holder": holder_busy,
+                    "waited_sec": round(elapsed, 1),
+                }
+
+            if (now_t - last_progress_t) >= max(0.0, float(progress_interval_sec)):
+                last_progress_t = now_t
+                emit(
+                    f"[colab-pilot] 正在优雅排队等待抢卡锁：另一工作窗口正在抢卡"
+                    f"（PID={holder_busy.get('pid')}, 目标={holder_busy.get('target_gpu')}, "
+                    f"项目={holder_busy.get('project') or '-'}, 开始于 {holder_busy.get('started_at')}），"
+                    f"已等待 {int(elapsed)} 秒..."
+                )
+
+            self.sleep_fn(max(0.01, float(poll_interval_sec)))
+
+    def update(self, lock_id: str, **fields: Any) -> bool:
+        from colab_pilot import write_json_atomic
+
+        with FileLock(str(self.mutex_file), timeout=10.0):
+            holder = self._read_holder_unlocked()
+            if not holder or holder.get("lock_id") != lock_id:
+                return False
+            holder.update(fields)
+            holder["updated_at"] = _now_iso()
+            write_json_atomic(self.lock_file, holder)
+            return True
+
+    def release(self, lock_id: str) -> bool:
+        with FileLock(str(self.mutex_file), timeout=10.0):
+            holder = self._read_holder_unlocked()
+            if not holder or holder.get("lock_id") != lock_id:
+                return False
+            try:
+                self.lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return True

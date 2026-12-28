@@ -14,16 +14,19 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hmac
 import json
 import os
 import random
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -933,11 +936,14 @@ class WatchProcessManager:
         return {
             "running": running,
             "pid": pid if running else None,
+            "channel": status.get("channel") or "cli",
+            "watch_run_id": status.get("watch_run_id"),
             "state": effective_state,
             "requested_gpu": status.get("requested_gpu"),
             "current_target_gpu": status.get("current_target_gpu") or status.get("requested_gpu"),
             "fallback_gpu": status.get("fallback_gpu"),
             "fallback_after": status.get("fallback_after", 3),
+            "fallback_switched": bool(status.get("fallback_switched", False)),
             "high_mem": bool(status.get("high_mem", False)),
             "effective_high_mem": bool(status.get("effective_high_mem", status.get("high_mem", False))),
             "high_mem_clamped": bool(status.get("high_mem_clamped", False)),
@@ -951,6 +957,10 @@ class WatchProcessManager:
             "assigned_gpu": status.get("assigned_gpu"),
             "nvidia_smi": status.get("nvidia_smi"),
             "session": status.get("session"),
+            "acquired_session": status.get("acquired_session") or status.get("session") if effective_state in ("gpu_acquired", "acquired", "completed") else status.get("acquired_session"),
+            "acquired_gpu": status.get("acquired_gpu") or status.get("assigned_gpu"),
+            "acquired_endpoint": status.get("acquired_endpoint"),
+            "drive_mounted": bool(status.get("drive_mounted", False)),
             "last_message": status.get("last_message"),
             "last_error_kind": status.get("last_error_kind"),
             "next_wait_sec": status.get("next_wait_sec") if running else None,
@@ -1069,6 +1079,9 @@ class WatchProcessManager:
                 str(venv_python),
                 str(pilot_script),
                 "watch",
+                "--channel",
+                "cli",
+                "--no-wait-queue",
                 "--gpu",
                 gpu,
                 "--min-interval-sec",
@@ -1317,6 +1330,7 @@ class HostRelayController:
         force_refresh_fn: Callable[[], None] | None = None,
         clock: Callable[[], float] | None = None,
         random_fn: Callable[[float, float], float] | None = None,
+        watch_status_path: Path | None = None,
         fake_connect_timeout_sec: float = 30.0,
         close_tab_wait_timeout_sec: float = 35.0,
     ) -> None:
@@ -1331,12 +1345,18 @@ class HostRelayController:
         self._force_refresh_fn = force_refresh_fn
         self._clock = clock or time.monotonic
         self._random_fn = random_fn or random.uniform
+        self._watch_status_path = Path(watch_status_path).resolve() if watch_status_path else None
         self._fake_connect_timeout_sec = max(1.0, float(fake_connect_timeout_sec))
         self._close_tab_wait_timeout_sec = max(1.0, float(close_tab_wait_timeout_sec))
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_poll_mono: float = 0.0
+        self._last_host_status_fetch_mono: float | None = None
+        self._last_host_status_fetch_at: str | None = None
+        self._total_max_attempts: int = 30
+        self._primary_misses: int = 0
+        self._requested_high_mem: bool = False
         self._baseline_endpoints: set[str] = set()
         self._pre_endpoints: set[str] = self._baseline_endpoints
         self._unassigned_bad_endpoints: set[str] = set()
@@ -1351,13 +1371,22 @@ class HostRelayController:
 
         self._state_data: dict[str, Any] = {
             "active": False,
+            "watch_run_id": None,
             "active_cmd_id": None,
             "state": "idle",
             "attempt": 0,
             "max_attempts": 30,
+            "requested_gpu": None,
+            "current_target_gpu": None,
             "target_gpu": None,
             "fallback_gpu": None,
+            "fallback_after": 3,
+            "fallback_switched": False,
+            "primary_misses": 0,
+            "requested_high_mem": False,
             "high_mem": False,
+            "effective_high_mem": False,
+            "high_mem_clamped": False,
             "warm_t4_first": False,
             "min_interval_sec": 120,
             "max_interval_sec": 180,
@@ -1366,16 +1395,22 @@ class HostRelayController:
             "host_online": False,
             "extension_version": None,
             "heartbeat_at": None,
+            "last_host_status_fetch_at": None,
             "chrome_ua_short": None,
             "pinned_notebook_url": None,
             "pinned_notebook_short": None,
             "drive_mount_attempted": False,
             "drive_mounted_in_page": False,
+            "drive_mounted": False,
             "drive_mount_reason": None,
             "drive_mount_saved": False,
             "drive_mount_at": None,
             "last_message": "等待主机 Chrome 助手上线心跳（闲时对 Google 零请求）。",
             "events": [],
+            "acquired": False,
+            "acquired_session": None,
+            "acquired_gpu": None,
+            "acquired_endpoint": None,
             "adopted_session": None,
             "adopted_endpoint": None,
             "nvidia_smi": None,
@@ -1403,6 +1438,117 @@ class HostRelayController:
     def is_active(self) -> bool:
         with self._lock:
             return bool(self._state_data.get("active"))
+
+    def current_run_id(self) -> str | None:
+        with self._lock:
+            val = self._state_data.get("watch_run_id")
+            return str(val) if val else None
+
+    def refresh_if_stale(self, *, max_age_sec: float = 25.0, force: bool = False) -> dict[str, Any]:
+        """Synchronously fetch fresh ``host_status.json`` if stale (> max_age_sec, e.g. after Lazy Sleep)."""
+        with self._lock:
+            last_m = self._last_host_status_fetch_mono
+        now_m = self._clock()
+        if force or last_m is None or (now_m - last_m) > max(0.0, float(max_age_sec)):
+            return self.poll_once(force=True)
+        return self.snapshot()
+
+    def _sync_watch_status_file(self) -> None:
+        """Mirror host_chrome acquire state into ``watch_status.json`` for CLI & /api/state parity."""
+        if self._watch_status_path is None:
+            return
+        from colab_pilot import PILOT_VERSION, is_c_drive_path, write_json_atomic
+
+        if is_c_drive_path(self._watch_status_path):
+            return
+        with self._lock:
+            st = dict(self._state_data)
+        now = _now_iso()
+        min_iv = int(st.get("min_interval_sec") or 120)
+        max_iv = int(st.get("max_interval_sec") or 180)
+        record = {
+            "version": PILOT_VERSION,
+            "channel": "host_chrome",
+            "watch_run_id": st.get("watch_run_id"),
+            "session": st.get("acquired_session") or st.get("adopted_session"),
+            "requested_gpu": st.get("requested_gpu") or st.get("target_gpu"),
+            "current_target_gpu": st.get("current_target_gpu") or st.get("target_gpu"),
+            "fallback_gpu": st.get("fallback_gpu"),
+            "fallback_after": int(st.get("fallback_after") or 3),
+            "fallback_switched": bool(st.get("fallback_switched", False)),
+            "high_mem": bool(st.get("effective_high_mem", st.get("high_mem", False))),
+            "effective_high_mem": bool(st.get("effective_high_mem", st.get("high_mem", False))),
+            "high_mem_clamped": bool(st.get("high_mem_clamped", False)),
+            "min_interval_sec": min_iv,
+            "max_interval_sec": max_iv,
+            "interval_sec": int(round((min_iv + max_iv) / 2)),
+            "max_attempts": int(st.get("max_attempts") or 30),
+            "attempt": int(st.get("attempt") or 0),
+            "consecutive_capacity_errors": int(st.get("primary_misses") or 0),
+            "state": st.get("state") or "idle",
+            "assigned_gpu": st.get("acquired_gpu") or st.get("assigned_gpu"),
+            "acquired_session": st.get("acquired_session") or st.get("adopted_session"),
+            "acquired_gpu": st.get("acquired_gpu") or st.get("assigned_gpu"),
+            "acquired_endpoint": st.get("acquired_endpoint") or st.get("adopted_endpoint"),
+            "drive_mounted": bool(st.get("drive_mounted") or st.get("drive_mounted_in_page", False)),
+            "nvidia_smi": st.get("nvidia_smi"),
+            "last_message": st.get("last_message"),
+            "next_wait_sec": st.get("next_wait_sec"),
+            "next_wait_window": [min_iv, max_iv],
+            "next_attempt_at": st.get("next_attempt_at"),
+            "acquired_event_id": st.get("acquired_event_id"),
+            "acquired_at": st.get("acquired_at"),
+            "desktop_notify": bool(st.get("desktop_notify", True)),
+            "updated_at": now,
+            "events": list(st.get("events") or [])[-20:],
+        }
+        try:
+            write_json_atomic(self._watch_status_path, record)
+        except Exception:
+            pass
+
+    def _maybe_switch_to_fallback_unlocked(self, miss_count: int) -> tuple[bool, str | None]:
+        """Switch from primary GPU to ``fallback_gpu`` once consecutive misses reach ``fallback_after``."""
+        from colab_pilot import high_mem_guard_message, supports_high_mem
+
+        if self._state_data.get("fallback_switched"):
+            return False, None
+        fb = self._state_data.get("fallback_gpu")
+        if not fb:
+            return False, None
+        fb_after = max(1, int(self._state_data.get("fallback_after") or 3))
+        if int(miss_count) < fb_after:
+            return False, None
+
+        prev_gpu = str(self._state_data.get("requested_gpu") or self._state_data.get("target_gpu") or "A100").upper()
+        fb_up = str(fb).upper()
+        cur_attempt = max(int(miss_count), int(self._state_data.get("attempt") or 0))
+        next_round = cur_attempt + 1
+        fb_high_mem = bool(self._requested_high_mem and supports_high_mem(fb_up))
+        clamped_now = bool(self._requested_high_mem and not fb_high_mem)
+
+        self._state_data["target_gpu"] = fb_up
+        self._state_data["current_target_gpu"] = fb_up
+        self._state_data["fallback_switched"] = True
+        self._state_data["high_mem"] = fb_high_mem
+        self._state_data["effective_high_mem"] = fb_high_mem
+        if clamped_now:
+            self._state_data["high_mem_clamped"] = True
+
+        note = f"主目标 {prev_gpu} 连续缺卡 {int(miss_count)} 次，第 {next_round} 轮起自动切换备选卡 {fb_up}"
+        if clamped_now:
+            note += f"（{high_mem_guard_message(fb_up)}）"
+        evs = list(self._state_data.get("events") or [])[-14:]
+        evs.append(
+            {
+                "at": _now_iso(),
+                "state": "fallback_switched",
+                "attempt": cur_attempt,
+                "message": note,
+            }
+        )
+        self._state_data["events"] = evs
+        return True, note
 
     def start_background_thread(self) -> None:
         with self._lock:
@@ -1451,7 +1597,7 @@ class HostRelayController:
         if gpu not in SUPPORTED_GPUS:
             return 400, {"ok": False, "error": f"不支持的目标显卡型号「{gpu or '空'}」。"}
 
-        raw_fb = params.get("fallback")
+        raw_fb = params.get("fallback") if "fallback" in params else params.get("fallback_gpu")
         fallback_gpu: str | None = None
         if raw_fb is not None and str(raw_fb).strip().lower() not in ("", "none", "null"):
             fb_cand = str(raw_fb).strip().upper()
@@ -1460,6 +1606,11 @@ class HostRelayController:
             if fb_cand != gpu:
                 fallback_gpu = fb_cand
 
+        try:
+            fallback_after = max(1, min(20, int(params.get("fallback_after", 3))))
+        except (TypeError, ValueError):
+            fallback_after = 3
+
         req_high_mem = bool(params.get("high_mem", gpu == "A100"))
         high_mem = bool(req_high_mem and supports_high_mem(gpu))
         high_mem_clamped = bool(req_high_mem and not high_mem)
@@ -1467,6 +1618,7 @@ class HostRelayController:
         desktop_notify = bool(params.get("desktop_notify", True))
         fresh_tab = bool(params.get("fresh_tab", True))
         clean_tab_first = bool(params.get("clean_tab_first", False))
+        watch_run_id = str(params.get("watch_run_id") or "").strip() or f"hr-{uuid.uuid4().hex[:10]}"
 
         def _opt_int(val: Any) -> int | None:
             if val is None or str(val).strip() == "":
@@ -1513,6 +1665,12 @@ class HostRelayController:
         with self._lock:
             need_pre_close = clean_tab_first or self._dirty_tab_suspected
 
+        cmd_max_attempts = (
+            min(max_attempts, fallback_after)
+            if (fallback_gpu and max_attempts > fallback_after)
+            else max_attempts
+        )
+
         now = _now_iso()
         now_m = self._clock()
         if need_pre_close:
@@ -1534,16 +1692,28 @@ class HostRelayController:
                 self._close_tab_acked = False
                 self._retry_due_mono = now_m
                 self._last_dom_config = dict(eff_dom_cfg)
+                self._total_max_attempts = max_attempts
+                self._primary_misses = 0
+                self._requested_high_mem = req_high_mem
                 self._state_data.update(
                     {
                         "active": True,
+                        "watch_run_id": watch_run_id,
                         "active_cmd_id": close_cmd["cmd_id"],
                         "state": "cleaning_tab",
                         "attempt": 0,
                         "max_attempts": max_attempts,
+                        "requested_gpu": gpu,
+                        "current_target_gpu": gpu,
                         "target_gpu": gpu,
                         "fallback_gpu": fallback_gpu,
+                        "fallback_after": fallback_after,
+                        "fallback_switched": False,
+                        "primary_misses": 0,
+                        "requested_high_mem": req_high_mem,
                         "high_mem": high_mem,
+                        "effective_high_mem": high_mem,
+                        "high_mem_clamped": high_mem_clamped,
                         "warm_t4_first": warm_t4_first,
                         "fresh_tab": fresh_tab,
                         "min_interval_sec": lo,
@@ -1551,6 +1721,11 @@ class HostRelayController:
                         "next_wait_sec": None,
                         "next_attempt_at": None,
                         "last_message": msg,
+                        "acquired": False,
+                        "acquired_session": None,
+                        "acquired_gpu": None,
+                        "acquired_endpoint": None,
+                        "drive_mounted": False,
                         "adopted_session": None,
                         "adopted_endpoint": None,
                         "nvidia_smi": None,
@@ -1559,12 +1734,16 @@ class HostRelayController:
                         "events": [{"at": now, "state": "cleaning_tab", "attempt": 0, "message": msg}],
                     }
                 )
+            self._sync_watch_status_file()
             self._wake_event.set()
             return 200, {
                 "ok": True,
                 "cmd_id": close_cmd["cmd_id"],
+                "watch_run_id": watch_run_id,
                 "cleaning_tab_first": True,
                 "gpu": gpu,
+                "fallback_gpu": fallback_gpu,
+                "fallback_after": fallback_after,
                 "high_mem": high_mem,
                 "high_mem_clamped": high_mem_clamped,
                 "warm_t4_first": warm_t4_first,
@@ -1583,17 +1762,18 @@ class HostRelayController:
                 warm_t4_first=warm_t4_first,
                 min_interval_sec=lo,
                 max_interval_sec=hi,
-                max_attempts=max_attempts,
+                max_attempts=cmd_max_attempts,
                 dom_config=eff_dom_cfg,
                 fresh_tab=fresh_tab,
             )
         except Exception as exc:
             return 502, {"ok": False, "error": f"向主机 Chrome 下发开卡指令失败：{_redact(str(exc))}"}
 
+        fb_note = f"（主卡连续缺卡 {fallback_after} 次后自动切备选 {fallback_gpu}）" if fallback_gpu else ""
         msg = (
             f"已通过私人加密信箱通知主机真 Chrome 代开 {gpu}"
             f"{'（高内存）' if high_mem else ''}"
-            f"{'（先连 T4 暖机再热切）' if warm_t4_first else ''}，等待主机响应（最多 30 秒内接单）..."
+            f"{'（先连 T4 暖机再热切）' if warm_t4_first else ''}{fb_note}，等待主机响应（最多 30 秒内接单）..."
         )
         with self._lock:
             self._baseline_endpoints = set(pre_eps)
@@ -1606,16 +1786,28 @@ class HostRelayController:
             self._close_tab_acked = False
             self._dirty_tab_suspected = False
             self._last_dom_config = dict(eff_dom_cfg)
+            self._total_max_attempts = max_attempts
+            self._primary_misses = 0
+            self._requested_high_mem = req_high_mem
             self._state_data.update(
                 {
                     "active": True,
+                    "watch_run_id": watch_run_id,
                     "active_cmd_id": cmd["cmd_id"],
                     "state": "dispatched",
                     "attempt": 0,
                     "max_attempts": max_attempts,
+                    "requested_gpu": gpu,
+                    "current_target_gpu": gpu,
                     "target_gpu": gpu,
                     "fallback_gpu": fallback_gpu,
+                    "fallback_after": fallback_after,
+                    "fallback_switched": False,
+                    "primary_misses": 0,
+                    "requested_high_mem": req_high_mem,
                     "high_mem": high_mem,
+                    "effective_high_mem": high_mem,
+                    "high_mem_clamped": high_mem_clamped,
                     "warm_t4_first": warm_t4_first,
                     "fresh_tab": fresh_tab,
                     "min_interval_sec": lo,
@@ -1623,6 +1815,11 @@ class HostRelayController:
                     "next_wait_sec": None,
                     "next_attempt_at": None,
                     "last_message": msg,
+                    "acquired": False,
+                    "acquired_session": None,
+                    "acquired_gpu": None,
+                    "acquired_endpoint": None,
+                    "drive_mounted": False,
                     "adopted_session": None,
                     "adopted_endpoint": None,
                     "nvidia_smi": None,
@@ -1631,11 +1828,15 @@ class HostRelayController:
                     "events": [{"at": now, "state": "dispatched", "attempt": 0, "message": msg}],
                 }
             )
+        self._sync_watch_status_file()
         self._wake_event.set()
         return 200, {
             "ok": True,
             "cmd_id": cmd["cmd_id"],
+            "watch_run_id": watch_run_id,
             "gpu": gpu,
+            "fallback_gpu": fallback_gpu,
+            "fallback_after": fallback_after,
             "high_mem": high_mem,
             "high_mem_clamped": high_mem_clamped,
             "warm_t4_first": warm_t4_first,
@@ -1646,7 +1847,27 @@ class HostRelayController:
             "host_relay": self.snapshot(),
         }
 
-    def cancel(self, *, close_tab: bool = False) -> tuple[int, dict[str, Any]]:
+    def cancel(self, *, close_tab: bool = False, watch_run_id: str | None = None) -> tuple[int, dict[str, Any]]:
+        if watch_run_id:
+            with self._lock:
+                cur_run = self._state_data.get("watch_run_id")
+                cur_state = str(self._state_data.get("state") or "")
+                cur_active = bool(self._state_data.get("active"))
+            if cur_run and cur_run != watch_run_id:
+                return 200, {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "watch_run_id_mismatch",
+                    "host_relay": self.snapshot(),
+                }
+            if cur_state == "gpu_acquired" and not cur_active:
+                return 200, {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "already_acquired",
+                    "host_relay": self.snapshot(),
+                }
+
         client = self._get_client(auto_init=False)
         action = "close_tab" if close_tab else "cancel"
         sent_cmd: dict[str, Any] | None = None
@@ -1690,6 +1911,7 @@ class HostRelayController:
             evs = list(self._state_data.get("events") or [])[-14:]
             evs.append({"at": now, "state": "cancelled", "attempt": int(self._state_data.get("attempt") or 0), "message": msg})
             self._state_data["events"] = evs
+        self._sync_watch_status_file()
         self._wake_event.set()
         return 200, {
             "ok": True,
@@ -1781,11 +2003,17 @@ class HostRelayController:
     ) -> None:
         now_iso_str = _now_iso()
         with self._lock:
-            attempt = max(1, int(self._state_data.get("attempt") or 1))
-            max_attempts = max(1, int(self._state_data.get("max_attempts") or 30))
+            cur_attempt = max(1, int(self._state_data.get("attempt") or 1))
+            max_attempts = max(1, int(self._total_max_attempts or self._state_data.get("max_attempts") or 30))
             lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
             hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
             target_gpu = str(self._state_data.get("target_gpu") or "A100").upper()
+            if not self._state_data.get("fallback_switched"):
+                self._primary_misses = max(self._primary_misses + 1, cur_attempt)
+                self._state_data["primary_misses"] = self._primary_misses
+                attempt = max(cur_attempt, self._primary_misses)
+            else:
+                attempt = cur_attempt
 
         # V4.5 remote self-healing: immediately send `close_tab` BEFORE scheduling the next acquire so even
         # a host running v4.2.0 destroys the stale reclaimed-session tab and opens a brand-new notebook!
@@ -1834,14 +2062,17 @@ class HostRelayController:
                 self._state_data["events"] = evs
                 exhausted = True
             else:
+                switched, fb_note = self._maybe_switch_to_fallback_unlocked(self._primary_misses)
+                next_gpu = str(self._state_data.get("target_gpu") or target_gpu).upper()
                 raw_wait = float(self._random_fn(float(lo), float(hi)))
                 wait_sec = round(max(float(lo), min(float(hi), raw_wait)), 1)
                 self._retry_due_mono = now_m + wait_sec
                 next_at = (
                     datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=wait_sec)
                 ).isoformat()
+                fb_tail = f"；{fb_note}" if (switched and fb_note) else ""
                 msg = (
-                    f"{reason_prefix}{close_note}，随机等待 {wait_sec:.0f} 秒后以全新干净页面继续第 {attempt + 1}/{max_attempts} 轮申请..."
+                    f"{reason_prefix}{close_note}{fb_tail}，随机等待 {wait_sec:.0f} 秒后以全新干净页面继续第 {attempt + 1}/{max_attempts} 轮申请 {next_gpu}..."
                 )
                 self._state_data.update(
                     {
@@ -1858,6 +2089,7 @@ class HostRelayController:
                 self._state_data["events"] = evs
                 exhausted = False
 
+        self._sync_watch_status_file()
         # Avoid overwriting the `close_tab` command we just wrote (close_tab already returns host to idle).
         if exhausted and client is not None and not close_cmd_id:
             try:
@@ -1866,14 +2098,26 @@ class HostRelayController:
                 pass
 
     def _dispatch_next_retry_command(self, client: Any) -> None:
+        from colab_pilot import supports_high_mem
+
         with self._lock:
             target_gpu = str(self._state_data.get("target_gpu") or "A100").upper()
-            high_mem = bool(self._state_data.get("high_mem", False))
-            warm_t4_first = bool(self._state_data.get("warm_t4_first", False))
+            high_mem = bool(self._state_data.get("high_mem", False)) and supports_high_mem(target_gpu)
+            self._state_data["high_mem"] = high_mem
+            self._state_data["effective_high_mem"] = high_mem
+            warm_t4_first = bool(self._state_data.get("warm_t4_first", False)) and target_gpu != "T4"
             fresh_tab = bool(self._state_data.get("fresh_tab", True))
             lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
             hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
-            max_attempts = max(1, int(self._state_data.get("max_attempts") or 30))
+            total_max_attempts = max(1, int(self._total_max_attempts or self._state_data.get("max_attempts") or 30))
+            fallback_gpu = self._state_data.get("fallback_gpu")
+            fallback_after = max(1, int(self._state_data.get("fallback_after") or 3))
+            fallback_switched = bool(self._state_data.get("fallback_switched", False))
+            cmd_max_attempts = (
+                min(total_max_attempts, fallback_after)
+                if (fallback_gpu and not fallback_switched and total_max_attempts > fallback_after)
+                else total_max_attempts
+            )
             attempt = max(0, int(self._state_data.get("attempt") or 0))
             dom_cfg = dict(self._last_dom_config) if isinstance(self._last_dom_config, dict) else None
 
@@ -1885,7 +2129,7 @@ class HostRelayController:
                 warm_t4_first=warm_t4_first,
                 min_interval_sec=lo,
                 max_interval_sec=hi,
-                max_attempts=max_attempts,
+                max_attempts=cmd_max_attempts,
                 dom_config=dom_cfg,
                 attempt_offset=attempt,
                 fresh_tab=fresh_tab,
@@ -1899,9 +2143,9 @@ class HostRelayController:
 
         now_iso_str = _now_iso()
         msg = (
-            f"旧标签页清理完成，已向主机 Chrome 下发全新页面申请 {target_gpu} 指令（第 1/{max_attempts} 轮）..."
+            f"旧标签页清理完成，已向主机 Chrome 下发全新页面申请 {target_gpu} 指令（第 1/{total_max_attempts} 轮）..."
             if attempt == 0
-            else f"随机等待结束，已向主机 Chrome 重新下发第 {attempt + 1}/{max_attempts} 轮申请 {target_gpu} 指令..."
+            else f"随机等待结束，已向主机 Chrome 重新下发第 {attempt + 1}/{total_max_attempts} 轮申请 {target_gpu} 指令..."
         )
         with self._lock:
             self._retry_due_mono = None
@@ -1924,6 +2168,7 @@ class HostRelayController:
             evs = list(self._state_data.get("events") or [])[-14:]
             evs.append({"at": now_iso_str, "state": "dispatched", "attempt": attempt, "message": msg})
             self._state_data["events"] = evs
+        self._sync_watch_status_file()
 
     def _try_auto_adopt_new_gpu(
         self,
@@ -2006,6 +2251,7 @@ class HostRelayController:
 
             with self._lock:
                 desktop_notify = bool(self._state_data.get("desktop_notify", True))
+                drive_mounted_flag = bool(self._state_data.get("drive_mounted_in_page", False))
                 self._connected_since_mono = None
                 self._retry_due_mono = None
                 self._pending_close_tab_cmd_id = None
@@ -2016,7 +2262,12 @@ class HostRelayController:
                     {
                         "active": False,
                         "state": "gpu_acquired",
+                        "acquired": True,
                         "assigned_gpu": acc,
+                        "acquired_session": sess_name,
+                        "acquired_gpu": acc,
+                        "acquired_endpoint": ep,
+                        "drive_mounted": drive_mounted_flag,
                         "adopted_session": sess_name,
                         "adopted_endpoint": ep,
                         "nvidia_smi": smi_info,
@@ -2030,6 +2281,7 @@ class HostRelayController:
                 evs = list(self._state_data.get("events") or [])[-14:]
                 evs.append({"at": acq_at, "state": "gpu_acquired", "attempt": int(self._state_data.get("attempt") or 1), "message": msg})
                 self._state_data["events"] = evs
+            self._sync_watch_status_file()
 
             if self._force_refresh_fn is not None:
                 try:
@@ -2143,7 +2395,11 @@ class HostRelayController:
             if now_m < retry_due or (pending_close_id is not None and not close_acked):
                 try:
                     hs_meta, _ = client.read_host_status(use_etag=not force)
+                    fetch_iso = _now_iso()
                     with self._lock:
+                        self._last_host_status_fetch_mono = now_m
+                        self._last_host_status_fetch_at = fetch_iso
+                        self._state_data["last_host_status_fetch_at"] = fetch_iso
                         self._state_data["host_online"] = bool(hs_meta.get("host_online"))
                         if hs_meta.get("extension_version"):
                             self._state_data["extension_version"] = hs_meta.get("extension_version")
@@ -2196,7 +2452,13 @@ class HostRelayController:
                 self._state_data["last_error"] = _redact(str(exc))
             return self.snapshot()
 
+        fetch_iso = _now_iso()
+        cancel_primary_for_fallback_gpu: str | None = None
+        sync_watch_now = False
         with self._lock:
+            self._last_host_status_fetch_mono = now_m
+            self._last_host_status_fetch_at = fetch_iso
+            self._state_data["last_host_status_fetch_at"] = fetch_iso
             self._state_data["host_online"] = bool(hs.get("host_online"))
             if hs.get("extension_version"):
                 self._state_data["extension_version"] = hs.get("extension_version")
@@ -2214,6 +2476,7 @@ class HostRelayController:
             ):
                 if dm_key in hs:
                     self._state_data[dm_key] = hs.get(dm_key)
+            self._state_data["drive_mounted"] = bool(self._state_data.get("drive_mounted_in_page", False))
             self._state_data["last_error"] = None
 
             active = bool(self._state_data.get("active"))
@@ -2225,9 +2488,12 @@ class HostRelayController:
 
             if active and hs_cmd_id == active_cmd_id:
                 self._state_data["state"] = hs_state
-                self._state_data["attempt"] = int(hs.get("attempt") or self._state_data.get("attempt") or 0)
-                if hs.get("max_attempts"):
-                    self._state_data["max_attempts"] = int(hs["max_attempts"])
+                cur_attempt = int(hs.get("attempt") or self._state_data.get("attempt") or 0)
+                self._state_data["attempt"] = cur_attempt
+                self._state_data["max_attempts"] = max(
+                    int(self._total_max_attempts or 1),
+                    int(hs.get("max_attempts") or 0),
+                )
                 self._state_data["next_wait_sec"] = hs.get("next_wait_sec")
                 self._state_data["next_attempt_at"] = hs.get("next_attempt_at")
                 if hs.get("last_message"):
@@ -2241,9 +2507,51 @@ class HostRelayController:
                 else:
                     self._connected_since_mono = None
 
-                if hs_state in ("needs_human_attention", "cancelled", "exhausted", "error"):
+                # V4.8.0: Automatic fallback_gpu switching after fallback_after consecutive primary misses
+                switched_to_fb = False
+                if (
+                    hs_state in ("waiting_random", "exhausted")
+                    and not self._state_data.get("fallback_switched")
+                    and self._state_data.get("fallback_gpu")
+                ):
+                    self._primary_misses = max(self._primary_misses, cur_attempt)
+                    self._state_data["primary_misses"] = self._primary_misses
+                    fb_after = max(1, int(self._state_data.get("fallback_after") or 3))
+                    total_max = max(1, int(self._total_max_attempts or self._state_data.get("max_attempts") or 30))
+                    if self._primary_misses >= fb_after and cur_attempt < total_max:
+                        prev_gpu_name = str(self._state_data.get("requested_gpu") or target_gpu).upper()
+                        switched_to_fb, fb_note = self._maybe_switch_to_fallback_unlocked(self._primary_misses)
+                        if switched_to_fb:
+                            fb_gpu = str(self._state_data.get("target_gpu") or "").upper()
+                            lo = max(120, int(self._state_data.get("min_interval_sec") or 120))
+                            hi = max(lo + 10, int(self._state_data.get("max_interval_sec") or 180))
+                            raw_wait = float(self._random_fn(float(lo), float(hi)))
+                            wait_sec = round(max(float(lo), min(float(hi), raw_wait)), 1)
+                            self._retry_due_mono = now_m + wait_sec
+                            next_at = (
+                                datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=wait_sec)
+                            ).isoformat()
+                            fb_msg = (
+                                f"{fb_note}，随机等待 {wait_sec:.0f} 秒后开始第 {cur_attempt + 1}/{total_max} 轮申请 {fb_gpu}..."
+                            )
+                            self._state_data.update(
+                                {
+                                    "active": True,
+                                    "state": "waiting_random",
+                                    "next_wait_sec": wait_sec,
+                                    "next_attempt_at": next_at,
+                                    "last_message": fb_msg,
+                                }
+                            )
+                            target_gpu = fb_gpu
+                            sync_watch_now = True
+                            if hs_state == "waiting_random":
+                                cancel_primary_for_fallback_gpu = prev_gpu_name
+
+                if not switched_to_fb and hs_state in ("needs_human_attention", "cancelled", "exhausted", "error"):
                     self._state_data["active"] = False
                     self._connected_since_mono = None
+                    sync_watch_now = True
             elif not active:
                 if hs_state in ("mounting_drive", "drive_mounted", "needs_drive_oauth_click"):
                     if hs.get("last_message"):
@@ -2256,6 +2564,14 @@ class HostRelayController:
                     self._state_data["state"] = hs_state
                     if hs.get("last_message"):
                         self._state_data["last_message"] = hs["last_message"]
+
+        if cancel_primary_for_fallback_gpu and client is not None:
+            try:
+                client.write_command("cancel", gpu=cancel_primary_for_fallback_gpu)
+            except Exception:
+                pass
+        if sync_watch_now:
+            self._sync_watch_status_file()
 
         # Alert user immediately if host Chrome hit login/CAPTCHA gate
         if active and hs_cmd_id == active_cmd_id and hs_state == "needs_human_attention":
@@ -2621,6 +2937,7 @@ class PilotDashboard(Dashboard):
         from colab_pilot_jobs import JobManager, QueueManager
 
         self.root_dir = (root_dir or PROJECT_ROOT).resolve()
+        self.csrf_token = secrets.token_hex(24)
         self.bridge = bridge
         self.watch_status_path = watch_status_path
         self.auth_dir = auth_dir
@@ -2644,6 +2961,7 @@ class PilotDashboard(Dashboard):
             probe_fn=self.probe_session,
             notify_fn=self._desktop_notify_safe,
             force_refresh_fn=self._force_poller_refresh_safe,
+            watch_status_path=self.watch_manager.watch_status_path,
         )
         from colab_pilot import runtime_paths
 
@@ -3045,16 +3363,125 @@ class PilotDashboard(Dashboard):
             return self.host_relay.get_dom_config()
         return super().handle(path, query)
 
+    def _handle_watch_start(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return 400, {"ok": False, "error": "请求体必须为 JSON 对象。"}
+        channel = str(payload.get("channel") or "cli").strip().lower()
+        if channel not in ("cli", "host_chrome", "auto"):
+            return 400, {"ok": False, "error": f"不支持的抢卡通道「{channel}」，仅支持 auto / host_chrome / cli。"}
+
+        if self.poller is not None and hasattr(self.poller, "touch_client"):
+            self.poller.touch_client(wake_if_sleeping=True)
+
+        if channel == "cli":
+            code, res = self.watch_manager.start(payload)
+            if isinstance(res, dict):
+                res.setdefault("channel", "cli")
+            return code, res
+
+        # V4.8.0: Wake from Lazy Sleep & synchronously refresh host_status.json if >25s stale
+        max_age = float(payload.get("refresh_max_age_sec", 25.0))
+        hr_snap = self.host_relay.refresh_if_stale(max_age_sec=max_age)
+        host_online = bool(hr_snap.get("host_online"))
+        gpu = str(payload.get("gpu") or "").strip().upper()
+
+        if channel == "host_chrome":
+            if not host_online and not bool(payload.get("allow_offline", False)):
+                return 503, {
+                    "ok": False,
+                    "channel": "host_chrome",
+                    "reason": "host_offline",
+                    "host_online": False,
+                    "error": "主机真 Chrome 助手当前离线或心跳超时，无法通过 host_chrome 通道开卡。请确认主机 Chrome 已开启并登录主号。",
+                    "host_relay": hr_snap,
+                }
+            if self.host_relay.is_active():
+                return 409, {
+                    "ok": False,
+                    "channel": "host_chrome",
+                    "reason": "host_relay_busy",
+                    "error": "主机 Chrome 通道当前已有正在执行的抢卡任务，请等待其完成或先停止。",
+                    "host_relay": hr_snap,
+                }
+            code, res = self.host_relay.acquire(payload)
+            if isinstance(res, dict):
+                res["channel"] = "host_chrome"
+            return code, res
+
+        # channel == "auto"
+        if host_online:
+            if self.host_relay.is_active():
+                return 409, {
+                    "ok": False,
+                    "channel": "host_chrome",
+                    "reason": "host_relay_busy",
+                    "error": "主机 Chrome 通道当前已有正在执行的抢卡任务，请等待其完成或先停止。",
+                    "host_relay": hr_snap,
+                }
+            code, res = self.host_relay.acquire(payload)
+            if isinstance(res, dict):
+                res["channel"] = "host_chrome"
+            return code, res
+
+        if gpu == "T4":
+            code, res = self.watch_manager.start(payload)
+            if isinstance(res, dict):
+                res["channel"] = "cli"
+                res["auto_fallback_from_host_offline"] = True
+            return code, res
+
+        return 503, {
+            "ok": False,
+            "channel": "auto",
+            "reason": "host_offline",
+            "host_online": False,
+            "error": (
+                f"主机真 Chrome 助手当前离线，付费显卡 {gpu or 'GPU'} 走本机直连 CLI 易受 Google #292 503 限制；"
+                "请先确认主机 Chrome 在线（或显式传 --channel cli 强制直连）。"
+            ),
+            "host_relay": hr_snap,
+        }
+
+    def _handle_watch_stop(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        channel = str((payload or {}).get("channel") or "").strip().lower()
+        watch_run_id = str((payload or {}).get("watch_run_id") or "").strip() or None
+        close_tab = bool((payload or {}).get("close_tab", False))
+        cli_running, _ = self.watch_manager.is_running()
+        if (
+            channel == "host_chrome"
+            or (watch_run_id and self.host_relay.current_run_id() == watch_run_id)
+            or (not channel and not watch_run_id and self.host_relay.is_active() and not cli_running)
+        ):
+            code, res = self.host_relay.cancel(close_tab=close_tab, watch_run_id=watch_run_id)
+            if isinstance(res, dict):
+                res["channel"] = "host_chrome"
+            return code, res
+        code, res = self.watch_manager.stop()
+        if isinstance(res, dict):
+            res["channel"] = "cli"
+        return code, res
+
     def handle_post(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if path == "/api/watch/start":
-            return self.watch_manager.start(payload)
+            return self._handle_watch_start(payload)
         if path == "/api/watch/stop":
-            return self.watch_manager.stop()
+            return self._handle_watch_stop(payload)
         if path == "/api/heartbeat":
             woke = False
             if self.poller is not None and hasattr(self.poller, "touch_client"):
                 woke = self.poller.touch_client(wake_if_sleeping=True)
             return 200, {"ok": True, "woke": woke}
+        if path == "/api/host/refresh":
+            if self.poller is not None and hasattr(self.poller, "touch_client"):
+                self.poller.touch_client(wake_if_sleeping=True)
+            max_age = float(payload.get("max_age_sec", 25.0)) if isinstance(payload, dict) else 25.0
+            force_flag = bool(payload.get("force", False)) if isinstance(payload, dict) else False
+            snap = self.host_relay.refresh_if_stale(max_age_sec=max_age, force=force_flag)
+            return 200, {
+                "ok": True,
+                "host_online": bool(snap.get("host_online")),
+                "host_relay": snap,
+            }
         if path == "/api/sessions/probe":
             return self.probe_session(str(payload.get("session") or ""))
         if path == "/api/sessions/adopt":
@@ -3062,7 +3489,10 @@ class PilotDashboard(Dashboard):
         if path == "/api/host/acquire":
             return self.host_relay.acquire(payload)
         if path == "/api/host/cancel":
-            return self.host_relay.cancel(close_tab=bool(payload.get("close_tab", False)))
+            return self.host_relay.cancel(
+                close_tab=bool(payload.get("close_tab", False)),
+                watch_run_id=str(payload.get("watch_run_id") or "").strip() or None,
+            )
         if path == "/api/host/ping":
             return self.host_relay.ping()
         if path == "/api/host/mount-drive":
@@ -3086,8 +3516,12 @@ class PilotDashboard(Dashboard):
                     entry=str(payload.get("entry") or ""),
                     gpu=str(payload.get("gpu") or "A100"),
                     fallback=payload.get("fallback"),
+                    fallback_after=int(payload.get("fallback_after", 3)),
                     high_mem=bool(payload.get("high_mem", False)),
                     session=payload.get("session"),
+                    channel=str(payload.get("channel") or "auto"),
+                    max_attempts=int(payload.get("max_attempts", 30)),
+                    desktop_notify=bool(payload.get("desktop_notify", False)),
                     drive_dir=payload.get("drive_dir"),
                     gh_repo=payload.get("gh_repo"),
                     gh_token_env=payload.get("gh_token_env"),
@@ -3170,6 +3604,14 @@ class PilotDashboard(Dashboard):
         with self._probe_lock:
             probes_copy = dict(self._probe_cache)
 
+        acquire_lock_snap = None
+        try:
+            from colab_pilot_jobs import AcquireLockManager
+
+            acquire_lock_snap = AcquireLockManager(root_dir=self.root_dir).inspect()
+        except Exception:
+            acquire_lock_snap = None
+
         payload["watcher"] = watcher_snap
         payload["pilot"] = {
             "version": PILOT_VERSION,
@@ -3187,6 +3629,7 @@ class PilotDashboard(Dashboard):
             "jobs": self.job_manager.list_jobs()[:20],
             "job_keepalive": self.job_keepalive.snapshot(),
             "queue": self.queue_manager.list_items(include_done=False)[:20],
+            "acquire_lock": acquire_lock_snap,
             "host_relay": self.host_relay.snapshot(),
         }
         return payload
@@ -3217,6 +3660,14 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
             f"Security policy: colab-pilot monitor must bind to loopback only (127.0.0.1/localhost), got {host!r}"
         )
 
+    server_csrf_token = str(getattr(app, "csrf_token", "") or "").strip()
+    if not server_csrf_token:
+        server_csrf_token = secrets.token_hex(24)
+        try:
+            setattr(app, "csrf_token", server_csrf_token)
+        except Exception:
+            pass
+
     class Handler(BaseHTTPRequestHandler):
         server_version = f"colab-monitor/{MONITOR_VERSION}"
 
@@ -3239,6 +3690,9 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
             req_hdr = (self.headers.get("X-Colab-Pilot-Request") or "").strip()
             if req_hdr != "1":
                 return False, "missing required X-Colab-Pilot-Request header"
+            csrf_hdr = (self.headers.get("X-Colab-Pilot-CSRF") or "").strip()
+            if not csrf_hdr or not hmac.compare_digest(csrf_hdr, server_csrf_token):
+                return False, "missing or invalid X-Colab-Pilot-CSRF header"
             return True, ""
 
         def _send(self, status: int, body: bytes, content_type: str, cache: str = "no-store") -> None:
@@ -3256,8 +3710,13 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 pass
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(_redact_obj(payload), ensure_ascii=False).encode("utf-8")
+        def _send_json(self, status: int, payload: dict[str, Any], *, inject_csrf: bool = False) -> None:
+            safe_payload = _redact_obj(payload)
+            if inject_csrf and isinstance(safe_payload, dict):
+                safe_payload["csrf_token"] = server_csrf_token
+                if isinstance(safe_payload.get("pilot"), dict):
+                    safe_payload["pilot"]["csrf_token"] = server_csrf_token
+            body = json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")
             self._send(status, body, "application/json; charset=utf-8")
 
         def do_GET(self) -> None:
@@ -3272,7 +3731,7 @@ def make_pilot_server(app: Dashboard, host: str, port: int) -> ThreadingHTTPServ
                 return
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
             status, payload = app.handle(url.path, query)
-            self._send_json(status, payload)
+            self._send_json(status, payload, inject_csrf=(url.path == "/api/state" and status == 200))
 
         def do_POST(self) -> None:
             try:

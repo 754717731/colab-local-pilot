@@ -665,8 +665,13 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
     t.start()
     try:
         base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{base}/api/state", timeout=3.0) as resp:
+            init_state = json.loads(resp.read().decode("utf-8"))
+        csrf_tok = init_state["csrf_token"]
+        assert isinstance(csrf_tok, str) and len(csrf_tok) >= 24
 
-        # 1) CSRF: missing custom X-Colab-Pilot-Request header -> 403
+        # 1) CSRF: missing custom X-Colab-Pilot-Request or X-Colab-Pilot-CSRF header -> 403
         st_no_hdr, d_no_hdr = _http_post_json(
             f"{base}/api/watch/start",
             {"gpu": "A100", "dry_run": True},
@@ -674,11 +679,18 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
         )
         assert st_no_hdr == 403, d_no_hdr
 
-        # 2) CSRF: evil external Origin even with header -> 403
+        st_no_csrf, d_no_csrf = _http_post_json(
+            f"{base}/api/watch/start",
+            {"gpu": "A100", "dry_run": True},
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1"},
+        )
+        assert st_no_csrf == 403, d_no_csrf
+
+        # 2) CSRF: evil external Origin even with valid CSRF token -> 403
         st_evil, d_evil = _http_post_json(
             f"{base}/api/watch/start",
             {"gpu": "A100", "dry_run": True},
-            headers={"Origin": "https://evil.example.com", "X-Colab-Pilot-Request": "1"},
+            headers={"Origin": "https://evil.example.com", "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": csrf_tok},
         )
         assert st_evil == 403, d_evil
 
@@ -688,7 +700,6 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
             headers={"Origin": "https://evil.example.com"},
             method="OPTIONS",
         )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with pytest.raises(urllib.error.HTTPError) as opt_exc:
             opener.open(opt_req, timeout=5.0)
         assert opt_exc.value.code == 403
@@ -706,7 +717,7 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
                 "desktop_notify": False,
                 "dry_run": True,
             },
-            headers={"Origin": base, "X-Colab-Pilot-Request": "1"},
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": csrf_tok},
         )
         assert st_ok == 200, d_ok
         assert d_ok["ok"] is True
@@ -737,7 +748,7 @@ def test_monitor_watch_api_csrf_clamping_and_dry_run_closed_loop(tmp_path: Path)
         st_bad, _ = _http_post_json(
             f"{base}/api/watch/start",
             {"gpu": "RTX9999", "dry_run": True},
-            headers={"Origin": base, "X-Colab-Pilot-Request": "1"},
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": csrf_tok},
         )
         assert st_bad == 400
     finally:
@@ -814,7 +825,7 @@ def test_monitor_watch_duplicate_start_guard_and_safe_stop(tmp_path: Path) -> No
     t.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1"}
+        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": app.csrf_token}
 
         # First start succeeds
         st1, d1 = _http_post_json(
@@ -1215,7 +1226,7 @@ def test_monitor_v3_ops_apis_guard_orphan_protection_and_csrf(tmp_path: Path) ->
     t.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1"}
+        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": app.csrf_token}
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         # 1) CSRF must reject POST without custom header on new endpoints
@@ -1468,7 +1479,7 @@ def test_api_watch_start_clamps_high_mem_for_h100_and_preserves_for_a100_fallbac
     t.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1"}
+        hdrs = {"Origin": base, "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": app.csrf_token}
 
         # 1) H100 + high_mem=True -> clamped to high_mem=False & high_mem_clamped=True
         st_h, d_h = _http_post_json(
@@ -3593,6 +3604,765 @@ def test_v47_job_submit_auto_dispatches_host_mount_drive_and_skips_drivemount(tm
     assert rec2["drive_mount_host_remote"] is False
     assert rec2["drive_mount_auto_triggered"] is True
     assert any(c[1] == "drivemount" for c in fallback_cmds)
+
+
+# ---------------------------------------------------------------------------
+# V4.8.0 Tests: Fallback + High-Mem Guard, Lazy Sleep Refresh, LocalMonitorBridge
+# CSRF, Multi-Window PID Lock, watch/acquire --channel auto --json & job submit
+# ---------------------------------------------------------------------------
+
+
+def test_v48_host_relay_fallback_after_high_mem_guard_and_acquired_fields(tmp_path: Path) -> None:
+    import datetime as _dt
+    from types import SimpleNamespace
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    watch_status.parent.mkdir(parents=True, exist_ok=True)
+    sent_commands: list[dict] = []
+    now_clock = [1000.0]
+
+    remote_status: dict = {
+        "host_online": True,
+        "extension_version": "4.7.1",
+        "heartbeat_at": cp.now_iso(),
+        "chrome_ua_short": "Chrome/159 Windows",
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "max_attempts": 10,
+        "target_gpu": None,
+        "drive_mounted_in_page": False,
+        "last_message": "主机待命中",
+        "events": [],
+    }
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-v48-{len(sent_commands) + 1}", "action": action, **kwargs}
+            sent_commands.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_status), False
+
+    class FakeProxy:
+        def __init__(self, tok: str, url: str) -> None:
+            self.token = tok
+            self.url = url
+
+        def expires_at(self):
+            return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=3600)
+
+    cloud_list: list[SimpleNamespace] = []
+
+    ctrl = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: list(cloud_list),
+        adopt_fn=lambda **kw: {
+            "session": f"host-{str(kw.get('gpu', 'l4')).lower()}-abc123",
+            "accelerator": kw.get("gpu", "L4"),
+            "endpoint": kw.get("endpoint"),
+        },
+        probe_fn=lambda s: (
+            200,
+            {"ok": True, "probe": {"gpu_name": "NVIDIA L4", "memory_total_mib": 23034, "memory_used_mib": 120, "utilization_gpu": 0, "raw": "NVIDIA L4, 23034 MiB"}},
+        ),
+        watch_status_path=watch_status,
+        clock=lambda: now_clock[0],
+        random_fn=lambda lo, hi: 135.0,
+    )
+
+    # 1. Start A100 + high_mem=True + fallback=L4 + fallback_after=3
+    code, res = ctrl.acquire(
+        {
+            "gpu": "A100",
+            "fallback": "L4",
+            "fallback_after": 3,
+            "high_mem": True,
+            "max_attempts": 10,
+            "desktop_notify": False,
+            "watch_run_id": "run-v48-fb",
+        }
+    )
+    assert code == 200 and res["ok"] is True
+    assert res["watch_run_id"] == "run-v48-fb"
+    assert sent_commands[0]["action"] == "acquire"
+    assert sent_commands[0]["gpu"] == "A100"
+    assert sent_commands[0]["high_mem"] is True
+    assert sent_commands[0]["max_attempts"] == 3  # Phase-1 capped to fallback_after
+    cmd1 = sent_commands[0]["cmd_id"]
+
+    # 2. Rounds 1 & 2 miss -> still A100
+    remote_status.update({"active_cmd_id": cmd1, "state": "waiting_random", "attempt": 2, "target_gpu": "A100"})
+    snap2 = ctrl.poll_once(force=True)
+    assert snap2["current_target_gpu"] == "A100"
+    assert snap2["fallback_switched"] is False
+    assert snap2["high_mem"] is True
+
+    # 3. Round 3 misses (host hits phase-1 exhausted or waiting_random at attempt=3) -> auto-switch to L4 & strip high_mem!
+    now_clock[0] += 10.0
+    remote_status.update({"active_cmd_id": cmd1, "state": "exhausted", "attempt": 3, "target_gpu": "A100"})
+    snap3 = ctrl.poll_once(force=True)
+    assert snap3["active"] is True
+    assert snap3["state"] == "waiting_random"
+    assert snap3["fallback_switched"] is True
+    assert snap3["current_target_gpu"] == "L4"
+    assert snap3["target_gpu"] == "L4"
+    assert snap3["high_mem"] is False
+    assert snap3["effective_high_mem"] is False
+    assert snap3["high_mem_clamped"] is True
+    assert "主目标 A100 连续缺卡 3 次，第 4 轮起自动切换备选卡 L4" in snap3["last_message"]
+    assert 120.0 <= snap3["next_wait_sec"] <= 180.0
+
+    # 4. Random 135s wait elapses -> dispatches acquire(gpu="L4", high_mem=False, max_attempts=10, attempt_offset=3)
+    now_clock[0] += 140.0
+    snap4 = ctrl.poll_once(force=True)
+    assert snap4["state"] == "dispatched"
+    assert sent_commands[-1]["action"] == "acquire"
+    assert sent_commands[-1]["gpu"] == "L4"
+    assert sent_commands[-1]["high_mem"] is False
+    assert sent_commands[-1]["max_attempts"] == 10
+    assert sent_commands[-1]["attempt_offset"] == 3
+    cmd2 = sent_commands[-1]["cmd_id"]
+
+    # 5. Host connects L4 + mounts Drive in-page -> adopted cleanly & written to host_relay + watch_status.json!
+    now_clock[0] += 10.0
+    remote_status.update(
+        {
+            "active_cmd_id": cmd2,
+            "state": "connected",
+            "attempt": 4,
+            "target_gpu": "L4",
+            "drive_mounted_in_page": True,
+        }
+    )
+    cloud_list.append(
+        SimpleNamespace(
+            endpoint="gpu-l4-s-v48-abc123",
+            accelerator=SimpleNamespace(name="L4", value="L4"),
+            variant=SimpleNamespace(name="GPU", value=1),
+            machine_shape=SimpleNamespace(name="STANDARD", value=0),
+            runtime_proxy_info=FakeProxy("tok-l4-v48", "https://l4-v48.colab.example"),
+        )
+    )
+    snap5 = ctrl.poll_once(force=True)
+    assert snap5["active"] is False
+    assert snap5["state"] == "gpu_acquired"
+    assert snap5["acquired"] is True
+    assert snap5["acquired_session"] == "host-l4-abc123"
+    assert snap5["acquired_gpu"] == "L4"
+    assert snap5["acquired_endpoint"] == "gpu-l4-s-v48-abc123"
+    assert snap5["drive_mounted"] is True
+
+    ws_disk = json.loads(watch_status.read_text(encoding="utf-8"))
+    assert ws_disk["channel"] == "host_chrome"
+    assert ws_disk["watch_run_id"] == "run-v48-fb"
+    assert ws_disk["acquired_session"] == "host-l4-abc123"
+    assert ws_disk["acquired_gpu"] == "L4"
+    assert ws_disk["acquired_endpoint"] == "gpu-l4-s-v48-abc123"
+    assert ws_disk["drive_mounted"] is True
+    assert ws_disk["fallback_switched"] is True
+
+
+def test_v48_lazy_sleep_wake_refresh_and_monitor_bridge_csrf_security(tmp_path: Path) -> None:
+    import threading
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    now_clock = [100.0]
+    read_calls = [0]
+    remote_online = [False]
+    sent_cmds: list[dict] = []
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-ls-{len(sent_cmds) + 1}", "action": action, **kwargs}
+            sent_cmds.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            read_calls[0] += 1
+            return {
+                "host_online": remote_online[0],
+                "extension_version": "4.7.1",
+                "heartbeat_at": cp.now_iso() if remote_online[0] else None,
+                "state": "idle",
+                "events": [],
+            }, False
+
+    hr = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: [],
+        watch_status_path=watch_status,
+        clock=lambda: now_clock[0],
+    )
+    # Initial poll while host is offline at t=100
+    snap0 = hr.poll_once(force=True)
+    assert snap0["host_online"] is False
+    assert read_calls[0] == 1
+
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        host_relay=hr,
+        root_dir=root,
+    )
+
+    port = _free_local_port()
+    server = cpm.make_pilot_server(app, "127.0.0.1", port)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        bridge = cp.LocalMonitorBridge(port=port, root_dir=root, auto_start=False)
+
+        # 1) GET /api/state exposes csrf_token with NO Access-Control-Allow-Origin header
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{base}/api/state", timeout=5.0) as resp:
+            assert resp.headers.get("Access-Control-Allow-Origin") is None
+            st_data = json.loads(resp.read().decode("utf-8"))
+        csrf = st_data["csrf_token"]
+        assert csrf == app.csrf_token
+
+        # 2) Strict CSRF: missing X-Colab-Pilot-CSRF or wrong token or evil Origin -> 403
+        st_no_csrf, _ = _http_post_json(
+            f"{base}/api/host/refresh",
+            {},
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1"},
+        )
+        assert st_no_csrf == 403
+        st_bad_csrf, _ = _http_post_json(
+            f"{base}/api/host/refresh",
+            {},
+            headers={"Origin": base, "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": "wrong-token"},
+        )
+        assert st_bad_csrf == 403
+        st_evil_org, _ = _http_post_json(
+            f"{base}/api/host/refresh",
+            {},
+            headers={"Origin": "https://evil.test", "X-Colab-Pilot-Request": "1", "X-Colab-Pilot-CSRF": csrf},
+        )
+        assert st_evil_org == 403
+
+        # 3) Simulate 180s Lazy Sleep gap where host came online while :8765 was sleeping!
+        remote_online[0] = True
+        now_clock[0] += 200.0  # > 25s stale!
+        # Without refresh, in-memory snapshot was still False; calling POST /api/watch/start channel="auto"
+        # MUST immediately synchronously refresh host_status.json and see host_online == True!
+        c_start, d_start = bridge.start_watch(
+            {
+                "channel": "auto",
+                "gpu": "A100",
+                "fallback": "L4",
+                "fallback_after": 3,
+                "watch_run_id": "run-lazy-wake",
+                "desktop_notify": False,
+            }
+        )
+        assert c_start == 200, d_start
+        assert d_start["ok"] is True
+        assert d_start["channel"] == "host_chrome"
+        assert read_calls[0] >= 2  # Synchronously refreshed!
+
+        # 4) Bridge can legally call POST /api/host/mount-drive & POST /api/watch/stop with CSRF token
+        c_md, d_md = bridge.mount_drive({})
+        assert c_md == 200 and d_md["ok"] is True
+        c_stop, d_stop = bridge.stop_watch(channel="host_chrome", watch_run_id="run-lazy-wake")
+        assert c_stop == 200 and d_stop["ok"] is True
+        assert hr.is_active() is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3.0)
+
+
+def test_v48_acquire_lock_zombie_self_heal_and_contention_wait(tmp_path: Path) -> None:
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    alive_pids: set[int] = {os.getpid(), 424242}
+    sim_clock = [0.0]
+    logs: list[str] = []
+
+    def fake_sleep(sec: float) -> None:
+        sim_clock[0] += float(sec)
+        # Release contention after 2nd sleep tick
+        if sim_clock[0] >= 4.0:
+            alive_pids.discard(424242)
+
+    lm = cpj.AcquireLockManager(
+        root_dir=root,
+        pid_alive_fn=lambda pid: pid in alive_pids,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: sim_clock[0],
+    )
+
+    # 1) Plant a zombie lock with dead PID 999999 -> auto-cleaned and immediately taken over!
+    cp.write_json_atomic(
+        lm.lock_file,
+        {
+            "lock_id": "lock-zombie-1",
+            "pid": 999999,
+            "started_at": cp.now_iso(),
+            "workspace": str(root),
+            "project": "dead_proj",
+            "target_gpu": "A100",
+        },
+    )
+    r1 = lm.acquire(target_gpu="A100", project="win1", wait_queue=False, log_fn=logs.append)
+    assert r1["acquired"] is True
+    assert r1["cleared_stale"] is True
+    assert r1["stale_holder"]["pid"] == 999999
+    assert lm.release(r1["lock_id"]) is True
+    assert not lm.lock_file.exists()
+
+    # 2) Live holder PID 424242: wait_queue=False immediately returns busy!
+    cp.write_json_atomic(
+        lm.lock_file,
+        {
+            "lock_id": "lock-live-other",
+            "pid": 424242,
+            "started_at": cp.now_iso(),
+            "workspace": str(root),
+            "project": "other_window",
+            "target_gpu": "H100",
+        },
+    )
+    r_busy = lm.acquire(target_gpu="A100", project="win2", wait_queue=False)
+    assert r_busy["acquired"] is False
+    assert r_busy["reason"] == "acquire_lock_busy"
+    assert r_busy["holder"]["pid"] == 424242
+
+    # 3) Live holder with wait_queue=True waits politely and takes over once holder exits!
+    r_wait = lm.acquire(
+        target_gpu="A100",
+        project="win2",
+        wait_queue=True,
+        poll_interval_sec=2.0,
+        progress_interval_sec=0.0,
+        log_fn=logs.append,
+    )
+    assert r_wait["acquired"] is True
+    assert r_wait["cleared_stale"] is True
+    assert any("排队等待抢卡锁" in ln for ln in logs)
+    assert lm.release(r_wait["lock_id"]) is True
+
+
+def test_v48_watch_acquire_channel_auto_host_chrome_closed_loop_and_ctrl_c_cleanup(tmp_path: Path) -> None:
+    import datetime as _dt
+    import threading
+    from types import SimpleNamespace
+    import colab_pilot_jobs as cpj
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    remote_status: dict = {
+        "host_online": True,
+        "extension_version": "4.7.1",
+        "heartbeat_at": cp.now_iso(),
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "drive_mounted_in_page": True,
+        "events": [],
+    }
+    sent_cmds: list[dict] = []
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-e2e-{len(sent_cmds) + 1}", "action": action, **kwargs}
+            sent_cmds.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_status), False
+
+    class FakeProxy:
+        token = "tok-a100-e2e"
+        url = "https://a100-e2e.colab.example"
+
+        def expires_at(self):
+            return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=3600)
+
+    cloud_list: list[SimpleNamespace] = []
+    hr = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: list(cloud_list),
+        adopt_fn=lambda **kw: {"session": "host-a100-e2e999", "accelerator": "A100", "endpoint": kw.get("endpoint")},
+        watch_status_path=watch_status,
+    )
+    app = cpm.PilotDashboard(
+        poller=None,
+        sessions_path=str(sessions_file),
+        history_dir=str(history_dir),
+        log_files=[],
+        log_dirs=[str(watch_status.parent)],
+        usage_log=cpm.UsageLog(str(usage_log_file)),
+        auth=None,
+        watch_status_path=watch_status,
+        auth_dir=root / "_runtime" / "auth",
+        runtime_dir=root / "_runtime",
+        host_relay=hr,
+        root_dir=root,
+    )
+
+    port = _free_local_port()
+    server = cpm.make_pilot_server(app, "127.0.0.1", port)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        bridge = cp.LocalMonitorBridge(port=port, root_dir=root, auto_start=False)
+        lm = cpj.AcquireLockManager(root_dir=root)
+        poll_ticks = [0]
+
+        def advance_sim(_sec: float) -> None:
+            poll_ticks[0] += 1
+            if poll_ticks[0] == 1:
+                # Simulate host Chrome connecting A100 + mounting Drive, then :8765 poll adopts it
+                remote_status.update(
+                    {
+                        "active_cmd_id": sent_cmds[-1]["cmd_id"],
+                        "state": "connected",
+                        "attempt": 1,
+                        "target_gpu": "A100",
+                        "drive_mounted_in_page": True,
+                    }
+                )
+                cloud_list.append(
+                    SimpleNamespace(
+                        endpoint="gpu-a100-s-e2e999",
+                        accelerator=SimpleNamespace(name="A100", value="A100"),
+                        variant=SimpleNamespace(name="GPU", value=1),
+                        machine_shape=SimpleNamespace(name="HIGH_RAM", value=1),
+                        runtime_proxy_info=FakeProxy(),
+                    )
+                )
+                hr.poll_once(force=True)
+
+        logs: list[str] = []
+        res = cp.acquire_gpu_via_channel(
+            gpu="A100",
+            fallback="L4",
+            fallback_after=3,
+            high_mem=True,
+            channel="auto",
+            desktop_notify=False,
+            root_dir=root,
+            bridge=bridge,
+            lock_manager=lm,
+            poll_interval_sec=0.05,
+            sleep_fn=advance_sim,
+            log_fn=logs.append,
+        )
+        assert res["ok"] is True, res
+        assert res["channel"] == "host_chrome"
+        assert res["session"] == "host-a100-e2e999"
+        assert res["gpu"] == "A100"
+        assert res["endpoint"] == "gpu-a100-s-e2e999"
+        assert res["drive_mounted"] is True
+        assert not lm.lock_file.exists(), "Acquire lock must be released after acquisition"
+
+        # Case 2: Ctrl-C interrupt before acquisition -> auto-stops host_relay & releases lock!
+        cloud_list.clear()
+        remote_status.update({"active_cmd_id": None, "state": "idle", "attempt": 0})
+
+        def raise_ctrl_c(_sec: float) -> None:
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            cp.acquire_gpu_via_channel(
+                gpu="A100",
+                channel="host_chrome",
+                desktop_notify=False,
+                root_dir=root,
+                bridge=bridge,
+                lock_manager=lm,
+                poll_interval_sec=0.05,
+                sleep_fn=raise_ctrl_c,
+                log_fn=logs.append,
+            )
+        assert hr.is_active() is False, "Ctrl-C must send /api/watch/stop to cancel in-flight host_chrome acquire"
+        assert hr.snapshot()["state"] == "cancelled"
+        assert not lm.lock_file.exists(), "Ctrl-C must release acquire_lock.json"
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=3.0)
+
+
+def test_v48_job_submit_preflight_first_then_host_chrome_acquire_drive_and_launch(tmp_path: Path) -> None:
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "v48_full_auto_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('v48-one-stop')\n", encoding="utf-8")
+
+    acquire_calls: list[dict] = []
+
+    def fake_acquire(**kwargs):
+        acquire_calls.append(dict(kwargs))
+        return {
+            "ok": True,
+            "channel": "host_chrome",
+            "session": "host-a100-auto48",
+            "gpu": "A100",
+            "endpoint": "gpu-a100-s-auto48",
+            "drive_mounted": True,
+        }
+
+    runner_cmds: list[list[str]] = []
+
+    def fake_runner(cmd, *, env, input_text=None, timeout=None):
+        runner_cmds.append(list(cmd))
+        sub = cmd[1]
+        if sub == "new":
+            raise AssertionError("MUST NOT call colab new when host_chrome acquire succeeds!")
+        if sub == "exec" and input_text and "wait_max = 20.0" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"mounted": true, "cleaned_empty": false, "waited_sec": 0.1, "checks": 1, "auto_mounted": false}\n', stderr="")
+        if sub == "exec" and input_text and "_mount_verified.json" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/v48_full_auto_proj/_mount_verified.json"}\n', stderr="")
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 8848, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm = cpj.JobManager(root_dir=root, runner_fn=fake_runner, acquire_fn=fake_acquire)
+
+    # Case 1: Preflight fail-fast -> missing entry script fails IMMEDIATELY without ever acquiring a GPU!
+    with pytest.raises(FileNotFoundError):
+        jm.submit(
+            code_dir=proj,
+            entry="does_not_exist.py",
+            gpu="A100",
+            fallback="L4",
+            channel="auto",
+            dry_run=False,
+        )
+    assert len(acquire_calls) == 0, "Preflight MUST fail before attempting GPU acquisition!"
+    assert len(runner_cmds) == 0
+
+    # Case 2: Valid project, no --session -> preflight -> host_chrome acquire -> upload -> Drive gate -> detached daemon!
+    rec = jm.submit(
+        code_dir=proj,
+        entry="train.py",
+        gpu="A100",
+        fallback="L4",
+        fallback_after=4,
+        high_mem=True,
+        channel="auto",
+        max_attempts=20,
+        desktop_notify=False,
+        auto_stop=True,
+        dry_run=False,
+    )
+    assert len(acquire_calls) == 1
+    assert acquire_calls[0]["gpu"] == "A100"
+    assert acquire_calls[0]["fallback"] == "L4"
+    assert acquire_calls[0]["fallback_after"] == 4
+    assert acquire_calls[0]["channel"] == "auto"
+    assert acquire_calls[0]["desktop_notify"] is False
+
+    assert rec["state"] == "running"
+    assert rec["session"] == "host-a100-auto48"
+    assert rec["endpoint"] == "gpu-a100-s-auto48"
+    assert rec["acquire_channel"] == "host_chrome"
+    assert rec["host_drive_mounted_hint"] is True
+    assert rec["drive_mount_verified"] is True
+    assert rec["detached_pid"] == 8848
+    assert rec["auto_stop"] is True
+    assert any(c[1] == "upload" and "host-a100-auto48" in c for c in runner_cmds)
+
+
+def test_v48_local_monitor_bridge_auto_starts_daemon_and_host_relay_downgrade_fallback(tmp_path: Path) -> None:
+    import datetime as _dt
+    import threading
+    from types import SimpleNamespace
+    import colab_pilot_monitor as cpm
+
+    root = _make_isolated_tmp_root(tmp_path)
+    watch_status = root / "_runtime" / "logs" / "watch_status.json"
+    sessions_file = root / "_runtime" / "home" / ".config" / "colab-cli" / "sessions.json"
+    history_dir = root / "_runtime" / "home" / ".config" / "colab-cli" / "history"
+    usage_log_file = root / "_runtime" / "home" / ".config" / "colab-monitor" / "usage.jsonl"
+    for p in (watch_status.parent, sessions_file.parent, history_dir, usage_log_file.parent):
+        p.mkdir(parents=True, exist_ok=True)
+
+    # Part 1: LocalMonitorBridge.ensure_online() auto-starts server via launch_daemon_fn when offline!
+    port = _free_local_port()
+    server_holder: list[Any] = []
+    thread_holder: list[threading.Thread] = []
+    launched_count = [0]
+
+    def fake_launch(_host: str, _port: int, _paths: dict, _env: dict) -> None:
+        launched_count[0] += 1
+        app = cpm.PilotDashboard(
+            poller=None,
+            sessions_path=str(sessions_file),
+            history_dir=str(history_dir),
+            log_files=[],
+            log_dirs=[str(watch_status.parent)],
+            usage_log=cpm.UsageLog(str(usage_log_file)),
+            auth=None,
+            watch_status_path=watch_status,
+            auth_dir=root / "_runtime" / "auth",
+            runtime_dir=root / "_runtime",
+            root_dir=root,
+        )
+        srv = cpm.make_pilot_server(app, "127.0.0.1", _port)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        server_holder.append(srv)
+        thread_holder.append(th)
+
+    try:
+        bridge = cp.LocalMonitorBridge(
+            port=port,
+            root_dir=root,
+            auto_start=True,
+            startup_timeout_sec=5.0,
+            launch_daemon_fn=fake_launch,
+        )
+        st = bridge.ensure_online(timeout=5.0)
+        assert launched_count[0] == 1
+        assert isinstance(st.get("csrf_token"), str) and len(st["csrf_token"]) >= 24
+        assert bridge._csrf_token == st["csrf_token"]
+    finally:
+        for srv in server_holder:
+            srv.shutdown()
+            srv.server_close()
+        for th in thread_holder:
+            th.join(timeout=3.0)
+
+    # Part 2: HostRelayController downgrade stop-loss hitting fallback_after switches A100 -> L4 & strips high_mem!
+    sent_cmds: list[dict] = []
+    now_clock = [500.0]
+    remote_status: dict = {
+        "host_online": True,
+        "extension_version": "4.7.1",
+        "heartbeat_at": cp.now_iso(),
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "events": [],
+    }
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def write_command(self, action, **kwargs):
+            cmd = {"cmd_id": f"cmd-dg-{len(sent_cmds) + 1}", "action": action, **kwargs}
+            sent_cmds.append(cmd)
+            return cmd
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_status), False
+
+    class FakeProxy:
+        token = "tok-dg"
+        url = "https://dg.colab.example"
+
+        def expires_at(self):
+            return _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=3600)
+
+    cloud_list: list[SimpleNamespace] = []
+
+    def fake_unassign(ep: str) -> dict:
+        cloud_list[:] = [x for x in cloud_list if x.endpoint != ep]
+        return {"ok": True, "endpoint": ep}
+
+    ctrl = cpm.HostRelayController(
+        root_dir=root,
+        relay_client=FakeRelayClient(),
+        list_assignments_fn=lambda: list(cloud_list),
+        adopt_fn=lambda **kw: {"session": "host-l4-dgok", "accelerator": kw.get("gpu", "L4"), "endpoint": kw.get("endpoint")},
+        unassign_fn=fake_unassign,
+        watch_status_path=watch_status,
+        clock=lambda: now_clock[0],
+        random_fn=lambda lo, hi: 130.0,
+    )
+    code, res = ctrl.acquire({"gpu": "A100", "fallback": "L4", "fallback_after": 2, "high_mem": True, "max_attempts": 6})
+    assert code == 200 and res["ok"] is True
+
+    # Two consecutive CPU downgrades -> switches to L4 (high_mem=False) on 2nd miss!
+    for idx in (1, 2):
+        remote_status.update({"active_cmd_id": sent_cmds[-1]["cmd_id"], "state": "connected", "attempt": idx})
+        cloud_list.append(
+            SimpleNamespace(
+                endpoint=f"m-s-cpu-{idx}",
+                accelerator=SimpleNamespace(name="NONE", value="NONE"),
+                variant=SimpleNamespace(name="DEFAULT", value=0),
+                machine_shape=SimpleNamespace(name="STANDARD", value=0),
+                runtime_proxy_info=FakeProxy(),
+            )
+        )
+        snap = ctrl.poll_once(force=True)
+        assert snap["state"] == "downgrade_rejected"
+        if idx == 1:
+            assert snap["fallback_switched"] is False
+        else:
+            assert snap["fallback_switched"] is True
+            assert snap["current_target_gpu"] == "L4"
+            assert snap["high_mem"] is False
+            assert snap["high_mem_clamped"] is True
+            assert "主目标 A100 连续缺卡 2 次，第 3 轮起自动切换备选卡 L4" in snap["last_message"]
+        now_clock[0] += 135.0
+        snap_next = ctrl.poll_once(force=True)
+        assert snap_next["state"] == "dispatched"
+
+    assert sent_cmds[-1]["action"] == "acquire"
+    assert sent_cmds[-1]["gpu"] == "L4"
+    assert sent_cmds[-1]["high_mem"] is False
+
+
 
 
 
