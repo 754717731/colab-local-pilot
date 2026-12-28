@@ -323,13 +323,18 @@ async function runTests() {
     try {
       const deletedPinned = "https://colab.research.google.com/drive/1DeletedPinnedNotebook404?hl=en";
       const freshCreatedDriveUrl = "https://colab.research.google.com/drive/1FreshHealedNotebook2026ABC?hl=en";
-      let msgCalls = 0;
+      let connectMsgCalls = 0;
+      let mountMsgCalls = 0;
 
       const env = createChromeEnv({
-        runningVersion: "4.6.0",
-        diskVersion: "4.6.0",
+        runningVersion: "4.7.0",
+        diskVersion: "4.7.0",
         sendMessageHandler: async (tabId, msg, tab) => {
-          msgCalls += 1;
+          if (msg.type === "PILOT_MOUNT_DRIVE") {
+            mountMsgCalls += 1;
+            return { ok: true, mounted: true, already: false, saved: true, reason: "drive_mounted" };
+          }
+          connectMsgCalls += 1;
           if (String(tab?.url || "").includes("1DeletedPinnedNotebook404")) {
             return { ok: false, reason: "notebook_not_found", message: "404 Notebook not found" };
           }
@@ -358,24 +363,117 @@ async function runTests() {
 
       await bg.executeAcquireStep(cfg, st, { fromWarmAlarm: false });
 
-      assert.strictEqual(msgCalls, 2, "Must try pinned notebook once, hit 404, then self-heal via #create=true");
+      assert.strictEqual(connectMsgCalls, 2, "Must try pinned notebook once, hit 404, then self-heal via #create=true");
+      assert.strictEqual(mountMsgCalls, 1, "V4.7 must automatically invoke PILOT_MOUNT_DRIVE after GPU connects!");
       assert.strictEqual(env.createdTabs.length, 2);
       assert.strictEqual(env.createdTabs[0].url, deletedPinned, "First tab must try pinned_notebook_url");
       assert.strictEqual(env.createdTabs[1].url, bg.COLAB_CREATE_URL, "Second tab must fall back to #create=true");
       assert.strictEqual(st.state, "connected");
       assert.strictEqual(st.attempt, 1, "In-place 404 self-heal must not double-count attempt");
       assert.strictEqual(st.pinnedNotebookUrl, freshCreatedDriveUrl, "Must capture newly created /drive/<NEW_ID>?hl=en");
-      assert.strictEqual(
-        env.statusPushes[env.statusPushes.length - 1].pinned_notebook_url,
-        freshCreatedDriveUrl
-      );
-      console.log("PASS [7/7]: V4.6 404 / Notebook not found auto-clears pinned URL, falls back to #create=true, and re-pins new ID");
+      const lastPush = env.statusPushes[env.statusPushes.length - 1];
+      assert.strictEqual(lastPush.pinned_notebook_url, freshCreatedDriveUrl);
+      assert.strictEqual(lastPush.drive_mount_attempted, true);
+      assert.strictEqual(lastPush.drive_mounted_in_page, true);
+      assert.strictEqual(lastPush.drive_mount_saved, true);
+      console.log("PASS [7/9]: V4.6/4.7 404 self-heal re-pins new ID & auto-mounts Drive right after GPU connects");
     } finally {
       globalThis.setTimeout = realSetTimeout;
     }
   }
 
-  console.log("ALL 7 HOST CHROME V4.6 BACKGROUND OTA, PINNED AUTO-MOUNT NOTEBOOK & SELF-HEALING TESTS PASSED!");
+  // Test 8 (V4.7): Standalone `action: "mount_drive"` operates strictly on existing open live Colab tab
+  // (NEVER creates/reloads/closes any tab!) and reports `drive_mounted` + `drive_mounted_in_page: true`.
+  {
+    const liveUrl = "https://colab.research.google.com/drive/1307ReIbTsOV7P4rV5ivKv_oBW00AT1l5?hl=en";
+    const sentMsgs = [];
+    const env = createChromeEnv({
+      runningVersion: "4.7.0",
+      diskVersion: "4.7.0",
+      sendMessageHandler: async (tabId, msg) => {
+        sentMsgs.push({ tabId, msg });
+        return {
+          ok: true,
+          mounted: true,
+          already: false,
+          saved: true,
+          reason: "drive_mounted",
+          message: "已在 Colab 页内全自动挂载 Google Drive 并保存笔记！",
+        };
+      },
+    });
+    bg._resetTestState();
+    env.liveTabs.set(88, { id: 88, url: liveUrl, status: "complete", active: true });
+    const cfg = {
+      repo: "754717731/neumann-a100-sync",
+      branch: "pilot-host-relay",
+      token: "github_pat_fake_test_token_12345678901234567890",
+      relay_secret: "secret_test_value_0123456789abcdef",
+    };
+    const st = { ...bg.defaultState(), state: "idle", pinnedNotebookUrl: liveUrl };
+    const cmd = {
+      cmd_id: "cmd-mount-v47-1",
+      action: "mount_drive",
+      gpu: "L4",
+      issued_at: new Date().toISOString(),
+    };
+    await bg.executeMountDriveOnOpenTab(cfg, st, cmd);
+
+    assert.strictEqual(env.createdTabs.length, 0, "CRITICAL: mount_drive MUST NEVER open a new tab!");
+    assert.strictEqual(env.removedTabIds.length, 0, "CRITICAL: mount_drive MUST NEVER close the live GPU tab!");
+    assert.strictEqual(env.reloadedTabIds.length, 0, "CRITICAL: mount_drive MUST NEVER reload the live GPU tab!");
+    assert.strictEqual(sentMsgs.length, 1);
+    assert.strictEqual(sentMsgs[0].tabId, 88);
+    assert.strictEqual(sentMsgs[0].msg.type, "PILOT_MOUNT_DRIVE");
+    assert.strictEqual(st.state, "drive_mounted");
+    const lastPush = env.statusPushes[env.statusPushes.length - 1];
+    assert.strictEqual(lastPush.state, "drive_mounted");
+    assert.strictEqual(lastPush.drive_mount_attempted, true);
+    assert.strictEqual(lastPush.drive_mounted_in_page, true);
+    assert.strictEqual(lastPush.drive_mount_saved, true);
+    assert.strictEqual(bg.canAutoReloadNow(st), true, "drive_mounted must remain OTA-reload-safe");
+    console.log("PASS [8/9]: V4.7 standalone mount_drive mounts on existing live tab with ZERO tab disruption");
+  }
+
+  // Test 9 (V4.7): Standalone `action: "mount_drive"` reports `needs_drive_oauth_click` cleanly when OAuth popup needs user click
+  {
+    const liveUrl = "https://colab.research.google.com/drive/1307ReIbTsOV7P4rV5ivKv_oBW00AT1l5?hl=en";
+    const env = createChromeEnv({
+      runningVersion: "4.7.0",
+      diskVersion: "4.7.0",
+      sendMessageHandler: async () => ({
+        ok: false,
+        mounted: false,
+        clickedMountBtn: true,
+        clickedConnectDialog: true,
+        saved: false,
+        reason: "needs_drive_oauth_click",
+        message: "25s 内未自动完成，请人工在外部授权窗点一下允许",
+      }),
+    });
+    bg._resetTestState();
+    env.liveTabs.set(89, { id: 89, url: liveUrl, status: "complete", active: true });
+    const cfg = {
+      repo: "754717731/neumann-a100-sync",
+      branch: "pilot-host-relay",
+      token: "github_pat_fake_test_token_12345678901234567890",
+      relay_secret: "secret_test_value_0123456789abcdef",
+    };
+    const st = { ...bg.defaultState(), state: "idle", controlledTabId: 89, pinnedNotebookUrl: liveUrl };
+    await bg.executeMountDriveOnOpenTab(cfg, st, { cmd_id: "cmd-mount-oauth", action: "mount_drive", gpu: "L4" });
+
+    assert.strictEqual(env.createdTabs.length, 0);
+    assert.strictEqual(env.removedTabIds.length, 0);
+    assert.strictEqual(st.state, "needs_drive_oauth_click");
+    const lastPush = env.statusPushes[env.statusPushes.length - 1];
+    assert.strictEqual(lastPush.state, "needs_drive_oauth_click");
+    assert.strictEqual(lastPush.drive_mount_attempted, true);
+    assert.strictEqual(lastPush.drive_mounted_in_page, false);
+    assert.strictEqual(lastPush.drive_mount_reason, "needs_drive_oauth_click");
+    console.log("PASS [9/9]: V4.7 standalone mount_drive reports needs_drive_oauth_click cleanly on external OAuth gate");
+  }
+
+  console.log("ALL 9 HOST CHROME V4.7 BACKGROUND OTA, PINNED AUTO-MOUNT NOTEBOOK, SELF-HEAL & REMOTE MOUNT_DRIVE TESTS PASSED!");
 }
 
 runTests().catch((err) => {

@@ -1369,6 +1369,11 @@ class HostRelayController:
             "chrome_ua_short": None,
             "pinned_notebook_url": None,
             "pinned_notebook_short": None,
+            "drive_mount_attempted": False,
+            "drive_mounted_in_page": False,
+            "drive_mount_reason": None,
+            "drive_mount_saved": False,
+            "drive_mount_at": None,
             "last_message": "等待主机 Chrome 助手上线心跳（闲时对 Google 零请求）。",
             "events": [],
             "adopted_session": None,
@@ -1717,6 +1722,37 @@ class HostRelayController:
             return 200, {"ok": True, "cmd_id": cmd["cmd_id"], "host_relay": self.snapshot()}
         except Exception as exc:
             return 502, {"ok": False, "error": f"发送心跳自检失败：{_redact(str(exc))}"}
+
+    def mount_drive(self, params: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        """Dispatch remote ``action='mount_drive'`` to host Chrome's already-open Colab tab (zero tab disruption)."""
+        from colab_pilot_relay import load_dom_config, sanitize_dom_config
+
+        client = self._get_client(auto_init=False)
+        if client is None:
+            return 400, {"ok": False, "error": "尚未初始化主机中继配置。"}
+        base_dom = load_dom_config(self.root_dir)
+        override_dom = params.get("dom_config") if isinstance(params, dict) else None
+        eff_dom = sanitize_dom_config({**base_dom, **override_dom}) if isinstance(override_dom, dict) else base_dom
+        try:
+            cmd = client.write_command(
+                "mount_drive",
+                gpu=self._state_data.get("target_gpu") or "A100",
+                dom_config=eff_dom,
+            )
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"向主机 Chrome 发送远程挂盘指令失败：{_redact(str(exc))}"}
+
+        now = _now_iso()
+        msg = f"已向主机 Chrome 发送页内自动挂盘指令（mount_drive / {cmd['cmd_id']}），绝不重开标签页或影响在线显卡..."
+        with self._lock:
+            self._state_data["active_cmd_id"] = cmd["cmd_id"]
+            self._state_data["drive_mount_attempted"] = True
+            self._state_data["last_message"] = msg
+            evs = list(self._state_data.get("events") or [])[-14:]
+            evs.append({"at": now, "state": "mounting_drive", "attempt": int(self._state_data.get("attempt") or 0), "message": msg})
+            self._state_data["events"] = evs
+        self._wake_event.set()
+        return 200, {"ok": True, "cmd_id": cmd["cmd_id"], "host_relay": self.snapshot()}
 
     def _unassign_bad_endpoint_safe(self, endpoint: str) -> tuple[bool, str | None]:
         """Unassign a newly allocated wrong/CPU endpoint ONLY (100% protects baseline_endpoints)."""
@@ -2169,6 +2205,15 @@ class HostRelayController:
             if "pinned_notebook_url" in hs:
                 self._state_data["pinned_notebook_url"] = hs.get("pinned_notebook_url")
                 self._state_data["pinned_notebook_short"] = hs.get("pinned_notebook_short")
+            for dm_key in (
+                "drive_mount_attempted",
+                "drive_mounted_in_page",
+                "drive_mount_reason",
+                "drive_mount_saved",
+                "drive_mount_at",
+            ):
+                if dm_key in hs:
+                    self._state_data[dm_key] = hs.get(dm_key)
             self._state_data["last_error"] = None
 
             active = bool(self._state_data.get("active"))
@@ -2200,7 +2245,14 @@ class HostRelayController:
                     self._state_data["active"] = False
                     self._connected_since_mono = None
             elif not active:
-                if hs_state in ("idle", "needs_human_attention") and self._state_data.get("state") != "gpu_acquired":
+                if hs_state in ("mounting_drive", "drive_mounted", "needs_drive_oauth_click"):
+                    if hs.get("last_message"):
+                        self._state_data["last_message"] = hs["last_message"]
+                    if isinstance(hs.get("events"), list) and hs["events"]:
+                        self._state_data["events"] = hs["events"][-15:]
+                    if self._state_data.get("state") != "gpu_acquired":
+                        self._state_data["state"] = hs_state
+                elif hs_state in ("idle", "needs_human_attention") and self._state_data.get("state") != "gpu_acquired":
                     self._state_data["state"] = hs_state
                     if hs.get("last_message"):
                         self._state_data["last_message"] = hs["last_message"]
@@ -3013,6 +3065,8 @@ class PilotDashboard(Dashboard):
             return self.host_relay.cancel(close_tab=bool(payload.get("close_tab", False)))
         if path == "/api/host/ping":
             return self.host_relay.ping()
+        if path == "/api/host/mount-drive":
+            return self.host_relay.mount_drive(payload)
         if path == "/api/host/dom-config":
             return self.host_relay.update_dom_config(payload)
         if path == "/api/host/publish-ota":

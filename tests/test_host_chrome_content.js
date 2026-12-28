@@ -743,10 +743,191 @@ async function runTests() {
       href: "https://colab.research.google.com/drive/1ValidNotebookID1234567?hl=en",
     });
     assert.strictEqual(nfNormal.notFound, false, "Normal loaded Colab toolbar must NEVER false-positive on 404 check");
-    console.log("PASS [14/14]: V4.6 detects deleted pinned notebook (404 / Notebook not found) with 0 false positives");
+    console.log("PASS [14/17]: V4.6 detects deleted pinned notebook (404 / Notebook not found) with 0 false positives");
   }
 
-  console.log("ALL 14 HOST CHROME V4.6 SHADOW-DOM, MWC RADIO, CLOSURE, BACKEND & 404 SELF-HEAL TESTS PASSED!");
+  // Test 15 (V4.7): Full in-page auto Drive mount: Files sidebar -> .mount-drive-button -> Connect to Google Drive -> File -> Save!
+  {
+    const doc = new FakeDoc();
+    const leftPane = new FakeEl("colab-left-pane", { class: "" });
+    const filesBtn = new FakeEl("md-icon-button", { command: "show-files", "data-aria-label": "Files", title: "Files" });
+    const filesShadow = filesBtn.attachFakeShadow();
+    const filesInnerBtn = new FakeEl("button", { id: "button", "aria-label": "Files" });
+    filesShadow.append(filesInnerBtn);
+
+    const filesPanel = new FakeEl("div", { class: "files-panel", style: { display: "none" } });
+    const mountBtn = new FakeEl("md-icon-button", {
+      class: "mount-drive-button",
+      title: "Mount Drive",
+      "aria-label": "Mount Drive",
+    });
+    const mountShadow = mountBtn.attachFakeShadow();
+    const mountInnerBtn = new FakeEl("button", { id: "button", "aria-label": "Mount Drive" });
+    mountShadow.append(mountInnerBtn);
+    filesPanel.append(mountBtn);
+    leftPane.append(filesBtn, filesPanel);
+
+    const fileMenuBtn = new FakeEl("div", { id: "file-menu-button", class: "goog-menu-button", role: "button" }, "File");
+    const fileMenu = new FakeEl("div", { id: "file-menu", class: "goog-menu", role: "menu", style: { display: "none" } });
+    const saveItem = new FakeEl("div", { class: "goog-menuitem", role: "menuitem", command: "save" }, "Save");
+    fileMenu.append(saveItem);
+
+    let filesClicks = 0;
+    let mountClicks = 0;
+    let connectDlgClicks = 0;
+    let noThanksClicks = 0;
+    let saveClicks = 0;
+
+    filesInnerBtn.addEventListener("click", () => {
+      filesClicks += 1;
+      leftPane.className = "colab-left-pane-open";
+      filesBtn.selected = true;
+      filesPanel.style.display = "block";
+    });
+
+    const permitDlg = new FakeEl("md-dialog", { class: "yes-no-dialog", open: false });
+    permitDlg.append(
+      new FakeEl("div", {}, "Permit this notebook to access your Google Drive files? Connecting to Google Drive will permit code executed in this notebook to modify files.")
+    );
+    const noThanksBtn = new FakeEl("md-text-button", { value: "cancel" }, "No thanks");
+    noThanksBtn._onClick = () => {
+      noThanksClicks += 1;
+    };
+    const connectDriveBtn = new FakeEl("md-filled-button", { value: "ok" }, "Connect to Google Drive");
+    connectDriveBtn._onClick = () => {
+      connectDlgClicks += 1;
+      permitDlg.open = false;
+      // Simulate Google Colab finishing mount: mount button flips to selected/Unmount Drive + drive folder appears!
+      mountBtn.selected = true;
+      mountBtn._attrs.title = "Unmount Drive";
+      filesPanel.append(new FakeEl("colab-file-view", { class: "file-title-row" }, "drive"));
+    };
+    permitDlg.append(noThanksBtn, connectDriveBtn);
+
+    mountInnerBtn.addEventListener("click", () => {
+      mountClicks += 1;
+      // Simulate real Material Web 3 `<md-icon-button toggle>` behavior: optimistically flips
+      // `selected = true` IMMEDIATELY on click while `title` is still "Mount Drive"!
+      // V4.7.1 MUST NOT falsely treat optimistic `selected=true` as mounted before dialog & title flip!
+      mountBtn.selected = true;
+      permitDlg.open = true;
+    });
+
+    fileMenuBtn.addEventListener("mouseup", () => {
+      fileMenu.style.display = "block";
+    });
+    saveItem.addEventListener("mouseup", () => {
+      saveClicks += 1;
+      fileMenu.style.display = "none";
+    });
+
+    doc.body.append(leftPane, fileMenuBtn, fileMenu, permitDlg);
+
+    const res = await content.ensureDriveMountedInPage(
+      {},
+      {
+        ...fastOpts,
+        doc,
+        loc: { hostname: "colab.research.google.com", href: "https://colab.research.google.com/drive/1307ReIbTsOV7P4rV5ivKv_oBW00AT1l5?hl=en" },
+        driveMountTimeoutMs: 200,
+        drivePollMs: 10,
+      }
+    );
+
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.mounted, true);
+    assert.strictEqual(res.already, false);
+    assert.strictEqual(res.clickedMountBtn, true);
+    assert.strictEqual(res.clickedConnectDialog, true);
+    assert.strictEqual(res.saved, true);
+    assert.strictEqual(res.saveMethod, "file_menu_save");
+    assert.strictEqual(filesClicks, 1, "Must click Files sidebar once");
+    assert.strictEqual(mountClicks, 1, "Must click Mount Drive once");
+    assert.strictEqual(connectDlgClicks, 1, "Must click Connect to Google Drive dialog button");
+    assert.strictEqual(noThanksClicks, 0, "MUST NEVER click No thanks / Cancel!");
+    assert.strictEqual(saveClicks, 1, "Must trigger File -> Save after mount succeeds!");
+    console.log("PASS [15/17]: V4.7 full in-page Drive mount (Files -> Mount Drive -> Connect -> File -> Save)");
+  }
+
+  // Test 16 (V4.7): When Drive is ALREADY mounted (selected=true / Unmount Drive), MUST NEVER click unmount, still triggers Save!
+  {
+    const doc = new FakeDoc();
+    const mountBtn = new FakeEl("md-icon-button", {
+      class: "mount-drive-button",
+      title: "Unmount Drive",
+      "aria-label": "Unmount Drive",
+      selected: true,
+    });
+    let mountClicked = 0;
+    mountBtn.addEventListener("click", () => {
+      mountClicked += 1;
+    });
+    const fileMenuBtn = new FakeEl("div", { id: "file-menu-button", class: "goog-menu-button", role: "button" }, "File");
+    const fileMenu = new FakeEl("div", { id: "file-menu", class: "goog-menu", role: "menu", style: { display: "none" } });
+    const saveItem = new FakeEl("div", { class: "goog-menuitem", role: "menuitem", command: "save" }, "Save");
+    let saveClicks = 0;
+    fileMenuBtn.addEventListener("mouseup", () => {
+      fileMenu.style.display = "block";
+    });
+    saveItem.addEventListener("mouseup", () => {
+      saveClicks += 1;
+      fileMenu.style.display = "none";
+    });
+    fileMenu.append(saveItem);
+    doc.body.append(mountBtn, fileMenuBtn, fileMenu);
+
+    const res = await content.ensureDriveMountedInPage(
+      {},
+      {
+        ...fastOpts,
+        doc,
+        loc: { hostname: "colab.research.google.com", href: "https://colab.research.google.com/drive/1307ReIbTsOV7P4rV5ivKv_oBW00AT1l5?hl=en" },
+      }
+    );
+
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.mounted, true);
+    assert.strictEqual(res.already, true);
+    assert.strictEqual(res.saved, true);
+    assert.strictEqual(mountClicked, 0, "CRITICAL: MUST NEVER click .mount-drive-button when already mounted (would unmount!)");
+    assert.strictEqual(saveClicks, 1, "Must still save notebook to persist auto-mount metadata");
+    console.log("PASS [16/17]: V4.7 already-mounted guard NEVER clicks Unmount Drive and still saves notebook");
+  }
+
+  // Test 17 (V4.7): Timeout without mounting (external accounts.google.com popup) cleanly returns `needs_drive_oauth_click`!
+  {
+    const doc = new FakeDoc();
+    const mountBtn = new FakeEl("md-icon-button", {
+      class: "mount-drive-button",
+      title: "Mount Drive",
+      "aria-label": "Mount Drive",
+    });
+    let mountClicked = 0;
+    mountBtn.addEventListener("click", () => {
+      mountClicked += 1;
+    });
+    doc.body.append(mountBtn);
+
+    const res = await content.ensureDriveMountedInPage(
+      {},
+      {
+        ...fastOpts,
+        doc,
+        loc: { hostname: "colab.research.google.com", href: "https://colab.research.google.com/drive/1307ReIbTsOV7P4rV5ivKv_oBW00AT1l5?hl=en" },
+        driveMountTimeoutMs: 40,
+        drivePollMs: 10,
+      }
+    );
+
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.mounted, false);
+    assert.strictEqual(res.clickedMountBtn, true);
+    assert.strictEqual(mountClicked, 1);
+    assert.strictEqual(res.reason, "needs_drive_oauth_click");
+    console.log("PASS [17/17]: V4.7 timeout reports needs_drive_oauth_click without ever touching accounts.google.com");
+  }
+
+  console.log("ALL 17 HOST CHROME V4.7 SHADOW-DOM, MWC RADIO, CLOSURE, BACKEND, 404 SELF-HEAL & IN-PAGE DRIVE MOUNT TESTS PASSED!");
 }
 
 runTests().catch((err) => {

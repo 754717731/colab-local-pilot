@@ -27,9 +27,17 @@ const CANONICAL_DRIVE_NOTEBOOK_RE = /^https:\/\/colab\.research\.google\.com\/dr
 const EXTENSION_VERSION =
   (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getManifest === "function"
     ? chrome.runtime.getManifest()?.version
-    : null) || "4.6.0";
+    : null) || "4.7.1";
 const PLACEHOLDER_MARKERS = ["REPLACE_BY_", "OWNER/PRIVATE_REPO", "YOUR_TOKEN", "***TOKEN***"];
-const SAFE_RELOAD_STATES = new Set(["idle", "cancelled", "exhausted", "error", "needs_human_attention"]);
+const SAFE_RELOAD_STATES = new Set([
+  "idle",
+  "cancelled",
+  "exhausted",
+  "error",
+  "needs_human_attention",
+  "drive_mounted",
+  "needs_drive_oauth_click",
+]);
 
 let _cfgCache = null;
 let _opChain = Promise.resolve();
@@ -75,6 +83,11 @@ function defaultState() {
     activeCmd: null,
     controlledTabId: null,
     pinnedNotebookUrl: null,
+    driveMountAttempted: false,
+    driveMountedInPage: false,
+    driveMountReason: null,
+    driveMountSaved: false,
+    driveMountAt: null,
     t4Warmed: false,
     state: "idle",
     attempt: 0,
@@ -429,6 +442,11 @@ function buildStatusPayload(st, cfg) {
     chrome_ua_short: shortChromeUa(),
     pinned_notebook_url: pinnedUrl,
     pinned_notebook_short: formatPinnedNotebookShort(pinnedUrl),
+    drive_mount_attempted: Boolean(st.driveMountAttempted),
+    drive_mounted_in_page: Boolean(st.driveMountedInPage),
+    drive_mount_reason: st.driveMountReason || null,
+    drive_mount_saved: Boolean(st.driveMountSaved),
+    drive_mount_at: st.driveMountAt || null,
     active_cmd_id: st.activeCmd?.cmd_id || st.lastHandledCmdId || null,
     state: st.paused ? "cancelled" : (st.state || "idle"),
     attempt: Number(st.attempt || 0),
@@ -835,12 +853,43 @@ async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false, _retri
     st.nextWaitSec = null;
     st.nextAttemptAt = null;
     st.t4Warmed = false;
+
+    // V4.7.0 Trigger 1: Immediately auto-mount Google Drive & save notebook inside Colab page after GPU connects!
+    let driveNote = "";
+    st.driveMountAttempted = true;
+    st.driveMountedInPage = false;
+    st.driveMountReason = null;
+    st.driveMountSaved = false;
+    st.driveMountAt = nowIso();
+    try {
+      await sleep(1200);
+      const mountRes = await sendMessageWithInjectFallback(tabInfo.tabId, {
+        type: "PILOT_MOUNT_DRIVE",
+        dom_config: domConfig,
+      });
+      st.driveMountedInPage = Boolean(mountRes?.mounted);
+      st.driveMountReason = mountRes?.reason || null;
+      st.driveMountSaved = Boolean(mountRes?.saved);
+      st.driveMountAt = nowIso();
+      if (mountRes?.mounted) {
+        driveNote = mountRes.saved ? " [云盘: 已自动挂载并保存笔记]" : " [云盘: 已自动挂载]";
+      } else if (mountRes?.reason === "needs_drive_oauth_click") {
+        driveNote = " [云盘: 待人工点外部授权窗]";
+      } else if (mountRes?.reason) {
+        driveNote = ` [云盘: ${mountRes.reason}]`;
+      }
+    } catch (err) {
+      st.driveMountedInPage = false;
+      st.driveMountReason = "mount_script_error";
+      driveNote = ` [云盘: 挂盘异常(${redactSecrets(err?.message || String(err), cfg).slice(0, 48)})]`;
+    }
+
     const boundShort = formatPinnedNotebookShort(st.pinnedNotebookUrl);
     const pinNote = boundShort ? ` [固定挂盘本: ${boundShort}]` : "";
     pushEvent(
       st,
       "connected",
-      `🎉 主机 Chrome 已完成连接（目标 ${targetGpu}）${hwSnapNote}${pinNote}！等待本机 :8765 权威核验真卡并自动收编。`,
+      `🎉 主机 Chrome 已完成连接（目标 ${targetGpu}）${hwSnapNote}${pinNote}${driveNote}！等待本机 :8765 权威核验真卡并自动收编。`,
       cfg
     );
     await saveState(st);
@@ -864,6 +913,168 @@ async function _executeAcquireStepInner(cfg, st, { fromWarmAlarm = false, _retri
 
   // Non-fatal UI/network glitch -> retry safely within random 120~180s window
   await scheduleRandomRetry(cfg, st, `本轮操作未完成（${res?.detail || res?.message || reason}）${hwSnapNote}，将按安全随机节奏重试`);
+}
+
+async function findOpenColabTabForDriveMount(st) {
+  // CRITICAL LIVE-SESSION PROTECTION: NEVER creates, reloads, or closes any tab!
+  // Only locates an already-open Colab tab (preferring controlledTabId, then pinnedNotebookUrl, then active /drive/ tab).
+  if (typeof chrome === "undefined" || !chrome.tabs) return null;
+
+  if (typeof st?.controlledTabId === "number" && typeof chrome.tabs.get === "function") {
+    try {
+      const t = await chrome.tabs.get(st.controlledTabId);
+      if (t && t.id != null && typeof t.url === "string" && t.url.startsWith("https://colab.research.google.com/")) {
+        return t;
+      }
+    } catch {}
+  }
+
+  if (typeof chrome.tabs.query !== "function") return null;
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: "https://colab.research.google.com/*" });
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(tabs) || !tabs.length) return null;
+
+  const pinnedCanon = extractCanonicalDriveNotebookUrl(st?.pinnedNotebookUrl);
+  if (pinnedCanon) {
+    const pinnedMatch = tabs.find((t) => extractCanonicalDriveNotebookUrl(t?.url) === pinnedCanon);
+    if (pinnedMatch) return pinnedMatch;
+  }
+
+  const activeDrive = tabs.find((t) => t.active && extractCanonicalDriveNotebookUrl(t?.url));
+  if (activeDrive) return activeDrive;
+
+  const anyDrive = tabs.find((t) => extractCanonicalDriveNotebookUrl(t?.url));
+  if (anyDrive) return anyDrive;
+
+  const activeAny = tabs.find((t) => t.active);
+  return activeAny || tabs[0] || null;
+}
+
+/**
+ * V4.7.0 Trigger 2: Standalone remote `action === "mount_drive"` command.
+ * STRICTLY operates on the existing open Colab tab (NEVER opens/reloads/closes tabs or disconnects GPU!).
+ */
+async function executeMountDriveOnOpenTab(cfg, st, cmd) {
+  _isExecutingStep = true;
+  try {
+    st.activeCmd = cmd;
+    st.driveMountAttempted = true;
+    st.driveMountedInPage = false;
+    st.driveMountReason = null;
+    st.driveMountSaved = false;
+    st.driveMountAt = nowIso();
+
+    const targetTab = await findOpenColabTabForDriveMount(st);
+    if (!targetTab || targetTab.id == null) {
+      st.driveMountReason = "no_open_colab_tab";
+      pushEvent(
+        st,
+        "error",
+        "收到远程挂盘指令（mount_drive），但主机 Chrome 当前未找到已打开的 Colab 标签页（为保护现有连接未新建标签页）。",
+        cfg
+      );
+      await saveState(st);
+      await pushHostStatus(cfg, st, "mount_drive_no_tab");
+      return { ok: false, mounted: false, reason: "no_open_colab_tab" };
+    }
+
+    // Remember this tab as controlledTabId & capture canonical pinned URL if not yet set
+    st.controlledTabId = targetTab.id;
+    const tabCanon = extractCanonicalDriveNotebookUrl(targetTab.url);
+    if (!extractCanonicalDriveNotebookUrl(st.pinnedNotebookUrl) && tabCanon) {
+      st.pinnedNotebookUrl = tabCanon;
+    }
+
+    // Activate tab gently (NEVER reload or change URL!) so background-tab throttling doesn't stall UI rendering
+    if (typeof chrome.tabs.update === "function") {
+      try {
+        await chrome.tabs.update(targetTab.id, { active: true });
+      } catch {}
+    }
+
+    pushEvent(
+      st,
+      "mounting_drive",
+      `收到远程挂盘指令，正在当前已打开的 Colab 标签页（${formatPinnedNotebookShort(targetTab.url) || "现有页"}）页内自动挂载云端硬盘并保存笔记...`,
+      cfg
+    );
+    await saveState(st);
+    await pushHostStatus(cfg, st, "mounting_drive");
+
+    const domConfig = cmd?.dom_config && typeof cmd.dom_config === "object" ? cmd.dom_config : null;
+    let mountRes = null;
+    try {
+      mountRes = await sendMessageWithInjectFallback(targetTab.id, {
+        type: "PILOT_MOUNT_DRIVE",
+        dom_config: domConfig,
+      });
+    } catch (err) {
+      mountRes = {
+        ok: false,
+        mounted: false,
+        reason: "script_error",
+        message: redactSecrets(err?.message || String(err), cfg),
+      };
+    }
+
+    st.driveMountedInPage = Boolean(mountRes?.mounted);
+    st.driveMountReason = mountRes?.reason || (mountRes?.mounted ? "drive_mounted" : "mount_failed");
+    st.driveMountSaved = Boolean(mountRes?.saved);
+    st.driveMountAt = nowIso();
+
+    if (mountRes?.mounted) {
+      pushEvent(
+        st,
+        "drive_mounted",
+        mountRes.message || "🎉 已在主机 Colab 页内全自动挂载 Google Drive 并保存笔记！",
+        cfg
+      );
+      await saveState(st);
+      await pushHostStatus(cfg, st, "drive_mounted");
+      return mountRes;
+    }
+
+    if (mountRes?.reason === "needs_human_attention") {
+      pushEvent(
+        st,
+        "needs_human_attention",
+        mountRes.message || "挂盘前检测到登录/安全验证门禁，已立即停机护号！",
+        cfg
+      );
+      await saveState(st);
+      await pushHostStatus(cfg, st, "needs_human_attention");
+      return mountRes;
+    }
+
+    if (mountRes?.reason === "needs_drive_oauth_click") {
+      pushEvent(
+        st,
+        "needs_drive_oauth_click",
+        mountRes.message ||
+          "已在 Colab 页内点击挂载云端硬盘，但 25 秒内未自动完成（可能弹出 Google 外部授权窗，按合规红线未触碰，请人工点一下允许）。",
+        cfg
+      );
+      await saveState(st);
+      await pushHostStatus(cfg, st, "needs_drive_oauth_click");
+      return mountRes;
+    }
+
+    pushEvent(
+      st,
+      "error",
+      mountRes?.message || `页内自动挂盘未完成（${st.driveMountReason}），未影响正在运行的 GPU 实例。`,
+      cfg
+    );
+    await saveState(st);
+    await pushHostStatus(cfg, st, "mount_drive_failed");
+    return mountRes;
+  } finally {
+    _isExecutingStep = false;
+  }
 }
 
 async function handleIncomingCommand(cfg, st, cmd) {
@@ -932,6 +1143,11 @@ async function handleIncomingCommand(cfg, st, cmd) {
     pushEvent(st, "idle", "已关闭受控空白 Colab 标签页，主机回到零请求待机状态。", cfg);
     await saveState(st);
     await pushHostStatus(cfg, st, "close_tab");
+    return;
+  }
+
+  if (action === "mount_drive") {
+    await executeMountDriveOnOpenTab(cfg, st, cmd);
     return;
   }
 
@@ -1146,6 +1362,8 @@ if (typeof module !== "undefined" && module.exports) {
     capturePinnedNotebookFromOpenTabs,
     applyRemotePinnedNotebookConfig,
     ensureControlledColabTab,
+    findOpenColabTabForDriveMount,
+    executeMountDriveOnOpenTab,
     handleIncomingCommand,
     executeAcquireStep,
     pollRelayOnce,

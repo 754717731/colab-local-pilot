@@ -122,6 +122,8 @@ DEFAULT_DRIVE_SYNC_INTERVAL_SEC = 300
 DEFAULT_KERNEL_KEEPALIVE_SEC = 480
 DEFAULT_DRIVE_AUTO_MOUNT_WAIT_SEC = 20.0
 DEFAULT_DRIVE_AUTO_MOUNT_POLL_SEC = 3.0
+DEFAULT_HOST_REMOTE_MOUNT_WAIT_SEC = 55.0
+DEFAULT_HOST_REMOTE_MOUNT_POLL_SEC = 4.0
 
 _BINARY_SKIP_CONTENT_SCAN_EXTS: frozenset[str] = frozenset(
     {
@@ -1349,6 +1351,9 @@ class JobManager:
         *,
         root_dir: Path | None = None,
         runner_fn: Callable[..., Any] | None = None,
+        host_mount_fn: Callable[[], dict[str, Any]] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         from colab_pilot import PROJECT_ROOT, default_subprocess_runner, ensure_runtime_dirs, is_c_drive_path
 
@@ -1361,6 +1366,9 @@ class JobManager:
         self.store_path = self.jobs_dir / "jobs.json"
         self.lock_path = self.jobs_dir / "jobs.json.lock"
         self.runner_fn = runner_fn or default_subprocess_runner
+        self.host_mount_fn = host_mount_fn
+        self.sleep_fn = sleep_fn or time.sleep
+        self.clock_fn = clock_fn or time.monotonic
 
     def _load_unlocked(self) -> list[dict[str, Any]]:
         data = read_json_safe(self.store_path, default=[])
@@ -1402,6 +1410,20 @@ class JobManager:
                 return str(entry["endpoint"])
         return None
 
+    def _trigger_host_remote_mount_drive(self) -> dict[str, Any]:
+        if self.host_mount_fn is not None:
+            try:
+                res = self.host_mount_fn()
+                return res if isinstance(res, dict) else {"ok": False, "dispatched": False, "host_online": False}
+            except Exception as exc:
+                return {"ok": False, "dispatched": False, "host_online": False, "reason": str(exc)}
+        try:
+            from colab_pilot_relay import request_host_mount_drive
+
+            return request_host_mount_drive(root_dir=self.root_dir, require_host_online=True)
+        except Exception as exc:
+            return {"ok": False, "dispatched": False, "host_online": False, "reason": str(exc)}
+
     def _ensure_remote_drive_fuse_mounted(
         self,
         *,
@@ -1412,10 +1434,15 @@ class JobManager:
         run_env: dict[str, str],
         auto_mount_wait_sec: float = DEFAULT_DRIVE_AUTO_MOUNT_WAIT_SEC,
         auto_mount_poll_sec: float = DEFAULT_DRIVE_AUTO_MOUNT_POLL_SEC,
+        host_mount_wait_sec: float = DEFAULT_HOST_REMOTE_MOUNT_WAIT_SEC,
+        host_mount_poll_sec: float = DEFAULT_HOST_REMOTE_MOUNT_POLL_SEC,
     ) -> dict[str, Any]:
         """Step 1: wait up to 20s (polling every 3s) for Colab's native pinned-notebook auto-mount
-        of ``/content/drive``; if mounted, pass immediately without calling ``colab.exe drivemount``;
-        Step 2: only if still unmounted after 20s, clean empty local dir and fall back to ``colab drivemount``;
+        of ``/content/drive``; if mounted, pass immediately without calling ``colab.exe drivemount``.
+        Step 2A (V4.7.0 Priority 1): if still unmounted and host Chrome is online, dispatch signed
+        ``action='mount_drive'`` to host Chrome and poll cloud ``os.path.ismount('/content/drive')``
+        every 4s for up to 55s so host Chrome clicks Files -> Mount Drive -> Connect -> Save hands-free!
+        Step 2B (Fallback): only if host is offline or 55s expires still unmounted, fall back to ``colab drivemount``.
         Step 3: re-verify ismount('/content/drive') + atomic write ``_mount_verified.json``.
         Hard gate: raises RuntimeError if FUSE mount is not genuinely active!
         """
@@ -1447,9 +1474,50 @@ class JobManager:
         already_mounted = bool(info1.get("mounted"))
 
         mount_attempted = False
+        host_remote_dispatched = False
+        host_remote_mounted = False
+        host_mount_cmd_id: str | None = None
+        host_mount_note = ""
         auth_url_found: str | None = None
         mount_detail = ""
 
+        # Step 2A (V4.7.0 Priority 1): Zero-touch remote host Chrome in-page auto-mount!
+        if not already_mounted:
+            host_req = self._trigger_host_remote_mount_drive()
+            if host_req.get("dispatched") and host_req.get("host_online", True):
+                host_remote_dispatched = True
+                host_mount_cmd_id = host_req.get("cmd_id")
+                quick_probe = (
+                    "import json, os, pathlib\n"
+                    "mp = pathlib.Path('/content/drive')\n"
+                    "print(json.dumps({'mounted': bool(os.path.ismount(str(mp)) and (mp / 'MyDrive').is_dir())}))\n"
+                )
+                t0 = self.clock_fn()
+                safe_wait = max(0.0, float(host_mount_wait_sec))
+                safe_poll = max(0.1, float(host_mount_poll_sec))
+                while True:
+                    rem = safe_wait - (self.clock_fn() - t0)
+                    if rem <= 0:
+                        break
+                    self.sleep_fn(min(safe_poll, rem))
+                    probe_res = self.runner_fn(
+                        [colab_exe, "exec", "-s", target_session, "--timeout", "20"],
+                        env=run_env,
+                        input_text=quick_probe,
+                        timeout=35.0,
+                    )
+                    p_info = _parse_json_line(probe_res.stdout) if probe_res.returncode == 0 else {}
+                    if p_info.get("mounted") is True:
+                        already_mounted = True
+                        host_remote_mounted = True
+                        break
+                if not host_remote_mounted:
+                    host_mount_note = (
+                        f" 已向在线主机 Chrome 发送远程挂盘指令 ({host_mount_cmd_id or 'mount_drive'}) "
+                        f"并等待 {int(safe_wait)}s，云端仍未挂上（可能弹出外部 accounts.google.com 授权窗待人工确认）；"
+                    )
+
+        # Step 2B (Fallback): Only invoke `colab.exe drivemount` if host offline or 55s remote mount didn't complete
         if not already_mounted:
             mount_attempted = True
             drive_env = dict(run_env)
@@ -1510,7 +1578,10 @@ class JobManager:
             return {
                 "verified": True,
                 "mount_attempted": mount_attempted,
-                "native_auto_mounted": bool(already_mounted and not mount_attempted),
+                "native_auto_mounted": bool(already_mounted and not mount_attempted and not host_remote_mounted),
+                "host_remote_dispatched": host_remote_dispatched,
+                "host_remote_mounted": host_remote_mounted,
+                "host_mount_cmd_id": host_mount_cmd_id,
                 "waited_sec": info1.get("waited_sec"),
                 "probe_checks": info1.get("checks"),
                 "cleaned_empty": bool(info1.get("cleaned_empty")),
@@ -1520,13 +1591,13 @@ class JobManager:
         auth_hint = (
             f" 检测到 Google Drive 首次授权链接（请在主号主机 Chrome 打开完成一次性授权，切勿在本机登录主号）：{auth_url_found}；"
             if auth_url_found
-            else " 请确认主号已完成 Drive 授权（可在主机 Colab 网页端挂载一次 Drive 或手动运行 colab-pilot colab -- drivemount -s "
-            f"{target_session} 完成一次性授权）；"
+            else " 请确认主号已完成 Drive 授权（可在主机 Colab 网页端挂载一次 Drive 或手动运行 colab-pilot mount-drive -s "
+            f"{target_session} 完成远程补挂）；"
         )
         err_tail = f" 挂载输出：{mount_detail}" if mount_detail else ""
         raise RuntimeError(
             f"Google Drive FUSE 硬门禁拦截：云端会话 {target_session} 未成功挂载真云盘"
-            f"（os.path.ismount('/content/drive') == False），已中止提交并拒绝在无真云盘情况下裸跑长时训练！{auth_hint}"
+            f"（os.path.ismount('/content/drive') == False），已中止提交并拒绝在无真云盘情况下裸跑长时训练！{host_mount_note}{auth_hint}"
             "如确需纯无云盘短时测试，请显式追加 --no-drive 参数跳过云盘门禁。" + err_tail
         )
 
@@ -1753,6 +1824,8 @@ class JobManager:
                 record["drive_mount_probe_path"] = mount_info.get("probe_path")
                 record["drive_mount_auto_triggered"] = bool(mount_info.get("mount_attempted"))
                 record["drive_mount_native_auto"] = bool(mount_info.get("native_auto_mounted"))
+                record["drive_mount_host_remote"] = bool(mount_info.get("host_remote_mounted"))
+                record["drive_mount_host_cmd_id"] = mount_info.get("host_mount_cmd_id")
                 record["drive_mount_wait_sec"] = mount_info.get("waited_sec")
             except Exception as exc:
                 record["state"] = "submit_failed"

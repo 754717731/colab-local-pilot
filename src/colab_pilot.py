@@ -57,7 +57,7 @@ from colab_pilot_keyring import (  # noqa: E402
     resolve_keyring_file,
 )
 
-PILOT_VERSION = "4.6.0"
+PILOT_VERSION = "4.7.1"
 AUTOSTART_VALUE_NAME = "ColabLocalPilotMonitor"
 AUTOSTART_REG_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -3133,6 +3133,146 @@ def cmd_host_bundle(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_mount_drive(args: argparse.Namespace) -> int:
+    from colab_pilot_relay import GitHubRelayClient, load_relay_config, request_host_mount_drive
+
+    paths = ensure_runtime_dirs()
+    env = build_isolated_env()
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+        if k in env:
+            os.environ[k] = env[k]
+
+    session_name = (getattr(args, "session", None) or "").strip() or None
+    wait_sec = max(0.0, min(180.0, float(getattr(args, "wait_sec", 55.0))))
+    no_wait = bool(getattr(args, "no_wait", False))
+    force = bool(getattr(args, "force", False))
+
+    cfg = load_relay_config(paths["root"])
+    if cfg is None:
+        err = {"ok": False, "error": "尚未初始化主机私人加密中继配置，请先运行 colab-pilot host-bundle --build。"}
+        if args.json:
+            print(json.dumps(err, indent=2, ensure_ascii=False))
+        else:
+            print(f"[colab-pilot] {err['error']}", file=sys.stderr)
+        return EXIT_ERROR
+
+    client = GitHubRelayClient.from_config(cfg)
+    req = request_host_mount_drive(
+        root_dir=paths["root"],
+        relay_client=client,
+        require_host_online=not force,
+    )
+    if not req.get("dispatched"):
+        if args.json:
+            print(json.dumps(redact_obj(req), indent=2, ensure_ascii=False))
+        else:
+            print(f"[colab-pilot] 无法下发远程挂盘指令：{req.get('message') or req.get('reason')}", file=sys.stderr)
+        return EXIT_ERROR
+
+    cmd_id = req["cmd_id"]
+    if session_name:
+        _silent_refresh_in_isolated_env(paths, env)
+        try:
+            refresh_session_proxy_token(session_name, root_dir=paths["root"], env=env)
+        except Exception:
+            pass
+
+    def _check_cloud_ismount() -> bool | None:
+        if not session_name:
+            return None
+        probe = (
+            "import json, os, pathlib\n"
+            "mp = pathlib.Path('/content/drive')\n"
+            "print(json.dumps({'mounted': bool(os.path.ismount(str(mp)) and (mp / 'MyDrive').is_dir())}))\n"
+        )
+        res = default_subprocess_runner(
+            [str(paths["colab_exe"]), "exec", "-s", session_name, "--timeout", "20"],
+            env=env,
+            input_text=probe,
+            timeout=35.0,
+        )
+        if res.returncode != 0:
+            return None
+        for ln in reversed((res.stdout or "").splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    return bool(json.loads(ln).get("mounted"))
+                except Exception:
+                    continue
+        return None
+
+    host_state: dict[str, Any] = req.get("host_status") or {}
+    cloud_mounted: bool | None = None
+    settled = False
+
+    if not no_wait and wait_sec > 0:
+        deadline = time.monotonic() + wait_sec
+        last_cloud_chk = 0.0
+        while time.monotonic() < deadline:
+            time.sleep(min(3.5, max(0.2, deadline - time.monotonic())))
+            try:
+                hs, _ = client.read_host_status(use_etag=False)
+                host_state = hs
+            except Exception:
+                hs = host_state
+            st_name = str(hs.get("state") or "")
+            if hs.get("active_cmd_id") == cmd_id and st_name in (
+                "drive_mounted",
+                "needs_drive_oauth_click",
+                "needs_human_attention",
+                "error",
+            ):
+                settled = True
+                if session_name:
+                    cloud_mounted = _check_cloud_ismount()
+                break
+            if session_name and (time.monotonic() - last_cloud_chk) >= 4.0:
+                last_cloud_chk = time.monotonic()
+                cloud_mounted = _check_cloud_ismount()
+                if cloud_mounted is True:
+                    settled = True
+                    break
+
+    if session_name and cloud_mounted is None:
+        cloud_mounted = _check_cloud_ismount()
+
+    host_mounted = bool(
+        host_state.get("active_cmd_id") == cmd_id
+        and (host_state.get("state") == "drive_mounted" or host_state.get("drive_mounted_in_page"))
+    )
+    ok_final = bool(cloud_mounted is True or (session_name is None and host_mounted))
+    report = {
+        "ok": ok_final,
+        "cmd_id": cmd_id,
+        "session": session_name,
+        "settled": settled,
+        "cloud_ismount": cloud_mounted,
+        "host_state": host_state.get("state"),
+        "host_extension_version": host_state.get("extension_version"),
+        "drive_mount_attempted": host_state.get("drive_mount_attempted"),
+        "drive_mounted_in_page": host_state.get("drive_mounted_in_page"),
+        "drive_mount_reason": host_state.get("drive_mount_reason"),
+        "drive_mount_saved": host_state.get("drive_mount_saved"),
+        "pinned_notebook_short": host_state.get("pinned_notebook_short"),
+        "last_message": host_state.get("last_message"),
+    }
+
+    if args.json:
+        print(json.dumps(redact_obj(report), indent=2, ensure_ascii=False))
+    else:
+        print("=" * 68)
+        print("  Colab Local Pilot V4.7.0 — 远程主机页内自动挂云盘 (mount-drive)")
+        print("=" * 68)
+        print(f"  指令编号     : {cmd_id} (主机扩展 v{report['host_extension_version'] or '?'})")
+        if session_name:
+            print(f"  目标会话     : {session_name} (云端 ismount={cloud_mounted})")
+        print(f"  主机回传状态 : {report['host_state']} (页内已挂={report['drive_mounted_in_page']}, 已保存笔记={report['drive_mount_saved']})")
+        print(f"  状态说明     : {report['last_message'] or '-'}")
+        print("=" * 68)
+    return EXIT_OK if (ok_final or no_wait) else EXIT_ERROR
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     paths = ensure_runtime_dirs()
     env = build_isolated_env()
@@ -3383,6 +3523,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb.add_argument("--offline", action="store_true", help="仅本地生成安装包，跳过联网检查/初始化 GitHub 孤儿分支")
     p_hb.add_argument("--json", action="store_true", help="输出 JSON")
     p_hb.set_defaults(func=cmd_host_bundle)
+
+    # mount-drive (V4.7.0 remote host Chrome in-page Google Drive auto-mount & notebook save)
+    p_md = sub.add_parser(
+        "mount-drive",
+        help="遥控在线主机 Chrome 在当前已打开 Colab 标签页内自动点击挂载云端硬盘并保存笔记（绝不重开标签页或断开在线显卡）",
+    )
+    p_md.add_argument("-s", "--session", default=None, help="可选：同步用云端 os.path.ismount('/content/drive') 验真的会话名")
+    p_md.add_argument("--wait-sec", type=float, default=55.0, help="最多等待主机挂盘完成的秒数（默认 55s）")
+    p_md.add_argument("--no-wait", action="store_true", help="仅发送指令立即返回，不等待完成")
+    p_md.add_argument("--force", action="store_true", help="即使主机心跳超时也强行写入 mount_drive 指令")
+    p_md.add_argument("--json", action="store_true", help="输出结构化 JSON 结果")
+    p_md.set_defaults(func=cmd_mount_drive)
 
     # stop
     p_stop = sub.add_parser("stop", help="一键退卡止损，释放指定或全部活跃 Colab 实例")

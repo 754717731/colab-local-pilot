@@ -2366,10 +2366,10 @@ def test_v4_host_bundle_builder_and_zero_git_secret_leak(tmp_path: Path) -> None
     assert (out_dir / "使用说明_只需做一次.txt").is_file()
     assert (out_dir / "chrome_extension" / "manifest.json").is_file()
     manifest_data = json.loads((out_dir / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest_data["version"] == "4.6.0"
+    assert manifest_data["version"] == "4.7.1"
     hot_txt = (out_dir / "一键热更新已装插件.cmd").read_text(encoding="utf-8")
     assert "D:\\ColabPilotHost\\chrome_extension" in hot_txt
-    assert "4.6.0" in hot_txt
+    assert "4.7.0" in hot_txt
     assert "ColabPilotHostOTA" in hot_txt
     ota_cmd_txt = (out_dir / "一键开启主机全自动云端更新.cmd").read_text(encoding="utf-8")
     assert "ColabPilotHostOTA" in ota_cmd_txt
@@ -2559,7 +2559,7 @@ def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Pat
         fake_secret,
         forbidden_secrets=(fake_pat, fake_secret),
     )
-    assert payload["version"] == "4.6.0"
+    assert payload["version"] == "4.7.1"
     assert sorted(payload["files"].keys()) == sorted(relay.EXTENSION_RELEASE_FILES)
     assert "relay_config.json" not in payload["files"]
 
@@ -2622,7 +2622,7 @@ def test_v43_extension_release_packaging_hmac_and_tamper_rejection(tmp_path: Pat
     )
     pub_res = client.publish_extension_release(payload)
     assert pub_res["ok"] is True
-    assert pub_res["version"] == "4.6.0"
+    assert pub_res["version"] == "4.7.1"
     assert pub_res["sha"] == "ota-sha-430"
     assert len(uploaded_payloads) == 1
     ok_up, reason_up = relay.verify_extension_release(uploaded_payloads[0], fake_secret)
@@ -3399,6 +3399,200 @@ def test_v46_job_submit_native_auto_mount_wait_probe_skips_drivemount(tmp_path: 
     assert rec["drive_mount_native_auto"] is True
     assert rec["drive_mount_wait_sec"] == 6.0
     assert not any(c[1] == "drivemount" for c in calls)
+
+
+def test_v47_relay_mount_drive_command_and_monitor_endpoint(tmp_path: Path) -> None:
+    import datetime
+    import colab_pilot_monitor as cpm
+    import colab_pilot_relay as relay
+
+    root = _make_isolated_tmp_root(tmp_path)
+    sent_cmds: list[dict] = []
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    remote_hs = {
+        "host_online": True,
+        "extension_version": "4.7.0",
+        "heartbeat_at": now_iso,
+        "chrome_ua_short": "Chrome/159 Windows",
+        "pinned_notebook_url": "https://colab.research.google.com/drive/1307ReIbTsOV7P4rV5ivKv_oBW00AT1l5?hl=en",
+        "pinned_notebook_short": "/drive/1307Re...T1l5",
+        "active_cmd_id": None,
+        "state": "idle",
+        "attempt": 0,
+        "max_attempts": 30,
+        "target_gpu": "L4",
+        "drive_mount_attempted": False,
+        "drive_mounted_in_page": False,
+        "drive_mount_reason": None,
+        "drive_mount_saved": False,
+        "last_message": "待命中",
+        "events": [],
+    }
+
+    class FakeRelayClient:
+        repo = "754717731/neumann-a100-sync"
+        branch = "pilot-host-relay"
+        relay_secret = "test_secret_v47_0123456789abcdef"
+
+        def ensure_orphan_branch(self):
+            return {"ok": True, "created": False}
+
+        def read_host_status(self, *, use_etag=True):
+            return dict(remote_hs), False
+
+        def write_command(self, action, **kwargs):
+            assert action == "mount_drive"
+            cmd = {
+                "cmd_id": f"cmd-md-{len(sent_cmds)+1}",
+                "action": action,
+                "gpu": kwargs.get("gpu", "L4"),
+                "issued_at": now_iso,
+            }
+            cmd["sig"] = relay.sign_relay_command(cmd, self.relay_secret)
+            sent_cmds.append(cmd)
+            return cmd
+
+    client = FakeRelayClient()
+    req = relay.request_host_mount_drive(root_dir=root, relay_client=client, require_host_online=True)
+    assert req["ok"] is True and req["dispatched"] is True and req["host_online"] is True
+    assert len(sent_cmds) == 1
+    assert relay.verify_relay_command(sent_cmds[0], client.relay_secret) is True
+
+    # Offline host is skipped cleanly when require_host_online=True
+    remote_hs["host_online"] = False
+    req_off = relay.request_host_mount_drive(root_dir=root, relay_client=client, require_host_online=True)
+    assert req_off["ok"] is False and req_off["dispatched"] is False and req_off["reason"] == "host_offline"
+
+    # HostRelayController.mount_drive() + poll_once() surfaces drive_mounted_in_page & drive_mount_saved
+    remote_hs["host_online"] = True
+    ctrl = cpm.HostRelayController(root_dir=root, relay_client=client, list_assignments_fn=lambda: [])
+    code, res = ctrl.mount_drive()
+    assert code == 200 and res["ok"] is True
+    assert sent_cmds[-1]["action"] == "mount_drive"
+
+    remote_hs["active_cmd_id"] = res["cmd_id"]
+    remote_hs["state"] = "drive_mounted"
+    remote_hs["drive_mount_attempted"] = True
+    remote_hs["drive_mounted_in_page"] = True
+    remote_hs["drive_mount_saved"] = True
+    remote_hs["drive_mount_reason"] = "drive_mounted"
+    remote_hs["last_message"] = "🎉 已在主机 Colab 页内全自动挂载 Google Drive 并保存笔记！"
+
+    snap = ctrl.poll_once(force=True)
+    assert snap["state"] == "drive_mounted"
+    assert snap["drive_mount_attempted"] is True
+    assert snap["drive_mounted_in_page"] is True
+    assert snap["drive_mount_saved"] is True
+    assert snap["drive_mount_reason"] == "drive_mounted"
+
+
+def test_v47_job_submit_auto_dispatches_host_mount_drive_and_skips_drivemount(tmp_path: Path) -> None:
+    import colab_pilot_jobs as cpj
+
+    root = _make_isolated_tmp_root(tmp_path)
+    proj = root / "remote_mount_proj"
+    proj.mkdir()
+    (proj / "train.py").write_text("print('v47-host-remote-mounted')\n", encoding="utf-8")
+
+    # Case 1: Initial probe unmounted -> host Chrome online -> dispatches action="mount_drive" ->
+    # cloud os.path.ismount('/content/drive') flips True on 2nd 4s poll -> NEVER falls back to `colab drivemount`!
+    sim_clock = [0.0]
+    slept: list[float] = []
+    host_mount_calls: list[int] = []
+    quick_checks = [0]
+    cmds_called: list[list[str]] = []
+
+    def fake_host_mount():
+        host_mount_calls.append(1)
+        return {"ok": True, "dispatched": True, "host_online": True, "cmd_id": "cmd-md-auto-1"}
+
+    def fake_sleep(sec: float):
+        slept.append(float(sec))
+        sim_clock[0] += float(sec)
+
+    def runner_host_mount_ok(cmd, *, env, input_text=None, timeout=None):
+        cmds_called.append(list(cmd))
+        sub = cmd[1]
+        if sub == "drivemount":
+            raise AssertionError("MUST NOT fall back to colab drivemount when host remote mount_drive succeeds!")
+        if sub == "exec" and input_text and "wait_max = 20.0" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": false, "cleaned_empty": false, "waited_sec": 20.0, "checks": 7, "auto_mounted": false}\n',
+                stderr="",
+            )
+        if sub == "exec" and input_text and "os.path.ismount(str(mp))" in input_text and "_mount_verified.json" not in input_text:
+            quick_checks[0] += 1
+            mounted_now = quick_checks[0] >= 2
+            return cp.CmdResult(returncode=0, stdout=json.dumps({"mounted": mounted_now}) + "\n", stderr="")
+        if sub == "exec" and input_text and "_mount_verified.json" in input_text:
+            return cp.CmdResult(
+                returncode=0,
+                stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/remote_mount_proj/_mount_verified.json"}\n',
+                stderr="",
+            )
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 9912, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm = cpj.JobManager(
+        root_dir=root,
+        runner_fn=runner_host_mount_ok,
+        host_mount_fn=fake_host_mount,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: sim_clock[0],
+    )
+    rec = jm.submit(
+        code_dir=proj,
+        entry="train.py",
+        session="host-l4-vklxhj",
+        drive_dir="Colab_Shared/remote_mount_proj",
+        dry_run=False,
+    )
+    assert rec["state"] == "running"
+    assert rec["drive_mount_verified"] is True
+    assert rec["drive_mount_host_remote"] is True
+    assert rec["drive_mount_host_cmd_id"] == "cmd-md-auto-1"
+    assert rec["drive_mount_auto_triggered"] is False
+    assert len(host_mount_calls) == 1
+    assert quick_checks[0] == 2
+    assert slept == [4.0, 4.0]
+    assert not any(c[1] == "drivemount" for c in cmds_called)
+
+    # Case 2: Host offline -> gracefully falls back to `colab drivemount`!
+    fallback_cmds: list[list[str]] = []
+
+    def runner_fallback(cmd, *, env, input_text=None, timeout=None):
+        fallback_cmds.append(list(cmd))
+        sub = cmd[1]
+        if sub == "drivemount":
+            return cp.CmdResult(returncode=0, stdout="Mounted at /content/drive\n", stderr="")
+        if sub == "exec" and input_text and "wait_max = 20.0" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"mounted": false, "cleaned_empty": false, "waited_sec": 20.0, "checks": 7, "auto_mounted": false}\n', stderr="")
+        if sub == "exec" and input_text and "_mount_verified.json" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"mounted": true, "verified": true, "probe_path": "/content/drive/MyDrive/Colab_Shared/remote_mount_proj/_mount_verified.json"}\n', stderr="")
+        if sub == "exec" and input_text and "detached_pid" in input_text:
+            return cp.CmdResult(returncode=0, stdout='{"detached_pid": 9913, "job_id": "x"}\n', stderr="")
+        return cp.CmdResult(returncode=0, stdout="READY\n", stderr="")
+
+    jm_off = cpj.JobManager(
+        root_dir=root,
+        runner_fn=runner_fallback,
+        host_mount_fn=lambda: {"ok": False, "dispatched": False, "host_online": False, "reason": "host_offline"},
+        sleep_fn=lambda s: None,
+    )
+    rec2 = jm_off.submit(
+        code_dir=proj,
+        entry="train.py",
+        session="host-l4-vklxhj",
+        drive_dir="Colab_Shared/remote_mount_proj",
+        dry_run=False,
+    )
+    assert rec2["state"] == "running"
+    assert rec2["drive_mount_verified"] is True
+    assert rec2["drive_mount_host_remote"] is False
+    assert rec2["drive_mount_auto_triggered"] is True
+    assert any(c[1] == "drivemount" for c in fallback_cmds)
 
 
 

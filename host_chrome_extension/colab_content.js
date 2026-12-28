@@ -1,18 +1,16 @@
 "use strict";
 
 /**
- * Colab Pilot V4.5 — Live-Verified Shadow-DOM + MWC Radio + Closure UI + Same-Origin Backend Verification Engine (EN/ZH/JA)
+ * Colab Pilot V4.7 — Live-Verified Shadow-DOM + MWC Radio + Closure UI + Same-Origin Backend Verification
+ * + In-Page Auto Drive Mount & Notebook Save Engine (EN/ZH/JA)
  *
- * Key V4.5 fixes (eliminating stale-tab phantom connects):
- *  1. Authoritative same-origin `/tun/m/assignments?authuser=0` check BEFORE ever reporting `connected`:
- *     even if a stale tab still carries residual `colab-usage-bar` (`RAM / Disk`) DOM from an earlier
- *     reclaimed VM, `connected` is NEVER returned while backend `assignments` is empty.
- *  2. Full `Reconnect / 重新连接 / 再接続` button detection & disconnected/transitioning UI guard:
- *     whenever `Connect / Reconnect / Connecting / Initializing / Allocating` is visible, `isAlreadyConnected()`
- *     strictly returns `false` and clicks the Connect/Reconnect button instead of falsely succeeding.
- *  3. Material Web (`<mwc-radio>` / `<md-radio>`) shadow-input activation with MANDATORY pre-Save verification
- *     (`targetRadio.checked === true && cpuRadio.checked === false`), invisible reCAPTCHA Enterprise badge exclusion,
- *     strict anti-downgrade Cancel-only capacity dismissal, and Closure pointer+mouse click sequences.
+ * Key V4.7 capabilities:
+ *  - In-page `ensureDriveMountedInPage()` strictly scoped to `https://colab.research.google.com/*`:
+ *    opens left Files pane (`md-icon-button[command="show-files"]`), clicks `.mount-drive-button`
+ *    (strictly guarded against clicking when already `selected` / `Unmount Drive`), confirms Colab's
+ *    in-page `Connect to Google Drive` dialog (NEVER touches `accounts.google.com`), waits up to 25s
+ *    for mount verification, and triggers `File -> Save` (`#file-menu-button` -> `#file-menu [command="save"]`)
+ *    so Colab persists `mount_file_id` into the pinned `/drive/<ID>` notebook!
  */
 
 (function initColabPilotContent(globalScope) {
@@ -41,6 +39,16 @@
     /^(connect|reconnect|connect\s+to.*|reconnect\s+to.*|连接|重新连接|接続|再接続)$/i;
   const NOTEBOOK_NOT_FOUND_RE =
     /notebook\s+not\s+found|file\s+not\s+found|unable\s+to\s+load\s+notebook|failed\s+to\s+load\s+the\s+file|this\s+file\s+does\s+not\s+exist|could\s+not\s+be\s+found|cannot\s+open\s+file|\b404\b.*(?:not\s+found|error)|找不到笔记本|无法加载笔记本|文件不存在|找不到该文件|ノートブックが見つかりません/i;
+  const FILES_SIDEBAR_BTN_RE = /^(files|文件|ファイル)$/i;
+  const MOUNT_DRIVE_BTN_RE = /mount\s+drive|挂载云端硬盘|挂载\s*google\s*云端硬盘|ドライブをマウント/i;
+  const UNMOUNT_DRIVE_BTN_RE = /unmount\s+drive|取消挂载|卸载云端硬盘|ドライブのマウントを解除|マウント解除/i;
+  const DRIVE_CONNECT_DIALOG_RE =
+    /permit\s+this\s+notebook\s+to\s+access\s+your\s+google\s+drive|allow\s+this\s+notebook\s+to\s+access\s+your\s+google\s+drive|connect\s+to\s+google\s+drive|允许此笔记本访问您的\s*google\s*云端硬盘|连接到\s*google\s*云端硬盘|连接到云端硬盘|google\s*ドライブのファイルへのアクセスを許可|google\s*ドライブに接続/i;
+  const DRIVE_CONNECT_CONFIRM_BTN_RE =
+    /connect\s+to\s+google\s+drive|连接到\s*google\s*云端硬盘|连接到云端硬盘|google\s*ドライブに接続/i;
+  const DRIVE_NO_THANKS_RE = /^(no\s*thanks|cancel|close|dismiss|deny|拒绝|不用了|取消|关闭|いいえ|キャンセル)$/i;
+  const FILE_MENU_RE = /^(file|文件|ファイル)$/i;
+  const SAVE_MENU_ITEM_RE = /^(save|保存)(\s+(?:ctrl|cmd|\u2318)\+s)?$/i;
   const ASSIGNMENTS_API_URL = "/tun/m/assignments?authuser=0";
 
   const DEFAULT_DOM_CONFIG = Object.freeze({
@@ -48,12 +56,28 @@
     dialog_open_timeout_ms: 5000,
     menu_open_timeout_ms: 3000,
     connect_timeout_ms: 75000,
+    drive_mount_timeout_ms: 25000,
+    files_pane_open_timeout_ms: 5000,
     human_delay_min_ms: 1800,
     human_delay_max_ms: 3500,
     runtime_menu_selectors: ["#runtime-menu-button"],
     change_runtime_item_selectors: [
       '#runtime-menu [command="change-runtime-type"]',
       '[role="menuitem"][command="change-runtime-type"]',
+    ],
+    file_menu_selectors: ["#file-menu-button"],
+    save_menu_item_selectors: [
+      '#file-menu [command="save"]',
+      '[role="menuitem"][command="save"]',
+    ],
+    files_sidebar_selectors: [
+      'colab-left-pane md-icon-button[command="show-files"]',
+      'md-icon-button[command="show-files"]',
+      '[command="show-files"]',
+    ],
+    mount_drive_button_selectors: [
+      "md-icon-button.mount-drive-button",
+      ".mount-drive-button",
     ],
     connect_dropdown_selectors: [
       "#connect-dropdown",
@@ -90,12 +114,27 @@
       dialog_open_timeout_ms: clampInt(src.dialog_open_timeout_ms, 300, 20000, DEFAULT_DOM_CONFIG.dialog_open_timeout_ms),
       menu_open_timeout_ms: clampInt(src.menu_open_timeout_ms, 200, 10000, DEFAULT_DOM_CONFIG.menu_open_timeout_ms),
       connect_timeout_ms: clampInt(src.connect_timeout_ms, 5000, 180000, DEFAULT_DOM_CONFIG.connect_timeout_ms),
+      drive_mount_timeout_ms: clampInt(src.drive_mount_timeout_ms, 1000, 60000, DEFAULT_DOM_CONFIG.drive_mount_timeout_ms),
+      files_pane_open_timeout_ms: clampInt(src.files_pane_open_timeout_ms, 500, 20000, DEFAULT_DOM_CONFIG.files_pane_open_timeout_ms),
       human_delay_min_ms: clampInt(src.human_delay_min_ms, 0, 10000, DEFAULT_DOM_CONFIG.human_delay_min_ms),
       human_delay_max_ms: clampInt(src.human_delay_max_ms, 0, 15000, DEFAULT_DOM_CONFIG.human_delay_max_ms),
       runtime_menu_selectors: sanitizeSelectorList(src.runtime_menu_selectors, DEFAULT_DOM_CONFIG.runtime_menu_selectors),
       change_runtime_item_selectors: sanitizeSelectorList(
         src.change_runtime_item_selectors,
         DEFAULT_DOM_CONFIG.change_runtime_item_selectors
+      ),
+      file_menu_selectors: sanitizeSelectorList(src.file_menu_selectors, DEFAULT_DOM_CONFIG.file_menu_selectors),
+      save_menu_item_selectors: sanitizeSelectorList(
+        src.save_menu_item_selectors,
+        DEFAULT_DOM_CONFIG.save_menu_item_selectors
+      ),
+      files_sidebar_selectors: sanitizeSelectorList(
+        src.files_sidebar_selectors,
+        DEFAULT_DOM_CONFIG.files_sidebar_selectors
+      ),
+      mount_drive_button_selectors: sanitizeSelectorList(
+        src.mount_drive_button_selectors,
+        DEFAULT_DOM_CONFIG.mount_drive_button_selectors
       ),
       connect_dropdown_selectors: sanitizeSelectorList(
         src.connect_dropdown_selectors,
@@ -1797,6 +1836,536 @@
     };
   }
 
+  // -------------------------------------------------------------------------
+  // V4.7.0: In-Page Google Drive Auto-Mount & Notebook Save (STRICTLY on colab.research.google.com)
+  // -------------------------------------------------------------------------
+
+  function clickIconOrToolbarButton(el) {
+    if (!el) return false;
+    // On live 2026 Colab, <md-icon-button> hosts a shadow <button id="button">; dispatching a real
+    // pointerdown/mousedown/mouseup/pointerup/click sequence on the inner shadow button (when present)
+    // bubbles & composes out to <md-icon-button> Lit @click and <colab-left-pane> command delegation.
+    if (el.shadowRoot) {
+      let innerBtn = null;
+      if (typeof el.shadowRoot.querySelector === "function") {
+        try {
+          innerBtn = el.shadowRoot.querySelector("button");
+        } catch {}
+      }
+      if (!innerBtn) {
+        innerBtn = deepQueryAll(el.shadowRoot, (n) => tagOf(n) === "button")[0] || null;
+      }
+      if (innerBtn && isVisible(innerBtn)) {
+        return simulateRealMouseClick(innerBtn);
+      }
+    }
+    return simulateRealMouseClick(el);
+  }
+
+  function findFilesSidebarButton(doc = globalScope.document, domCfg = DEFAULT_DOM_CONFIG) {
+    const bySel = deepQuerySelectors(doc, domCfg.files_sidebar_selectors || DEFAULT_DOM_CONFIG.files_sidebar_selectors).find(
+      (el) => isVisible(el)
+    );
+    if (bySel) return bySel;
+
+    return (
+      deepQueryAll(doc, (el) => {
+        if (!isVisible(el)) return false;
+        const cmd = typeof el.getAttribute === "function" ? String(el.getAttribute("command") || "") : "";
+        const dataId = typeof el.getAttribute === "function" ? String(el.getAttribute("data-id") || "") : "";
+        if (cmd === "show-files" || dataId.toLowerCase() === "files") return true;
+        const tag = tagOf(el);
+        const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "") : "";
+        if (tag === "md-icon-button" || tag === "colab-toolbar-button" || tag === "button" || role === "button") {
+          const aria =
+            typeof el.getAttribute === "function"
+              ? String(
+                  el.getAttribute("data-aria-label") ||
+                    el.getAttribute("aria-label") ||
+                    el.getAttribute("title") ||
+                    ""
+                ).trim()
+              : "";
+          if (FILES_SIDEBAR_BTN_RE.test(aria)) return true;
+        }
+        return false;
+      })[0] || null
+    );
+  }
+
+  function findMountDriveButton(doc = globalScope.document, domCfg = DEFAULT_DOM_CONFIG) {
+    const bySel = deepQuerySelectors(
+      doc,
+      domCfg.mount_drive_button_selectors || DEFAULT_DOM_CONFIG.mount_drive_button_selectors
+    ).find((el) => isVisible(el));
+    if (bySel) return bySel;
+
+    return (
+      deepQueryAll(doc, (el) => {
+        if (!isVisible(el)) return false;
+        const cls = String(el.className || "").toLowerCase();
+        if (cls.includes("mount-drive-button")) return true;
+        const tag = tagOf(el);
+        const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "") : "";
+        if (tag === "md-icon-button" || tag === "colab-toolbar-button" || tag === "button" || role === "button") {
+          const attrs = [
+            typeof el.getAttribute === "function" ? el.getAttribute("title") : "",
+            typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "",
+            typeof el.getAttribute === "function" ? el.getAttribute("data-aria-label") : "",
+            typeof el.getAttribute === "function" ? el.getAttribute("command") : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          if (MOUNT_DRIVE_BTN_RE.test(attrs) || UNMOUNT_DRIVE_BTN_RE.test(attrs)) {
+            return true;
+          }
+        }
+        return false;
+      })[0] || null
+    );
+  }
+
+  function isMountDriveButtonAlreadyMounted(btn) {
+    if (!btn) return false;
+    // CRITICAL V4.7.1 live-verified fix:
+    // Material Web 3 `<md-icon-button toggle class="mount-drive-button">` optimistically flips
+    // `btn.selected = true` IMMEDIATELY on click (0ms) BEFORE Colab's async `setIsDriveMounted(true)`
+    // or the "Connect to Google Drive" dialog even finishes!
+    // Colab's own `e3c(a)` ONLY updates `title` from "Mount Drive" -> "Unmount Drive" AFTER
+    // `userCredentialStatus.value` actually becomes true.
+    // Therefore: if `title`/`aria-label` still explicitly says "Mount Drive", NEVER trust `btn.selected`!
+    const title = typeof btn.getAttribute === "function" ? String(btn.getAttribute("title") || "") : "";
+    const aria = typeof btn.getAttribute === "function" ? String(btn.getAttribute("aria-label") || "") : "";
+    let innerAria = "";
+    if (btn.shadowRoot) {
+      const innerBtn = deepQueryAll(btn.shadowRoot, (n) => tagOf(n) === "button")[0] || null;
+      if (innerBtn && typeof innerBtn.getAttribute === "function") {
+        innerAria = String(innerBtn.getAttribute("aria-label") || "");
+      }
+    }
+    const combinedLabels = `${title} ${aria} ${innerAria}`.trim();
+    if (UNMOUNT_DRIVE_BTN_RE.test(combinedLabels)) {
+      return true;
+    }
+    if (MOUNT_DRIVE_BTN_RE.test(title) || MOUNT_DRIVE_BTN_RE.test(combinedLabels)) {
+      return false;
+    }
+    return false;
+  }
+
+  function hasDriveConnectDialogOpen(doc = globalScope.document) {
+    const dialogs = findVisibleDialogs(doc);
+    for (const dlg of dialogs) {
+      const text = deepText(dlg);
+      if (DRIVE_CONNECT_DIALOG_RE.test(text) && !HUMAN_GATE_DIALOG_TEXT_RE.test(text) && !CAPACITY_TEXT_RE.test(text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function summarizeDriveMountDom(doc = globalScope.document, domCfg = DEFAULT_DOM_CONFIG) {
+    const mountBtn = findMountDriveButton(doc, domCfg);
+    const btnTitle = mountBtn && typeof mountBtn.getAttribute === "function" ? mountBtn.getAttribute("title") : null;
+    const btnAria = mountBtn && typeof mountBtn.getAttribute === "function" ? mountBtn.getAttribute("aria-label") : null;
+    const btnSel = mountBtn ? Boolean(mountBtn.selected === true || (typeof mountBtn.hasAttribute === "function" && mountBtn.hasAttribute("selected"))) : null;
+    const dialogs = findVisibleDialogs(doc).map((d) => deepText(d).slice(0, 60));
+    const files = deepQueryAll(doc, (el) => {
+      if (!isVisible(el)) return false;
+      const tag = tagOf(el);
+      const cls = String(el.className || "").toLowerCase();
+      return tag === "colab-file-view" || cls.includes("file-title-row");
+    })
+      .map((el) => (visibleDeepText(el) || normText(el)).slice(0, 32))
+      .filter(Boolean)
+      .slice(0, 6);
+    return `btnTitle=${btnTitle || "none"}, selected=${btnSel}, files=[${files.join(",")}], dialogs=${dialogs.length}`;
+  }
+
+  function hasDriveFolderInFileTree(doc = globalScope.document) {
+    const items = deepQueryAll(doc, (el) => {
+      if (!isVisible(el)) return false;
+      const tag = tagOf(el);
+      const cls = String(el.className || "").toLowerCase();
+      const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "") : "";
+      return (
+        tag === "colab-file-view" ||
+        cls.includes("file-title-row") ||
+        cls.includes("file-name") ||
+        role === "treeitem"
+      );
+    });
+    for (const item of items) {
+      const txt = visibleDeepText(item) || normText(item);
+      if (/^drive\s*\/?$/i.test(txt.trim())) {
+        return true;
+      }
+      // Also check direct label/name child when a row contains icon text + "drive"
+      const tokens = txt
+        .trim()
+        .split(/\s+/)
+        .map((t) => t.toLowerCase());
+      if (tokens.length <= 3 && tokens.includes("drive") && !tokens.includes("mount") && !tokens.includes("google")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isDriveMountedInPage(doc = globalScope.document, domCfg = DEFAULT_DOM_CONFIG) {
+    if (hasDriveConnectDialogOpen(doc)) {
+      return false;
+    }
+    const mountBtn = findMountDriveButton(doc, domCfg);
+    if (mountBtn && isMountDriveButtonAlreadyMounted(mountBtn)) {
+      return true;
+    }
+    if (hasDriveFolderInFileTree(doc)) {
+      return true;
+    }
+    return false;
+  }
+
+  function confirmDriveConnectDialogIfPresent(doc = globalScope.document) {
+    const dialogs = findVisibleDialogs(doc);
+    for (const dlg of dialogs) {
+      const text = deepText(dlg);
+      if (HUMAN_GATE_DIALOG_TEXT_RE.test(text) || CAPACITY_TEXT_RE.test(text)) {
+        continue;
+      }
+      if (!DRIVE_CONNECT_DIALOG_RE.test(text)) {
+        continue;
+      }
+      const buttons = findButtonsIn(dlg);
+      // Priority 1: Explicit "Connect to Google Drive" / "连接到 Google 云端硬盘" / "Google ドライブに接続"
+      for (const b of buttons) {
+        if (isDisabledEl(b)) continue;
+        const lbl = normText(b);
+        if (DRIVE_NO_THANKS_RE.test(lbl) || CONNECT_WITHOUT_GPU_RE.test(lbl)) continue;
+        if (DRIVE_CONNECT_CONFIRM_BTN_RE.test(lbl)) {
+          clickEl(b);
+          return { clicked: true, label: lbl };
+        }
+      }
+      // Priority 2: Standard Colab yes-no-dialog primary confirm md-filled-button[value="ok"] (never Cancel/No thanks)
+      const okBtn = deepQuerySelectors(dlg, ['md-filled-button[value="ok"]']).find(
+        (b) => isVisible(b) && !isDisabledEl(b) && !DRIVE_NO_THANKS_RE.test(normText(b))
+      );
+      if (okBtn) {
+        clickEl(okBtn);
+        return { clicked: true, label: normText(okBtn) || "ok" };
+      }
+    }
+    return { clicked: false, label: null };
+  }
+
+  function findVisibleSaveMenuItem(doc, domCfg) {
+    const bySel = deepQuerySelectors(
+      doc,
+      domCfg.save_menu_item_selectors || DEFAULT_DOM_CONFIG.save_menu_item_selectors
+    ).find((el) => isVisible(el));
+    if (bySel) return bySel;
+
+    return (
+      deepQueryAll(doc, (el) => {
+        if (!isVisible(el)) return false;
+        const cmd = typeof el.getAttribute === "function" ? String(el.getAttribute("command") || "") : "";
+        if (cmd === "save") return true;
+        const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "") : "";
+        const cls = String(el.className || "");
+        if (role === "menuitem" || cls.includes("goog-menuitem")) {
+          return SAVE_MENU_ITEM_RE.test(normText(el));
+        }
+        return false;
+      })[0] || null
+    );
+  }
+
+  async function triggerNotebookSave(doc = globalScope.document, opts = {}) {
+    const domCfg = opts.domConfig || normalizeDomConfig(opts.dom_config);
+    const pollMs = typeof opts.pollMs === "number" ? Math.min(150, Math.max(5, opts.pollMs)) : 100;
+    const menuTimeoutMs =
+      typeof opts.menuOpenTimeoutMs === "number" ? opts.menuOpenTimeoutMs : Math.min(2500, domCfg.menu_open_timeout_ms);
+    const saveSettleMs =
+      typeof opts.saveSettleMs === "number" ? opts.saveSettleMs : opts.maxDelayMs === 0 ? 0 : 1500;
+
+    // Priority 1: Live-verified Closure `#file-menu-button` -> `#file-menu [command="save"]`
+    const fileBtn =
+      deepQuerySelectors(doc, domCfg.file_menu_selectors || DEFAULT_DOM_CONFIG.file_menu_selectors).find((el) =>
+        isVisible(el)
+      ) ||
+      deepQueryAll(doc, (el) => {
+        const id = String(el.id || "").toLowerCase();
+        if (id === "file-menu-button") return true;
+        const tag = tagOf(el);
+        const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "") : "";
+        if (tag === "div" || tag === "button" || role === "button") {
+          return FILE_MENU_RE.test(normText(el)) && (el.children || []).length <= 3;
+        }
+        return false;
+      }).find((el) => isVisible(el));
+
+    if (fileBtn) {
+      simulateRealMouseClick(fileBtn);
+      const saveItem = await waitForCondition(() => findVisibleSaveMenuItem(doc, domCfg), {
+        timeoutMs: menuTimeoutMs,
+        pollMs,
+      });
+      if (saveItem) {
+        const cls = String(saveItem.className || "");
+        if (isDisabledEl(saveItem) || cls.includes("goog-menuitem-disabled")) {
+          // Close the open File menu cleanly via Escape
+          try {
+            const KEv = globalScope.KeyboardEvent || globalScope.Event;
+            if (typeof KEv === "function" && typeof doc?.dispatchEvent === "function") {
+              doc.dispatchEvent(new KEv("keydown", { key: "Escape", code: "Escape", bubbles: true, composed: true }));
+            }
+          } catch {}
+          return { saved: true, method: "already_saved_clean" };
+        }
+        await sleepMs(opts.maxDelayMs === 0 ? 0 : 250);
+        simulateRealMouseClick(saveItem);
+        await sleepMs(saveSettleMs);
+        return { saved: true, method: "file_menu_save" };
+      }
+    }
+
+    // Priority 2: Dispatch Ctrl+S shortcut on document as safe fallback
+    try {
+      const KEv = globalScope.KeyboardEvent || globalScope.Event;
+      if (typeof KEv === "function") {
+        const target = doc?.body || doc;
+        if (target && typeof target.dispatchEvent === "function") {
+          target.dispatchEvent(
+            new KEv("keydown", {
+              key: "s",
+              code: "KeyS",
+              keyCode: 83,
+              which: 83,
+              ctrlKey: true,
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            })
+          );
+          await sleepMs(saveSettleMs);
+          return { saved: true, method: "ctrl_s_fallback" };
+        }
+      }
+    } catch {}
+
+    return { saved: false, method: "unavailable" };
+  }
+
+  /**
+   * V4.7.0 In-Page Google Drive Auto-Mount & Notebook Save:
+   *  - STRICTLY operates inside `https://colab.research.google.com/*` ONLY (NEVER touches `accounts.google.com`!).
+   *  - Step 1: Open left Files sidebar if not already open (`md-icon-button[command="show-files"]`).
+   *  - Step 2: Check if Drive is already mounted (`.mount-drive-button[selected]` / `Unmount Drive` / `drive` folder);
+   *            if already mounted, NEVER click `.mount-drive-button` (which would unmount!), trigger `File -> Save`, return.
+   *  - Step 3: Click `.mount-drive-button`, poll up to 25s for Colab's in-page `Connect to Google Drive` dialog
+   *            (clicking ONLY confirm, NEVER Cancel/No thanks) and verify Drive mount completion.
+   *  - Step 4: On mount success, trigger `File -> Save` (`#file-menu-button` -> `#file-menu [command="save"]`) so Colab
+   *            persists auto-mount metadata into `/drive/<ID>` permanently.
+   *  - Step 5: If 25s expires without mounting (e.g., Google popped an external `accounts.google.com` consent window),
+   *            leave external window untouched and honestly report `reason: "needs_drive_oauth_click"`.
+   */
+  async function ensureDriveMountedInPage(params = {}, opts = {}) {
+    const doc = opts.doc || globalScope.document;
+    const loc = opts.loc || globalScope.location;
+    const domCfg = normalizeDomConfig(params.domConfig || params.dom_config || opts.domConfig || opts.dom_config);
+    const mergedOpts = { ...opts, domConfig: domCfg };
+    const mountTimeoutMs =
+      typeof opts.driveMountTimeoutMs === "number"
+        ? opts.driveMountTimeoutMs
+        : typeof params.driveMountTimeoutMs === "number"
+          ? params.driveMountTimeoutMs
+          : domCfg.drive_mount_timeout_ms;
+    const pollMs = typeof opts.drivePollMs === "number" ? opts.drivePollMs : typeof opts.pollMs === "number" ? opts.pollMs : 500;
+    const filesOpenTimeoutMs =
+      typeof opts.filesPaneOpenTimeoutMs === "number" ? opts.filesPaneOpenTimeoutMs : domCfg.files_pane_open_timeout_ms;
+    const filesSettleMs =
+      typeof opts.filesSettleMs === "number" ? opts.filesSettleMs : opts.maxDelayMs === 0 ? 0 : 1200;
+
+    // 0. Safety gate check (NEVER act on accounts.google.com / CAPTCHA / sorry gate)
+    const gate0 = detectHumanAttentionRequired(doc, loc, domCfg);
+    if (gate0.needed) {
+      return {
+        ok: false,
+        mounted: false,
+        already: false,
+        clickedMountBtn: false,
+        clickedConnectDialog: false,
+        saved: false,
+        reason: "needs_human_attention",
+        message: gate0.detail,
+      };
+    }
+
+    // 1. Fast path: Drive is already visible & mounted in page!
+    if (isDriveMountedInPage(doc, domCfg)) {
+      const saveRes = await triggerNotebookSave(doc, mergedOpts);
+      return {
+        ok: true,
+        mounted: true,
+        already: true,
+        clickedMountBtn: false,
+        clickedConnectDialog: false,
+        saved: Boolean(saveRes.saved),
+        saveMethod: saveRes.method,
+        reason: "already_mounted",
+        notebookUrl: String(loc?.href || "") || null,
+        message: `云端硬盘 /content/drive 已挂载，已顺手触发保存笔记（${saveRes.method}）固化自动挂盘标记！`,
+      };
+    }
+
+    // 2. Open left Files sidebar ONLY if Mount Drive button is not already visible
+    let mountBtn = findMountDriveButton(doc, domCfg);
+    if (!mountBtn) {
+      const filesBtn = findFilesSidebarButton(doc, domCfg);
+      const leftPane = deepQueryAll(doc, (el) => tagOf(el) === "colab-left-pane")[0] || null;
+      const paneOpenClass = leftPane ? String(leftPane.className || "").includes("colab-left-pane-open") : false;
+      const filesSelected = Boolean(
+        filesBtn &&
+          (filesBtn.selected === true ||
+            (typeof filesBtn.hasAttribute === "function" && filesBtn.hasAttribute("selected")))
+      );
+      if (filesBtn && !(paneOpenClass && filesSelected)) {
+        clickIconOrToolbarButton(filesBtn);
+        await sleepMs(filesSettleMs);
+      }
+      // Wait for Files pane toolbar (.mount-drive-button) or drive folder to render
+      await waitForCondition(
+        () => isDriveMountedInPage(doc, domCfg) || findMountDriveButton(doc, domCfg),
+        { timeoutMs: filesOpenTimeoutMs, pollMs: Math.min(200, Math.max(10, pollMs)) }
+      );
+    }
+
+    // Re-check safety gate after opening Files sidebar (e.g., unauthenticated "Sign in required" dialog)
+    const gateAfterFiles = detectHumanAttentionRequired(doc, loc, domCfg);
+    if (gateAfterFiles.needed) {
+      return {
+        ok: false,
+        mounted: false,
+        already: false,
+        clickedMountBtn: false,
+        clickedConnectDialog: false,
+        saved: false,
+        reason: "needs_human_attention",
+        message: gateAfterFiles.detail,
+      };
+    }
+
+    // Re-check if already mounted once Files pane rendered — CRITICAL: NEVER click Unmount Drive!
+    if (isDriveMountedInPage(doc, domCfg)) {
+      const saveRes = await triggerNotebookSave(doc, mergedOpts);
+      return {
+        ok: true,
+        mounted: true,
+        already: true,
+        clickedMountBtn: false,
+        clickedConnectDialog: false,
+        saved: Boolean(saveRes.saved),
+        saveMethod: saveRes.method,
+        reason: "already_mounted",
+        notebookUrl: String(loc?.href || "") || null,
+        message: `打开文件栏检测到云端硬盘已挂载，已触发保存笔记（${saveRes.method}）固化自动挂盘标记！`,
+      };
+    }
+
+    // 3. Locate and click Mount Drive button
+    mountBtn = findMountDriveButton(doc, domCfg);
+    if (!mountBtn || isDisabledEl(mountBtn)) {
+      return {
+        ok: false,
+        mounted: false,
+        already: false,
+        clickedMountBtn: false,
+        clickedConnectDialog: false,
+        saved: false,
+        reason: "mount_button_not_found",
+        notebookUrl: String(loc?.href || "") || null,
+        message: "左侧文件栏中暂未发现可用的 Mount Drive 按钮（请确认笔记本已连接运行中 GPU 实例）。",
+      };
+    }
+
+    clickIconOrToolbarButton(mountBtn);
+
+    // Wait briefly for Colab's async command handler & permission dialog to appear before first mount check
+    await sleepMs(opts.maxDelayMs === 0 ? 0 : 700);
+
+    // 4. Poll up to 25s: confirm Colab's in-page "Connect to Google Drive" dialog and verify mount completion
+    let clickedConnectDialog = false;
+    let lastDlgClickTs = 0;
+    const deadline = Date.now() + mountTimeoutMs;
+
+    while (true) {
+      const gate = detectHumanAttentionRequired(doc, loc, domCfg);
+      if (gate.needed) {
+        return {
+          ok: false,
+          mounted: false,
+          already: false,
+          clickedMountBtn: true,
+          clickedConnectDialog,
+          saved: false,
+          reason: "needs_human_attention",
+          message: gate.detail,
+        };
+      }
+
+      if (!clickedConnectDialog || Date.now() - lastDlgClickTs >= 3000) {
+        const dlgRes = confirmDriveConnectDialogIfPresent(doc);
+        if (dlgRes.clicked) {
+          clickedConnectDialog = true;
+          lastDlgClickTs = Date.now();
+          await sleepMs(opts.maxDelayMs === 0 ? 0 : 500);
+        }
+      }
+
+      if (isDriveMountedInPage(doc, domCfg)) {
+        await sleepMs(opts.maxDelayMs === 0 ? 0 : 800);
+        const saveRes = await triggerNotebookSave(doc, mergedOpts);
+        const diag = summarizeDriveMountDom(doc, domCfg);
+        return {
+          ok: true,
+          mounted: true,
+          already: false,
+          clickedMountBtn: true,
+          clickedConnectDialog,
+          saved: Boolean(saveRes.saved),
+          saveMethod: saveRes.method,
+          diag,
+          reason: "drive_mounted",
+          notebookUrl: String(loc?.href || "") || null,
+          message: `已在 Colab 页内全自动挂载 Google Drive${clickedConnectDialog ? "（已自动点选 Connect to Google Drive）" : ""}，并已触发保存笔记（${saveRes.method}）永久固化自动挂盘标记！ [${diag}]`,
+        };
+      }
+
+      if (Date.now() >= deadline) {
+        break;
+      }
+      await sleepMs(pollMs);
+    }
+
+    const diagTimeout = summarizeDriveMountDom(doc, domCfg);
+    return {
+      ok: false,
+      mounted: false,
+      already: false,
+      clickedMountBtn: true,
+      clickedConnectDialog,
+      saved: false,
+      diag: diagTimeout,
+      reason: "needs_drive_oauth_click",
+      notebookUrl: String(loc?.href || "") || null,
+      message:
+        "已在 Colab 页内点击挂载云端硬盘" +
+        (clickedConnectDialog ? "及 Connect to Google Drive" : "") +
+        `，但 25 秒内未自动完成挂载（Google 可能弹出了外部 accounts.google.com 账号授权窗；按零封号合规红线插件绝不操作外部授权窗，请在主机屏幕点一下允许即可）。 [${diagTimeout}]`,
+    };
+  }
+
   const api = {
     DEFAULT_DOM_CONFIG,
     normalizeDomConfig,
@@ -1826,6 +2395,14 @@
     findClickableConnectButton,
     clickConnectAndMonitor,
     selectAndConnectWorkflow,
+    findFilesSidebarButton,
+    findMountDriveButton,
+    isMountDriveButtonAlreadyMounted,
+    hasDriveFolderInFileTree,
+    isDriveMountedInPage,
+    confirmDriveConnectDialogIfPresent,
+    triggerNotebookSave,
+    ensureDriveMountedInPage,
     HIGH_MEM_GPUS,
   };
 
@@ -1851,6 +2428,12 @@
       if (msg.type === "PILOT_SELECT_AND_CONNECT") {
         selectAndConnectWorkflow(msg).then(sendResponse).catch((err) => {
           sendResponse({ ok: false, reason: "script_error", message: String(err?.message || err) });
+        });
+        return true;
+      }
+      if (msg.type === "PILOT_MOUNT_DRIVE") {
+        ensureDriveMountedInPage(msg).then(sendResponse).catch((err) => {
+          sendResponse({ ok: false, mounted: false, reason: "script_error", message: String(err?.message || err) });
         });
         return true;
       }

@@ -468,7 +468,7 @@
     }
 
     for (const v of document.querySelectorAll(".app-version-only")) {
-      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.6.0"} · 内核 v${state.version} · 全中文隔离版`;
+      v.textContent = `Colab Local Pilot v${pilot.version ?? "4.7.1"} · 内核 v${state.version} · 全中文隔离版`;
     }
   }
 
